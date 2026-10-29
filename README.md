@@ -48,6 +48,26 @@ Try it without any wallet: `LIGHTPAY_WALLET=fake` runs an in-memory demo wallet 
 
 **Networks.** `regtest` is free and needs no API key, but supports only Spark and on-chain payments; get test coins from the [Lightspark faucet](https://app.lightspark.com/regtest-faucet). Lightning, Stable Balance and stablecoin payouts are mainnet only. Set `LIGHTPAY_NETWORK=mainnet` and `BREEZ_API_KEY`, then run `setup` again (each network has its own wallet).
 
+## Use it from your phone (remote mode)
+
+`serve --http` runs LightPay as a remote MCP server, which you add once as a **custom connector on claude.ai** and then use from the Claude iPhone/Android apps. Approvals happen in Safari with Face ID.
+
+**Deploy on Render** as a *Web Service* (Node):
+
+| Setting | Value |
+|---|---|
+| Build command | `npm ci && npm run build` |
+| Start command | `node dist/cli.js serve --http` |
+| Instance | Starter (free instances sleep and lose data) |
+| Disk | mount path `/var/data`, 1 GB |
+| Env | `LIGHTPAY_HOME=/var/data`, `LIGHTPAY_NETWORK`, `BREEZ_API_KEY`, `LIGHTPAY_SECRET` (24+ random characters) |
+
+Render provides `RENDER_EXTERNAL_URL` and `PORT`; elsewhere set `LIGHTPAY_PUBLIC_URL` (must be https).
+
+**Connect:** on claude.ai, go to *Settings → Connectors → Add custom connector* and enter `https://<your-service>.onrender.com/mcp/<LIGHTPAY_SECRET>`. Then, in the Claude app, ask "what's my LightPay balance?". The first time, Claude replies with a link: open it, tap **Create passkey**, and confirm with Face ID. That creates your wallet. Payments work the same way: Claude gives you a link, you approve with Face ID, and the payment sends.
+
+**The passkey is bound to the domain.** Pick your final service name (or custom domain) *before* creating the wallet: the same passkey on another domain opens a different, empty wallet. Requires iOS 18+ / a browser with passkey PRF support.
+
 ## Tools
 
 | Tool | What it does |
