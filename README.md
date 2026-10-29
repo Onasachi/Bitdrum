@@ -54,9 +54,41 @@ Receipt     Amount     : 3,012 sats ($3.00 @ $99,602.00/BTC)
 
 1. **Add the connector** on claude.ai (web or desktop): *Settings → Connectors → Add custom connector* → `https://bitdrum.xyz/mcp` → Authentication **Sign in now** → **Connect**.
 2. **Create your wallet:** Bitdrum opens; tap **Create my wallet** and confirm with Face ID (or Touch ID / a security key). Your passkey *is* your wallet key: there's no seed phrase to write down. Already have a wallet? Tap **Sign in**.
-3. **Use it anywhere Claude runs**, including the Claude iPhone and Android apps. When Claude needs your approval, it gives you a link; tap it and confirm with Face ID.
+3. **Say "Bitdrum help"** in a new chat for a guided menu (below). It works anywhere Claude runs, including the Claude iPhone and Android apps. When Claude needs your approval, it gives you a link; tap it and confirm with Face ID.
 
 Requires a passkey with PRF support: iOS 18+, recent Chrome, Safari or Edge; iCloud Keychain, Google Password Manager, 1Password or a FIDO2 key.
+
+## Built-in tutorial
+
+New to Bitdrum? Say **"Bitdrum help"**, **"menu"** or **"what can you do?"**. Claude also offers this when you first connect. You get your wallet at a glance, the best next step, and a numbered menu:
+
+```
+Your wallet: 0 sats · Bitcoin USD $0.00
+Start here:  Top up with Lightning
+
+1. Check my balance
+2. Top up with Lightning
+3. Pay someone
+4. Save someone to pay
+5. Show my receive addresses
+6. Hold Bitcoin USD instead of sats
+7. Send USDC or USDT to another chain
+8. Receipts and history
+9. Safety limits
+```
+
+Each option comes with the exact phrase to say, e.g. *"Create a Lightning invoice for 5,000 sats"*. The suggested step follows your wallet: an empty wallet starts with **top up**, a funded one with **save someone to pay**, then **pay someone**, then **receipts**. If your wallet is locked, the unlock link comes first.
+
+**Ready-made prompts.** In apps with a prompt picker (on claude.ai and Claude Desktop: **+ → Bitdrum**), pick a task and fill in the blanks:
+
+| Prompt | You enter |
+|---|---|
+| Get started with Bitdrum | — |
+| Check my balance | — |
+| Top up with Lightning | an amount, e.g. `5000 sats` or `$5` |
+| Pay someone | who, the amount, an optional note |
+| Receipts and history | — |
+| Hold Bitcoin USD | — |
 
 ## How it works
 
@@ -87,6 +119,7 @@ Passkey page on bitdrum.xyz ◀── you approve with Face ID ─────�
 
 | Tool | What it does |
 |---|---|
+| `get_started` | Tutorial: wallet summary in sats and Bitcoin USD, the best next step, and the menu of things to ask |
 | `wallet_status` | Network, key type, lock state; starts a passkey unlock if needed |
 | `get_balance` | Sats, Bitcoin USD (USDB) balance, BTC/USD rate and the total in both units |
 | `fund_wallet` | Lightning invoice (in sats or dollars), Bitcoin address or Spark address to top up |
