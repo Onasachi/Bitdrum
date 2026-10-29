@@ -322,7 +322,8 @@ function page(res: http.ServerResponse, status: number, html: string): true {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Frame-Options": "DENY",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+      "Content-Security-Policy":
+        "default-src 'none'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'",
     })
     .end(html);
   return true;
@@ -331,42 +332,41 @@ function page(res: http.ServerResponse, status: number, html: string): true {
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 const STYLE = `
-  :root { --bg:#f6f5f1; --card:#fff; --ink:#1c1b18; --muted:#6b675e; --line:#e4e1d8; --accent:#e8890c; --accent-ink:#1c1b18; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#141412; --card:#1d1c19; --ink:#f1efe8; --muted:#a39f94; --line:#2e2c27; --accent:#f5a524; --accent-ink:#141412; } }
-  * { box-sizing: border-box; }
-  body { margin:0; min-height:100vh; display:grid; place-items:center; padding:16px; background:var(--bg); color:var(--ink); font:16px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
-  main { width:100%; max-width:420px; background:var(--card); border:1px solid var(--line); border-radius:16px; padding:28px; }
-  .brand { display:flex; align-items:center; gap:8px; font-weight:700; margin-bottom:20px; }
-  .brand svg { color:var(--accent); }
-  h1 { font-size:22px; line-height:1.25; margin:0 0 8px; }
-  p { color:var(--muted); margin:0 0 20px; }
-  button { width:100%; padding:14px 16px; border:0; border-radius:10px; font:inherit; font-weight:650; cursor:pointer; margin-top:10px; }
-  .primary { background:var(--accent); color:var(--accent-ink); }
-  .secondary { background:transparent; color:var(--ink); border:1px solid var(--line); }
-  .link { background:transparent; color:var(--muted); font-weight:500; }
-  small { display:block; margin-top:16px; color:var(--muted); font-size:13px; }`;
+  body { min-height:100vh; display:grid; place-items:center; padding:20px; }
+  main { width:100%; max-width:440px; padding:30px; border:1px solid var(--line); border-radius:var(--radius-lg); background:var(--surface); }
+  .lockup { font-size:19px; margin-bottom:24px; }
+  h1 { font-size:24px; line-height:1.2; margin:0 0 10px; }
+  p { color:var(--body); margin:0 0 22px; }
+  .btn { margin-top:10px; }
+  .btn-quiet { color:var(--muted); font-weight:500; }
+  small { display:block; margin-top:20px; padding-top:18px; border-top:1px solid var(--line); color:var(--muted); font-size:13px; }`;
 
-const BRAND = `<div class="brand"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>Bitdrum</div>`;
+/** Shared <head> for the consent pages: brand stylesheet plus the page's own rules. */
+const HEAD = `<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#17140f"><link rel="icon" href="/assets/favicon.png" type="image/png">
+<link rel="stylesheet" href="/assets/brand.css"><style>${STYLE}</style>`;
+
+const BRAND = `<div class="lockup"><img class="mark" src="/assets/favicon.png" alt="" width="24" height="24"><span class="wordmark">bitdrum</span></div>`;
 
 function consentPage(clientName: string, params: URLSearchParams): string {
   const keep = ["client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "state", "scope", "resource"];
   const hidden = keep
     .map((k) => (params.get(k) !== null ? `<input type="hidden" name="${k}" value="${esc(params.get(k)!)}">` : ""))
     .join("");
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Connect Bitdrum</title><style>${STYLE}</style></head><body><main>${BRAND}
+  return `<!doctype html><html lang="en"><head>${HEAD}
+<title>Connect Bitdrum</title></head><body><main>${BRAND}
 <h1>Connect Bitdrum to ${esc(clientName)}</h1>
 <p>${esc(clientName)} will be able to check your balance and prepare payments. Every payment still needs your Face ID.</p>
 <form method="post" action="/authorize">${hidden}
-<button class="primary" name="choice" value="signup">Create my wallet</button>
-<button class="secondary" name="choice" value="signin">I have a wallet: sign in</button>
-<button class="link" name="choice" value="cancel">Cancel</button>
+<button class="btn btn-block btn-primary" name="choice" value="signup">Create my wallet</button>
+<button class="btn btn-block btn-secondary" name="choice" value="signin">I have a wallet: sign in</button>
+<button class="btn btn-block btn-quiet" name="choice" value="cancel">Cancel</button>
 </form>
 <small>Experimental: use small amounts. Your keys come from your passkey; while your wallet is unlocked, Bitdrum's server holds them in memory to make payments.</small>
 </main></body></html>`;
 }
 
 function errorPage(message: string): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bitdrum</title><style>${STYLE}</style></head><body><main>${BRAND}<h1>Can't connect</h1><p>${esc(message)}</p></main></body></html>`;
+  return `<!doctype html><html lang="en"><head>${HEAD}
+<title>Bitdrum</title></head><body><main>${BRAND}<h1>Can't connect</h1><p>${esc(message)}</p></main></body></html>`;
 }

@@ -12,6 +12,7 @@ import { readBody, requestToken, serveSdkFile } from "./passkey/bridge.js";
 import { OAuthServer } from "./oauth.js";
 import { log } from "./runtime.js";
 import { createServer } from "./server.js";
+import { sendNotice, serveAsset } from "./web/static.js";
 
 const LANDING_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "landing.html");
 const SIGNUPS_PER_IP_PER_HOUR = 10;
@@ -122,10 +123,12 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       return handleMcp(userId, req, res);
     }
     if (p.startsWith("/sdk/")) return serveSdkFile(p.slice("/sdk/".length), res);
+    // Brand stylesheet, fonts and mark: no session token, since subresource requests carry none.
+    if (p.startsWith("/assets/")) return serveAsset(p.slice("/assets/".length), res);
 
     if ((p === "/start" || p === "/signin") && req.method === "POST") {
       if (!allow(req)) {
-        res.writeHead(429, { "Content-Type": "text/plain" }).end("Too many attempts from your network. Try again in an hour.");
+        sendNotice(res, 429, "Too many attempts", "That is a lot of attempts from your network. Try again in an hour.");
         return;
       }
       const next =
@@ -146,12 +149,10 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     if (p === "/" || p.startsWith("/api/")) {
       const bridge = token ? hub.bridgeFor(token) : undefined;
       if (bridge && (await bridge.handle(req, res))) return;
-      res
-        .writeHead(403, { "Content-Type": "text/plain" })
-        .end("This link has expired. Ask Claude again for a fresh link, or open the Bitdrum home page to sign in.");
+      sendNotice(res, 403, "This link has expired", "Ask Claude for a fresh link, or open the Bitdrum home page to sign in.");
       return;
     }
-    res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
+    sendNotice(res, 404, "Nothing here", "That address isn't part of Bitdrum.");
   };
 
   const server = http.createServer((req, res) => {

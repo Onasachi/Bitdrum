@@ -5,6 +5,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { sendNotice, serveAsset } from "../web/static.js";
 
 /**
  * Runs WebAuthn ceremonies for a Node process.
@@ -198,11 +199,16 @@ export class PasskeyBridge {
       serveSdkFile(url.pathname.slice("/sdk/".length), res);
       return true;
     }
+    // Brand stylesheet, fonts and mark: before the token check, since subresource requests carry none.
+    if (url.pathname.startsWith("/assets/")) {
+      serveAsset(url.pathname.slice("/assets/".length), res);
+      return true;
+    }
     if (url.pathname !== "/" && !url.pathname.startsWith("/api/")) return false;
 
     const authed = url.searchParams.get("t") === this.token || req.headers["x-bitdrum-token"] === this.token;
     if (!authed) {
-      res.writeHead(403, { "Content-Type": "text/plain" }).end("Missing or invalid session token. Use the latest link from Bitdrum.");
+      sendNotice(res, 403, "This link has expired", "Use the latest link from Bitdrum.");
       return true;
     }
 
