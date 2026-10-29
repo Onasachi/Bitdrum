@@ -1,0 +1,175 @@
+#!/usr/bin/env node
+import "./stdio-guard.js";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { loadConfig, loadEnvFiles, type AppConfig } from "./config.js";
+import { PasskeyKeys } from "./passkey/index.js";
+import { createRuntime, log } from "./runtime.js";
+import { createServer } from "./server.js";
+import { BreezWallet } from "./wallet/breez.js";
+import { createSeed, hasSeed, importSeed } from "./wallet/seed.js";
+
+const HELP = `lightpay-mcp: self-custodial Lightning payments for AI agents
+
+Usage:
+  lightpay-mcp                 Run the MCP server on stdio (what MCP clients launch)
+  lightpay-mcp setup           Create the wallet with a passkey (opens your browser)
+  lightpay-mcp setup --mnemonic          Create an encrypted seed-phrase wallet instead (headless)
+  lightpay-mcp setup --import "<words>"  Import an existing seed phrase (mnemonic mode)
+  lightpay-mcp status          Show configuration and wallet location
+
+Environment:
+  LIGHTPAY_NETWORK     regtest (default) | mainnet
+  BREEZ_API_KEY        Breez API key (required on mainnet; also read from Breez_SDK)
+  LIGHTPAY_KEYS        passkey (default) | mnemonic
+  LIGHTPAY_PASSPHRASE  Encrypts the seed file (mnemonic mode only)
+  LIGHTPAY_APPROVAL    auto (default) | passkey | elicit | code
+  LIGHTPAY_WALLET      breez (default) | fake (offline demo, no real money)
+  LIGHTPAY_NTFY_TOPIC  ntfy.sh topic for confirmation codes (code mode)
+  LIGHTPAY_HOME        Data directory (default ~/.lightpay)
+
+Variables can also go in a .env file in the package root or src/.
+`;
+
+async function serve(config: AppConfig): Promise<void> {
+  const rt = await createRuntime(config);
+  const server = createServer(rt);
+  await server.connect(new StdioServerTransport());
+  log(`MCP server ready (${config.network}, keys: ${config.walletBackend === "fake" ? "fake" : config.keyMode}, approval: ${config.approvalMode})`);
+  const shutdown = async () => {
+    await rt.close().catch(() => {});
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.stdin.on("close", shutdown);
+}
+
+async function setup(config: AppConfig, args: string[]): Promise<void> {
+  const out = (msg = "") => process.stdout.write(`${msg}\n`);
+  if (config.walletBackend === "fake") {
+    out("LIGHTPAY_WALLET=fake needs no setup.");
+    return printClientConfig(config, out);
+  }
+  if (config.network === "mainnet" && !config.breezApiKey) throw new Error("Set BREEZ_API_KEY before creating a mainnet wallet.");
+  const importIdx = args.indexOf("--import");
+  const mnemonicMode = args.includes("--mnemonic") || importIdx >= 0 || config.keyMode === "mnemonic";
+
+  out(`Network: ${config.network}`);
+  out(`Data:    ${config.dataDir}`);
+  out();
+
+  let seed;
+  if (mnemonicMode) {
+    if (importIdx >= 0) {
+      const words = args[importIdx + 1];
+      if (!words) throw new Error('--import needs the seed phrase in quotes: --import "word1 word2 ..."');
+      importSeed(config.dataDir, config.passphrase, words);
+      out("Imported your seed phrase (encrypted with LIGHTPAY_PASSPHRASE).");
+      seed = { type: "mnemonic" as const, mnemonic: words.trim().toLowerCase().split(/\s+/).join(" ") };
+    } else {
+      const mnemonic = createSeed(config.dataDir, config.passphrase);
+      out("Wallet created. Write down these 12 words: they are the only backup of your funds.");
+      out();
+      out(`   ${mnemonic}`);
+      out();
+      seed = { type: "mnemonic" as const, mnemonic };
+    }
+    out("Set LIGHTPAY_KEYS=mnemonic and LIGHTPAY_PASSPHRASE in your MCP client config.");
+  } else {
+    if (PasskeyKeys.exists(config.dataDir) || hasSeed(config.dataDir)) {
+      out(`A wallet already exists in ${config.dataDir}. Nothing to do.`);
+      return printClientConfig(config, out);
+    }
+    const keys = new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, log });
+    await keys.bridge.start();
+    out("Opening your browser to create a passkey for this wallet.");
+    out(`If it doesn't open, visit: ${keys.bridge.url}`);
+    out("You'll be asked twice: once to create the passkey, once to enable payment approvals.");
+    try {
+      seed = await keys.register();
+    } finally {
+      await keys.close();
+    }
+    out();
+    out("Passkey created. Your passkey is your wallet key: no seed phrase is stored on disk.");
+    out("If your passkey syncs (iCloud Keychain, Google Password Manager), it is also your backup.");
+  }
+
+  out();
+  out("Connecting to Breez to check the wallet…");
+  const wallet = await BreezWallet.connect({ network: config.network, seed, dataDir: config.dataDir, apiKey: config.breezApiKey });
+  try {
+    const bal = await wallet.getBalance();
+    const spark = await wallet.receive("spark");
+    out(`Balance:       ${bal.sats} sats`);
+    out(`Spark address: ${spark.paymentRequest}`);
+    if (config.network === "regtest") out("Get test funds: https://app.lightspark.com/regtest-faucet (use fund_wallet with method onchain)");
+  } finally {
+    await wallet.close();
+  }
+  out();
+  printClientConfig(config, out);
+}
+
+function printClientConfig(config: AppConfig, out: (m?: string) => void): void {
+  const self = fileURLToPath(import.meta.url);
+  const isTs = self.endsWith(".ts");
+  const command = isTs ? "npx" : "node";
+  const cmdArgs = isTs ? ["tsx", self] : [self];
+  const env: Record<string, string> = { LIGHTPAY_NETWORK: config.network };
+  if (config.walletBackend === "fake") env.LIGHTPAY_WALLET = "fake";
+  if (config.keyMode === "mnemonic") env.LIGHTPAY_KEYS = "mnemonic";
+  out("Add LightPay to Claude Code:");
+  out(`  claude mcp add lightpay ${Object.entries(env).map(([k, v]) => `-e ${k}=${v}`).join(" ")} -- ${command} ${cmdArgs.join(" ")}`);
+  out();
+  out("Or to Claude Desktop (claude_desktop_config.json):");
+  out(JSON.stringify({ mcpServers: { lightpay: { command, args: cmdArgs, env } } }, null, 2));
+  out();
+  out(`The Breez API key is read from ${path.join(path.dirname(self), "..", ".env")} or src/.env, so it doesn't need to be in the client config.`);
+}
+
+function status(config: AppConfig): void {
+  const exists = config.keyMode === "passkey" ? PasskeyKeys.exists(config.dataDir) : hasSeed(config.dataDir);
+  process.stdout.write(
+    JSON.stringify(
+      {
+        network: config.network,
+        wallet_backend: config.walletBackend,
+        keys: config.keyMode,
+        approval: config.approvalMode,
+        data_dir: config.dataDir,
+        wallet_exists: config.walletBackend === "fake" || exists,
+        breez_api_key: config.breezApiKey ? "set" : "missing",
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+}
+
+async function main(): Promise<void> {
+  loadEnvFiles();
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === "--help" || cmd === "-h" || cmd === "help") return void process.stdout.write(HELP);
+  const config = loadConfig();
+  switch (cmd) {
+    case undefined:
+    case "serve":
+      return serve(config);
+    case "setup":
+      await setup(config, rest);
+      process.exit(0);
+    case "status":
+      return status(config);
+    default:
+      process.stderr.write(`Unknown command "${cmd}".\n\n${HELP}`);
+      process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  process.stderr.write(`lightpay: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
+});

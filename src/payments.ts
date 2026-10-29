@@ -1,0 +1,585 @@
+import crypto from "node:crypto";
+import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
+import type { ApprovalMode } from "./config.js";
+import { now, type Currency, type LimitsRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store } from "./db/index.js";
+import { UserError, errorMessage } from "./errors.js";
+import type { Prompt } from "./passkey/bridge.js";
+import { evaluatePayment, loosensLimits } from "./policy.js";
+import { fmtSats, fmtUsd, satsToUsd, usdToSats } from "./units.js";
+import type { WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+
+/** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
+const PASSKEY_INLINE_WAIT_MS = 45_000;
+/** Allowed fee increase between quote and send before we refuse and ask for a new quote. */
+const FEE_TOLERANCE = (quoted: number) => Math.max(10, Math.ceil(quoted * 0.5));
+
+export type ElicitResult = "accept" | "decline" | "unsupported";
+
+/** Per-request context from the MCP layer. */
+export interface RequestContext {
+  /** Asks the human directly through the MCP client (elicitation), when the client supports it. */
+  elicit?: (message: string) => Promise<ElicitResult>;
+}
+
+export interface PasskeyApprover {
+  approve(prompt: Prompt): Promise<void>;
+  readonly url: string;
+}
+
+export interface ServiceDeps {
+  store: Store;
+  wallet: () => Promise<WalletProvider>;
+  approvalMode: ApprovalMode;
+  quoteTtlSecs: number;
+  codes: ApprovalCodes;
+  channels: CodeChannel[];
+  passkey?: PasskeyApprover;
+  log?: (msg: string) => void;
+}
+
+export interface QuoteInput {
+  payee?: string;
+  destination?: string;
+  amount?: number;
+  currency: Currency;
+  memo?: string;
+}
+
+export interface LimitsInput {
+  per_tx?: number;
+  daily?: number;
+  require_confirm_above?: number;
+  currency: Currency;
+}
+
+type Method = "passkey" | "elicitation" | "code";
+
+export class PaymentService {
+  private pendingLimits = new Map<string, LimitsRow>();
+
+  constructor(private readonly deps: ServiceDeps) {}
+
+  /** Keeps local payment rows in sync with settlement events from the wallet. */
+  attachWallet(wallet: WalletProvider): void {
+    wallet.onPaymentUpdate((u: WalletPaymentUpdate) => {
+      const status: PaymentStatus = u.status === "completed" ? "sent" : u.status === "failed" ? "failed" : "pending";
+      this.deps.store.updatePaymentByWalletId(u.walletPaymentId, { status, preimage: u.preimage ?? null, fee_sats: u.feeSats ?? null });
+    });
+  }
+
+  // ---- payees ----
+
+  async addPayee(name: string, destination: string, note?: string) {
+    const { store } = this.deps;
+    const cleanName = name.trim();
+    if (!cleanName) throw new UserError("Payee name can't be empty.");
+    if (store.findPayeeByName(cleanName)) throw new UserError(`A payee named "${cleanName}" already exists.`);
+    const wallet = await this.deps.wallet();
+    const dest = await wallet.parseDestination(destination);
+    if (dest.type === "bolt11") {
+      throw new UserError("BOLT11 invoices are single-use, so they can't be saved as payees. Save a Lightning address, LNURL or Spark address instead, or pay the invoice directly with quote_payment.");
+    }
+    const existing = store.findPayeeByDestination(dest.value);
+    if (existing) throw new UserError(`That destination is already saved as "${existing.name}" (${existing.id}).`);
+    const row = { id: `pe_${shortId()}`, name: cleanName, destination: dest.value, dest_type: dest.type, note: note ?? null, created_at: now() };
+    store.insertPayee(row);
+    return { payee_id: row.id, name: row.name, destination: row.destination, type: row.dest_type };
+  }
+
+  listPayees() {
+    return this.deps.store.listPayees().map((p) => ({ payee_id: p.id, name: p.name, destination: p.destination, type: p.dest_type, note: p.note }));
+  }
+
+  removePayee(payee: string) {
+    const row = this.resolvePayee(payee);
+    this.deps.store.deletePayee(row.id);
+    return { removed: row.id, name: row.name };
+  }
+
+  private resolvePayee(ref: string) {
+    const row = this.deps.store.getPayee(ref) ?? this.deps.store.findPayeeByName(ref.trim());
+    if (!row) {
+      const names = this.deps.store.listPayees().map((p) => p.name);
+      throw new UserError(`No payee "${ref}". ${names.length ? `Saved payees: ${names.join(", ")}.` : "No payees are saved yet; use add_payee."}`);
+    }
+    return row;
+  }
+
+  // ---- balance & funding ----
+
+  async balance() {
+    const wallet = await this.deps.wallet();
+    const [bal, rate] = await Promise.all([wallet.getBalance(), wallet.btcUsdRate().catch(() => null)]);
+    return {
+      sats: bal.sats,
+      stable_balance_usd: round2(bal.stableUsd),
+      stable_balance_active: bal.stableBalanceActive,
+      stable_balance_supported: bal.stableBalanceSupported,
+      btc_usd_rate: rate,
+      total_usd: rate === null ? null : round2(satsToUsd(bal.sats, rate) + bal.stableUsd),
+      total_sats_equivalent: rate === null ? bal.sats : bal.sats + usdToSats(bal.stableUsd, rate),
+    };
+  }
+
+  async fund(method: "lightning" | "onchain" | "spark", amountSats?: number, amountUsd?: number) {
+    const wallet = await this.deps.wallet();
+    let sats = amountSats;
+    if (amountUsd !== undefined) sats = usdToSats(amountUsd, await wallet.btcUsdRate());
+    if (method !== "lightning" && sats !== undefined) {
+      // Addresses don't carry an amount; it's only a hint for the human.
+    }
+    const req = await wallet.receive(method, sats);
+    return {
+      method,
+      payment_request: req.paymentRequest,
+      amount_sats: sats ?? null,
+      fee_sats: req.feeSats,
+      lightning_address: req.lightningAddress ?? null,
+      instructions:
+        method === "lightning"
+          ? "Pay this Lightning invoice from any Lightning wallet. The balance updates when it settles."
+          : method === "onchain"
+            ? "Send BTC to this address. It's credited after on-chain confirmation (on regtest, use https://app.lightspark.com/regtest-faucet)."
+            : "Send to this Spark address from any Spark wallet. Transfers settle in seconds.",
+    };
+  }
+
+  async setStableBalance(enabled: boolean) {
+    const wallet = await this.deps.wallet();
+    await wallet.setStableBalance(enabled);
+    return {
+      stable_balance_active: enabled,
+      note: enabled
+        ? "Your balance will be held in dollars (USDB). Payments still settle over Lightning; dollars convert to sats automatically when you pay."
+        : "Your balance is back in sats. Any USDB converts back to bitcoin.",
+      balance: await this.balance(),
+    };
+  }
+
+  // ---- quotes & payments ----
+
+  async quote(input: QuoteInput) {
+    const { store } = this.deps;
+    if (!input.payee === !input.destination) throw new UserError("Provide exactly one of `payee` (id or name) or `destination`.");
+    const payee = input.payee ? this.resolvePayee(input.payee) : undefined;
+    const wallet = await this.deps.wallet();
+    const dest = await wallet.parseDestination(payee ? payee.destination : input.destination!);
+    const savedPayee = payee ?? store.findPayeeByDestination(dest.value);
+
+    let rate: number | null = null;
+    let amountSats: number;
+    let amountUsd: number | null = null;
+    if (input.currency === "usd") {
+      if (input.amount === undefined) throw new UserError("`amount` is required when currency is usd.");
+      if (!(input.amount > 0)) throw new UserError("`amount` must be positive.");
+      rate = await wallet.btcUsdRate();
+      amountUsd = round2(input.amount);
+      amountSats = usdToSats(amountUsd, rate);
+    } else {
+      rate = await wallet.btcUsdRate().catch(() => null);
+      if (input.amount === undefined) {
+        if (dest.amountSats === undefined) throw new UserError("`amount` is required (this destination doesn't specify one).");
+        amountSats = dest.amountSats;
+      } else {
+        if (!Number.isInteger(input.amount) || input.amount <= 0) throw new UserError("`amount` in sats must be a positive whole number.");
+        amountSats = input.amount;
+      }
+      if (rate !== null) amountUsd = satsToUsd(amountSats, rate);
+    }
+
+    if (dest.amountSats !== undefined && dest.amountSats !== amountSats) {
+      throw new UserError(`This invoice is for exactly ${fmtSats(dest.amountSats)}; you asked to pay ${fmtSats(amountSats)}. Omit the amount to pay the invoice as issued.`);
+    }
+    if (dest.expiresAt !== undefined && dest.expiresAt <= now()) throw new UserError("This invoice has expired. Ask the recipient for a new one.");
+    if (dest.minSats !== undefined && amountSats < dest.minSats) throw new UserError(`The recipient accepts at least ${fmtSats(dest.minSats)}.`);
+    if (dest.maxSats !== undefined && amountSats > dest.maxSats) throw new UserError(`The recipient accepts at most ${fmtSats(dest.maxSats)}.`);
+
+    const prepared = await wallet.prepareSend(dest, amountSats, input.memo);
+    const decision = evaluatePayment({
+      amountSats,
+      feeSats: prepared.feeSats,
+      spentLast24h: store.spentSince(now() - 86_400),
+      isSavedPayee: !!savedPayee,
+      limits: store.getLimits(),
+    });
+    if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent. Only the human can raise limits (set_limits needs their approval).`);
+
+    const row: QuoteRow = {
+      id: `q_${shortId()}`,
+      payee_id: savedPayee?.id ?? null,
+      destination: dest.value,
+      dest_type: dest.type,
+      amount_sats: amountSats,
+      amount_usd: amountUsd,
+      currency: input.currency,
+      fee_sats: prepared.feeSats,
+      btc_usd_rate: rate,
+      memo: input.memo ?? null,
+      created_at: now(),
+      expires_at: now() + this.deps.quoteTtlSecs,
+      status: "open",
+    };
+    store.insertQuote(row);
+    return {
+      quote_id: row.id,
+      payee: savedPayee ? { payee_id: savedPayee.id, name: savedPayee.name } : null,
+      destination: row.destination,
+      destination_type: row.dest_type,
+      amount_sats: amountSats,
+      amount_usd: amountUsd,
+      fee_sats: prepared.feeSats,
+      total_sats: amountSats + prepared.feeSats,
+      btc_usd_rate: rate,
+      expires_at: iso(row.expires_at),
+      needs_human_approval: decision.needsConfirmation,
+      summary: this.describe(row, savedPayee?.name),
+    };
+  }
+
+  async pay(quoteId: string, ctx: RequestContext = {}) {
+    const { store } = this.deps;
+    const quote = store.getQuote(quoteId);
+    if (!quote) throw new UserError(`No quote ${quoteId}. Call quote_payment first.`);
+    const existing = store.getPaymentByQuote(quoteId);
+    if (existing) return this.view(existing, "This quote was already used; returning the existing payment.");
+    if (quote.expires_at <= now()) {
+      store.setQuoteStatus(quoteId, "expired");
+      throw new UserError("This quote expired. Call quote_payment again for a fresh fee and rate.");
+    }
+
+    const decision = evaluatePayment({
+      amountSats: quote.amount_sats,
+      feeSats: quote.fee_sats,
+      spentLast24h: store.spentSince(now() - 86_400),
+      isSavedPayee: quote.payee_id !== null,
+      limits: store.getLimits(),
+    });
+    if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent.`);
+
+    const id = crypto.randomUUID();
+    store.insertPayment({ id, quote_id: quoteId, status: "awaiting_confirmation", created_at: now() });
+    store.setQuoteStatus(quoteId, "used");
+
+    if (!decision.needsConfirmation) return this.execute(id, "auto");
+
+    const summary = this.describe(quote, this.payeeName(quote));
+    const method = await this.pickMethod(ctx);
+
+    if (method === "passkey") {
+      const approval = this.deps
+        .passkey!.approve(this.approvalPrompt(quote))
+        .then(() => this.execute(id, "passkey" as const))
+        .catch((err) => {
+          this.cancel(id, errorMessage(err));
+          throw err;
+        });
+      const inline = await raceTimeout(approval, PASSKEY_INLINE_WAIT_MS);
+      if (inline.done) return inline.value;
+      approval.catch(() => {}); // settles later; the outcome lands in the DB
+      return this.view(store.getPayment(id)!, `Waiting for the human to approve with their passkey at ${this.deps.passkey!.url}. The payment sends as soon as they approve; check payment_status.`);
+    }
+
+    if (method === "elicitation") {
+      const answer = await ctx.elicit!(`Approve this payment?\n\n${summary}`);
+      if (answer === "accept") return this.execute(id, "elicitation");
+      this.cancel(id, "Declined by the human.");
+      throw new UserError("The human declined the payment. Nothing was sent.");
+    }
+
+    const code = this.deps.codes.issue(id);
+    const delivered = await deliverCode(this.deps.channels, `LightPay code: ${code}`, `${summary}\n\nConfirmation code: ${code}`);
+    return this.view(
+      store.getPayment(id)!,
+      `Awaiting human confirmation. A 6-digit code was sent to the human via ${delivered.join(", ") || "the server log"}. ` +
+        "Ask them for it, then call confirm_payment. Don't guess codes: 3 wrong tries cancel the payment.",
+    );
+  }
+
+  async confirm(paymentId: string, code: string) {
+    const payment = this.getPaymentOrThrow(paymentId);
+    if (payment.status !== "awaiting_confirmation") return this.view(payment, `Payment is already ${payment.status}.`);
+    if (!this.deps.codes.has(paymentId)) {
+      if (this.deps.passkey) throw new UserError(`This payment is approved with a passkey, not a code. Ask the human to approve it at ${this.deps.passkey.url}.`);
+    }
+    try {
+      this.deps.codes.verify(paymentId, code);
+    } catch (err) {
+      if (!this.deps.codes.has(paymentId)) this.cancel(paymentId, errorMessage(err));
+      throw err;
+    }
+    return this.execute(paymentId, "code");
+  }
+
+  status(paymentId: string) {
+    return this.view(this.getPaymentOrThrow(paymentId));
+  }
+
+  receipt(paymentId: string) {
+    const p = this.getPaymentOrThrow(paymentId);
+    if (p.status !== "sent") throw new UserError(`No receipt yet: payment is ${p.status}${p.error ? ` (${p.error})` : ""}.`);
+    const q = this.deps.store.getQuote(p.quote_id)!;
+    const name = this.payeeName(q);
+    const fee = p.fee_sats ?? q.fee_sats;
+    const lines = [
+      "LightPay payment receipt",
+      "------------------------",
+      `Payment ID : ${p.id}`,
+      `Paid to    : ${name ? `${name} <${q.destination}>` : q.destination}`,
+      `Amount     : ${fmtSats(q.amount_sats)}${q.amount_usd !== null ? ` (${fmtUsd(q.amount_usd)}${q.btc_usd_rate ? ` @ ${fmtUsd(q.btc_usd_rate)}/BTC` : ""})` : ""}`,
+      `Network fee: ${fmtSats(fee)}`,
+      `Total      : ${fmtSats(q.amount_sats + fee)}`,
+      ...(q.memo ? [`Memo       : ${q.memo}`] : []),
+      `Sent at    : ${p.sent_at ? iso(p.sent_at) : "unknown"}`,
+      `Approved by: ${p.approval === "auto" ? "policy (saved payee under auto-approve threshold)" : `human (${p.approval})`}`,
+      ...(p.preimage ? [`Preimage   : ${p.preimage}`, "", "The preimage proves payment: it hashes to the invoice's payment hash and only the recipient could reveal it."] : []),
+    ];
+    return {
+      payment_id: p.id,
+      payee: name,
+      destination: q.destination,
+      amount_sats: q.amount_sats,
+      amount_usd: q.amount_usd,
+      fee_sats: fee,
+      memo: q.memo,
+      sent_at: p.sent_at ? iso(p.sent_at) : null,
+      preimage: p.preimage,
+      wallet_payment_id: p.wallet_payment_id,
+      text: lines.join("\n"),
+    };
+  }
+
+  list(limit = 20, since?: string) {
+    const sinceTs = since ? Math.floor(Date.parse(since) / 1000) : undefined;
+    if (since && Number.isNaN(sinceTs)) throw new UserError("`since` must be an ISO date, e.g. 2026-10-01.");
+    return this.deps.store.listPayments(Math.min(Math.max(limit, 1), 200), sinceTs).map((p) => ({
+      payment_id: p.id,
+      status: p.status,
+      payee: p.payee_name,
+      destination: p.quote.destination,
+      amount_sats: p.quote.amount_sats,
+      amount_usd: p.quote.amount_usd,
+      fee_sats: p.fee_sats ?? p.quote.fee_sats,
+      memo: p.quote.memo,
+      created_at: iso(p.created_at),
+      error: p.error,
+    }));
+  }
+
+  // ---- limits ----
+
+  getLimits() {
+    return this.limitsView(this.deps.store.getLimits());
+  }
+
+  async setLimits(input: LimitsInput, ctx: RequestContext = {}) {
+    const current = this.deps.store.getLimits();
+    const toSats = async (v: number | undefined): Promise<number | undefined> => {
+      if (v === undefined) return undefined;
+      if (v < 0) throw new UserError("Limits can't be negative.");
+      if (input.currency === "usd") return usdToSats(v, await (await this.deps.wallet()).btcUsdRate());
+      if (!Number.isInteger(v)) throw new UserError("Limits in sats must be whole numbers.");
+      return v;
+    };
+    const next: LimitsRow = {
+      per_tx_sats: (await toSats(input.per_tx)) ?? current.per_tx_sats,
+      daily_sats: (await toSats(input.daily)) ?? current.daily_sats,
+      require_confirm_above_sats: (await toSats(input.require_confirm_above)) ?? current.require_confirm_above_sats,
+    };
+    if (next.per_tx_sats > next.daily_sats) throw new UserError("The per-payment limit can't exceed the daily limit.");
+
+    if (!loosensLimits(current, next)) {
+      this.deps.store.setLimits(next);
+      return { status: "applied", limits: this.limitsView(next) };
+    }
+
+    const summary = `Change spending limits\n${limitsDiff(current, next).join("\n")}`;
+    const method = await this.pickMethod(ctx);
+    if (method === "passkey") {
+      await this.deps.passkey!.approve({ title: "Raise spending limits?", detail: limitsDiff(current, next), action: "Approve with passkey" });
+      this.deps.store.setLimits(next);
+      return { status: "applied", approved_by: "passkey", limits: this.limitsView(next) };
+    }
+    if (method === "elicitation") {
+      if ((await ctx.elicit!(`Approve this change?\n\n${summary}`)) !== "accept") throw new UserError("The human declined the limit change.");
+      this.deps.store.setLimits(next);
+      return { status: "applied", approved_by: "elicitation", limits: this.limitsView(next) };
+    }
+    const changeId = `lc_${shortId()}`;
+    this.pendingLimits.set(changeId, next);
+    const code = this.deps.codes.issue(changeId);
+    const delivered = await deliverCode(this.deps.channels, `LightPay code: ${code}`, `${summary}\n\nConfirmation code: ${code}`);
+    return {
+      status: "awaiting_confirmation",
+      change_id: changeId,
+      message: `Raising limits needs the human's approval. A code was sent via ${delivered.join(", ") || "the server log"}; call confirm_limits with it.`,
+    };
+  }
+
+  confirmLimits(changeId: string, code: string) {
+    const next = this.pendingLimits.get(changeId);
+    if (!next) throw new UserError(`No pending limit change ${changeId}.`);
+    try {
+      this.deps.codes.verify(changeId, code);
+    } finally {
+      if (!this.deps.codes.has(changeId)) this.pendingLimits.delete(changeId);
+    }
+    this.deps.store.setLimits(next);
+    return { status: "applied", approved_by: "code", limits: this.limitsView(next) };
+  }
+
+  // ---- internals ----
+
+  private async pickMethod(ctx: RequestContext): Promise<Method> {
+    const mode = this.deps.approvalMode;
+    if (mode === "code") return "code";
+    if (mode === "passkey") {
+      if (!this.deps.passkey) throw new UserError("Approval mode is passkey, but this wallet has no passkey.");
+      return "passkey";
+    }
+    if (mode === "auto" && this.deps.passkey) return "passkey";
+    // Probe elicitation support without asking anything yet.
+    const canElicit = !!ctx.elicit;
+    if (mode === "elicit") {
+      if (!canElicit) throw new UserError("Approval mode is elicit, but this MCP client doesn't support elicitation.");
+      return "elicitation";
+    }
+    return canElicit ? "elicitation" : "code";
+  }
+
+  private async execute(paymentId: string, approval: "auto" | "passkey" | "elicitation" | "code") {
+    const { store } = this.deps;
+    // Atomic claim: whoever moves it to `sending` first is the only sender.
+    if (!store.transitionPayment(paymentId, "awaiting_confirmation", "sending")) return this.view(store.getPayment(paymentId)!);
+    const quote = store.getQuote(store.getPayment(paymentId)!.quote_id)!;
+    const fail = (error: string) => {
+      store.updatePayment(paymentId, { status: "failed", error, approval });
+      return this.view(store.getPayment(paymentId)!);
+    };
+
+    // Re-check limits at send time: other payments may have gone out while this one waited.
+    const decision = evaluatePayment({
+      amountSats: quote.amount_sats,
+      feeSats: quote.fee_sats,
+      // Exclude this payment, which already counts as `sending`.
+      spentLast24h: store.spentSince(now() - 86_400) - (quote.amount_sats + quote.fee_sats),
+      isSavedPayee: quote.payee_id !== null,
+      limits: store.getLimits(),
+    });
+    if (!decision.allowed) return fail(decision.reason);
+
+    try {
+      const wallet = await this.deps.wallet();
+      const dest = await wallet.parseDestination(quote.destination);
+      const prepared = await wallet.prepareSend(dest, quote.amount_sats, quote.memo ?? undefined);
+      if (prepared.amountSats !== quote.amount_sats) return fail(`amount changed from ${fmtSats(quote.amount_sats)} to ${fmtSats(prepared.amountSats)}; quote again`);
+      if (prepared.feeSats > quote.fee_sats + FEE_TOLERANCE(quote.fee_sats)) {
+        return fail(`network fee rose from ${fmtSats(quote.fee_sats)} to ${fmtSats(prepared.feeSats)}; quote again`);
+      }
+      const bal = await wallet.getBalance();
+      const rate = bal.stableBalanceActive ? await wallet.btcUsdRate() : 0;
+      const available = bal.sats + (bal.stableBalanceActive ? usdToSats(bal.stableUsd, rate) : 0);
+      const need = prepared.amountSats + prepared.feeSats;
+      if (need > available) return fail(`insufficient balance: need ${fmtSats(need)}, have ${fmtSats(available)}. Top up with fund_wallet.`);
+
+      store.updatePayment(paymentId, { approval, sent_at: now() });
+      const sent = await wallet.send(prepared, paymentId);
+      store.updatePayment(paymentId, {
+        status: sent.status === "completed" ? "sent" : sent.status === "failed" ? "failed" : "pending",
+        wallet_payment_id: sent.walletPaymentId,
+        preimage: sent.preimage ?? null,
+        fee_sats: sent.feeSats,
+        error: sent.status === "failed" ? "the wallet reported the payment as failed" : null,
+      });
+    } catch (err) {
+      this.deps.log?.(`payment ${paymentId} failed: ${errorMessage(err)}`);
+      return fail(errorMessage(err));
+    }
+    return this.view(store.getPayment(paymentId)!);
+  }
+
+  private cancel(paymentId: string, reason: string): void {
+    if (this.deps.store.transitionPayment(paymentId, "awaiting_confirmation", "cancelled")) {
+      this.deps.store.updatePayment(paymentId, { error: reason });
+    }
+  }
+
+  private getPaymentOrThrow(id: string): PaymentRow {
+    const p = this.deps.store.getPayment(id);
+    if (!p) throw new UserError(`No payment ${id}.`);
+    return p;
+  }
+
+  private payeeName(q: QuoteRow): string | undefined {
+    return q.payee_id ? this.deps.store.getPayee(q.payee_id)?.name : undefined;
+  }
+
+  private describe(q: QuoteRow, payeeName?: string): string {
+    const usd = q.amount_usd !== null ? ` (≈ ${fmtUsd(q.amount_usd)})` : "";
+    return [
+      `Pay ${fmtSats(q.amount_sats)}${usd}`,
+      `To: ${payeeName ? `${payeeName} · ${q.destination}` : `${q.destination} (not a saved payee)`}`,
+      `Network fee: ~${fmtSats(q.fee_sats)}`,
+      ...(q.memo ? [`Memo: ${q.memo}`] : []),
+    ].join("\n");
+  }
+
+  private approvalPrompt(q: QuoteRow): Prompt {
+    return { title: "Approve payment", detail: this.describe(q, this.payeeName(q)).split("\n"), action: "Approve with passkey", tone: "pay" };
+  }
+
+  private view(p: PaymentRow, message?: string) {
+    const q = this.deps.store.getQuote(p.quote_id)!;
+    return {
+      payment_id: p.id,
+      status: p.status,
+      payee: this.payeeName(q) ?? null,
+      destination: q.destination,
+      amount_sats: q.amount_sats,
+      amount_usd: q.amount_usd,
+      fee_sats: p.fee_sats ?? q.fee_sats,
+      memo: q.memo,
+      approval: p.approval,
+      preimage: p.preimage,
+      error: p.error,
+      created_at: iso(p.created_at),
+      sent_at: p.sent_at ? iso(p.sent_at) : null,
+      ...(message ? { message } : {}),
+    };
+  }
+
+  private limitsView(l: LimitsRow) {
+    return {
+      per_tx_sats: l.per_tx_sats,
+      daily_sats: l.daily_sats,
+      require_confirm_above_sats: l.require_confirm_above_sats,
+      spent_last_24h_sats: this.deps.store.spentSince(now() - 86_400),
+      note:
+        l.require_confirm_above_sats > 0
+          ? `Payments up to ${fmtSats(l.require_confirm_above_sats)} to saved payees go out without asking; everything else needs the human's approval.`
+          : "Every payment needs the human's approval.",
+    };
+  }
+}
+
+function limitsDiff(a: LimitsRow, b: LimitsRow): string[] {
+  const row = (label: string, x: number, y: number) => `${label}: ${fmtSats(x)}${x === y ? "" : ` → ${fmtSats(y)}`}`;
+  return [
+    row("Per payment", a.per_tx_sats, b.per_tx_sats),
+    row("Per day", a.daily_sats, b.daily_sats),
+    row("Auto-approve up to", a.require_confirm_above_sats, b.require_confirm_above_sats),
+  ];
+}
+
+async function raceTimeout<T>(p: Promise<T>, ms: number): Promise<{ done: true; value: T } | { done: false }> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<{ done: false }>((resolve) => (timer = setTimeout(() => resolve({ done: false }), ms)));
+  try {
+    return await Promise.race([p.then((value) => ({ done: true as const, value })), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const shortId = () => crypto.randomBytes(6).toString("base64url");
+const iso = (ts: number) => new Date(ts * 1000).toISOString();
+const round2 = (n: number) => Math.round(n * 100) / 100;

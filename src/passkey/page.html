@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LightPay Passkey</title>
+<style>
+  :root { --bg: #f6f5f1; --card: #ffffff; --ink: #1c1b18; --muted: #6b675e; --line: #e4e1d8; --accent: #e8890c; --accent-ink: #1c1b18; --ok: #2f7d4f; --err: #b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141412; --card: #1d1c19; --ink: #f1efe8; --muted: #a39f94; --line: #2e2c27; --accent: #f5a524; --accent-ink: #141412; --ok: #5cc28a; --err: #ff8a80; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px; background: var(--bg); color: var(--ink);
+         font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width: 100%; max-width: 440px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 28px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--muted); font-size: 14px; margin-bottom: 20px; }
+  .brand svg { color: var(--accent); }
+  h1 { font-size: 22px; line-height: 1.25; margin: 0 0 12px; }
+  ul { list-style: none; padding: 0; margin: 0 0 24px; border-top: 1px solid var(--line); }
+  li { padding: 10px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  button { width: 100%; padding: 14px 16px; border: 0; border-radius: 10px; background: var(--ink); color: var(--bg); font: inherit; font-weight: 600; cursor: pointer; }
+  button.pay { background: var(--accent); color: var(--accent-ink); }
+  button.secondary { background: transparent; color: var(--muted); margin-top: 8px; }
+  button:disabled { opacity: .5; cursor: progress; }
+  .status { color: var(--muted); margin: 0; }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+  .foot { margin-top: 20px; font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>
+    LightPay
+  </div>
+  <div id="view"><h1>Connecting…</h1><p class="status">Waiting for the LightPay server.</p></div>
+  <p class="foot">Approvals happen only here, with your passkey. Your AI agent can't approve on your behalf. Keep this tab open while the agent works.</p>
+</main>
+<script type="module">
+  const CONFIG = __CONFIG__;
+  const view = document.getElementById("view");
+  const headers = { "x-lightpay-token": CONFIG.token };
+
+  let provider;
+  try {
+    const { PasskeyProvider } = await import("/sdk/passkey-prf-provider/index.js");
+    provider = new PasskeyProvider(
+      { rpId: "localhost", rpName: CONFIG.rpName, userName: CONFIG.userName },
+      { hints: ["client-device"] },
+    );
+  } catch (err) {
+    render({ title: "Couldn't load the passkey module", status: String(err), tone: "err" });
+    throw err;
+  }
+
+  // Uint8Array <-> JSON, matching the Node side.
+  const enc = (v) =>
+    v instanceof Uint8Array ? { $b64: btoa(String.fromCharCode(...v)) }
+    : Array.isArray(v) ? v.map(enc)
+    : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)]))
+    : v;
+  const dec = (v) =>
+    v && typeof v === "object" && "$b64" in v ? Uint8Array.from(atob(v.$b64), (c) => c.charCodeAt(0))
+    : Array.isArray(v) ? v.map(dec)
+    : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, dec(x)]))
+    : v;
+
+  function el(tag, props = {}, text) {
+    const n = Object.assign(document.createElement(tag), props);
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  function render({ title, detail = [], status, tone, button, secondary }) {
+    view.replaceChildren();
+    view.append(el("h1", {}, title));
+    if (detail.length) {
+      const ul = el("ul");
+      for (const line of detail) ul.append(el("li", {}, line));
+      view.append(ul);
+    }
+    if (button) view.append(button);
+    if (secondary) view.append(secondary);
+    if (status) view.append(el("p", { className: `status ${tone ?? ""}` }, status));
+  }
+
+  async function post(body) {
+    await fetch("/api/result", { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  }
+
+  async function run(job) {
+    const args = dec(job.args);
+    if (job.method === "isSupported") return provider.isSupported();
+    if (job.method === "deriveSeeds") return provider.deriveSeeds(args[0], args[1] ?? {});
+    if (job.method === "createPasskey") return provider.createPasskey(args[0] ?? [], args[1] ?? []);
+    throw new Error(`unknown method ${job.method}`);
+  }
+
+  function handle(job) {
+    // isSupported needs no user gesture.
+    if (job.method === "isSupported") {
+      return run(job).then((value) => post({ id: job.id, ok: true, value }), (e) => post({ id: job.id, ok: false, error: { name: e.name, message: e.message } }));
+    }
+    return new Promise((resolve) => {
+      const button = el("button", { className: job.prompt.tone === "pay" ? "pay" : "" }, job.prompt.action);
+      const secondary = el("button", { className: "secondary" }, "Decline");
+      button.onclick = async () => {
+        button.disabled = secondary.disabled = true;
+        button.textContent = "Waiting for your passkey…";
+        try {
+          const value = await run(job);
+          await post({ id: job.id, ok: true, value: enc(value) });
+          render({ title: "Done", status: "You can return to your agent.", tone: "ok" });
+        } catch (e) {
+          await post({ id: job.id, ok: false, error: { name: e.name, message: e.message } });
+          render({ title: "Not completed", status: `${e.name}: ${e.message}`, tone: "err" });
+        }
+        resolve();
+      };
+      secondary.onclick = async () => {
+        await post({ id: job.id, ok: false, error: { name: "PasskeyUserCancelledError", message: "Declined by the user" } });
+        render({ title: "Declined", status: "Nothing was approved.", tone: "err" });
+        resolve();
+      };
+      render({ title: job.prompt.title, detail: job.prompt.detail, button, secondary });
+      document.title = `• ${job.prompt.title}`;
+      window.focus();
+    });
+  }
+
+  let idleShown = false;
+  for (;;) {
+    try {
+      const res = await fetch("/api/next", { headers });
+      if (res.status === 403) { render({ title: "Session ended", status: "Open the latest link from LightPay.", tone: "err" }); break; }
+      const job = await res.json();
+      if (job.id) { await handle(job); idleShown = false; document.title = "LightPay Passkey"; continue; }
+      if (!idleShown && !view.querySelector("button")) {
+        render({ title: "Ready", status: "Nothing to approve right now. Prompts appear here as your agent works." });
+        idleShown = true;
+      }
+    } catch {
+      render({ title: "LightPay server not reachable", status: "Retrying…", tone: "err" });
+      idleShown = false;
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+</script>
+</body>
+</html>

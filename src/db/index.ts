@@ -1,0 +1,269 @@
+import Database from "better-sqlite3";
+import type { DestinationType } from "../wallet/types.js";
+
+export type Currency = "sats" | "usd";
+export type QuoteStatus = "open" | "used" | "expired";
+export type PaymentStatus =
+  | "awaiting_confirmation"
+  | "sending"
+  | "pending"
+  | "sent"
+  | "failed"
+  | "cancelled";
+
+export interface PayeeRow {
+  id: string;
+  name: string;
+  destination: string;
+  dest_type: DestinationType;
+  note: string | null;
+  created_at: number;
+}
+
+export interface QuoteRow {
+  id: string;
+  payee_id: string | null;
+  destination: string;
+  dest_type: DestinationType;
+  amount_sats: number;
+  amount_usd: number | null;
+  currency: Currency;
+  fee_sats: number;
+  btc_usd_rate: number | null;
+  memo: string | null;
+  created_at: number;
+  expires_at: number;
+  status: QuoteStatus;
+}
+
+export interface PaymentRow {
+  id: string;
+  quote_id: string;
+  status: PaymentStatus;
+  approval: "auto" | "passkey" | "elicitation" | "code" | null;
+  wallet_payment_id: string | null;
+  preimage: string | null;
+  fee_sats: number | null;
+  error: string | null;
+  created_at: number;
+  sent_at: number | null;
+}
+
+export interface LimitsRow {
+  per_tx_sats: number;
+  daily_sats: number;
+  require_confirm_above_sats: number;
+}
+
+export const DEFAULT_LIMITS: LimitsRow = { per_tx_sats: 50_000, daily_sats: 200_000, require_confirm_above_sats: 0 };
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS payees (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  destination TEXT NOT NULL,
+  dest_type   TEXT NOT NULL,
+  note        TEXT,
+  created_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quotes (
+  id           TEXT PRIMARY KEY,
+  payee_id     TEXT REFERENCES payees(id),
+  destination  TEXT NOT NULL,
+  dest_type    TEXT NOT NULL,
+  amount_sats  INTEGER NOT NULL,
+  amount_usd   REAL,
+  currency     TEXT NOT NULL,
+  fee_sats     INTEGER NOT NULL,
+  btc_usd_rate REAL,
+  memo         TEXT,
+  created_at   INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  status       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS payments (
+  id                TEXT PRIMARY KEY,
+  quote_id          TEXT NOT NULL UNIQUE REFERENCES quotes(id),
+  status            TEXT NOT NULL,
+  approval          TEXT,
+  wallet_payment_id TEXT,
+  preimage          TEXT,
+  fee_sats          INTEGER,
+  error             TEXT,
+  created_at        INTEGER NOT NULL,
+  sent_at           INTEGER
+);
+CREATE INDEX IF NOT EXISTS payments_wallet_id ON payments(wallet_payment_id);
+CREATE TABLE IF NOT EXISTS limits (
+  id                         INTEGER PRIMARY KEY CHECK (id = 1),
+  per_tx_sats                INTEGER NOT NULL,
+  daily_sats                 INTEGER NOT NULL,
+  require_confirm_above_sats INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  tool       TEXT NOT NULL,
+  args_json  TEXT NOT NULL,
+  ok         INTEGER NOT NULL,
+  result     TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+`;
+
+export const now = (): number => Math.floor(Date.now() / 1000);
+
+/** Thin repository over SQLite. All timestamps are unix seconds. */
+export class Store {
+  readonly db: Database.Database;
+
+  constructor(file: string) {
+    this.db = new Database(file);
+    this.db.pragma("journal_mode = WAL");
+    this.db.pragma("foreign_keys = ON");
+    this.db.exec(SCHEMA);
+    this.db
+      .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
+      .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // payees
+
+  insertPayee(p: PayeeRow): void {
+    this.db
+      .prepare("INSERT INTO payees (id, name, destination, dest_type, note, created_at) VALUES (@id, @name, @destination, @dest_type, @note, @created_at)")
+      .run(p);
+  }
+
+  getPayee(id: string): PayeeRow | undefined {
+    return this.db.prepare("SELECT * FROM payees WHERE id = ?").get(id) as PayeeRow | undefined;
+  }
+
+  findPayeeByName(name: string): PayeeRow | undefined {
+    return this.db.prepare("SELECT * FROM payees WHERE name = ?").get(name) as PayeeRow | undefined;
+  }
+
+  findPayeeByDestination(destination: string): PayeeRow | undefined {
+    return this.db.prepare("SELECT * FROM payees WHERE destination = ?").get(destination) as PayeeRow | undefined;
+  }
+
+  listPayees(): PayeeRow[] {
+    return this.db.prepare("SELECT * FROM payees ORDER BY name").all() as PayeeRow[];
+  }
+
+  deletePayee(id: string): boolean {
+    this.db.prepare("UPDATE quotes SET payee_id = NULL WHERE payee_id = ?").run(id);
+    return this.db.prepare("DELETE FROM payees WHERE id = ?").run(id).changes > 0;
+  }
+
+  // quotes
+
+  insertQuote(q: QuoteRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO quotes (id, payee_id, destination, dest_type, amount_sats, amount_usd, currency, fee_sats, btc_usd_rate, memo, created_at, expires_at, status)
+         VALUES (@id, @payee_id, @destination, @dest_type, @amount_sats, @amount_usd, @currency, @fee_sats, @btc_usd_rate, @memo, @created_at, @expires_at, @status)`,
+      )
+      .run(q);
+  }
+
+  getQuote(id: string): QuoteRow | undefined {
+    return this.db.prepare("SELECT * FROM quotes WHERE id = ?").get(id) as QuoteRow | undefined;
+  }
+
+  setQuoteStatus(id: string, status: QuoteStatus): void {
+    this.db.prepare("UPDATE quotes SET status = ? WHERE id = ?").run(status, id);
+  }
+
+  // payments
+
+  insertPayment(p: Pick<PaymentRow, "id" | "quote_id" | "status" | "created_at">): void {
+    this.db.prepare("INSERT INTO payments (id, quote_id, status, created_at) VALUES (@id, @quote_id, @status, @created_at)").run(p);
+  }
+
+  getPayment(id: string): PaymentRow | undefined {
+    return this.db.prepare("SELECT * FROM payments WHERE id = ?").get(id) as PaymentRow | undefined;
+  }
+
+  getPaymentByQuote(quoteId: string): PaymentRow | undefined {
+    return this.db.prepare("SELECT * FROM payments WHERE quote_id = ?").get(quoteId) as PaymentRow | undefined;
+  }
+
+  /**
+   * Atomically moves a payment from one status to another. Returns false if
+   * it wasn't in `from`, so two concurrent confirmations can't both send.
+   */
+  transitionPayment(id: string, from: PaymentStatus, to: PaymentStatus): boolean {
+    return this.db.prepare("UPDATE payments SET status = ? WHERE id = ? AND status = ?").run(to, id, from).changes === 1;
+  }
+
+  updatePayment(id: string, fields: Partial<Omit<PaymentRow, "id" | "quote_id" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const set = keys.map((k) => `${k} = @${k}`).join(", ");
+    this.db.prepare(`UPDATE payments SET ${set} WHERE id = @id`).run({ ...fields, id });
+  }
+
+  updatePaymentByWalletId(walletPaymentId: string, fields: Pick<PaymentRow, "status"> & Partial<Pick<PaymentRow, "preimage" | "fee_sats">>): number {
+    const row = this.db.prepare("SELECT id, status FROM payments WHERE wallet_payment_id = ?").get(walletPaymentId) as
+      | { id: string; status: PaymentStatus }
+      | undefined;
+    // A terminal status from the SDK is authoritative; never downgrade a sent payment.
+    if (!row || row.status === "sent") return 0;
+    const clean = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
+    this.updatePayment(row.id, clean);
+    return 1;
+  }
+
+  listPayments(limit: number, since?: number): Array<PaymentRow & { quote: QuoteRow; payee_name: string | null }> {
+    const rows = this.db
+      .prepare(
+        `SELECT p.*, pe.name AS payee_name FROM payments p
+         JOIN quotes q ON q.id = p.quote_id
+         LEFT JOIN payees pe ON pe.id = q.payee_id
+         WHERE p.created_at >= ?
+         ORDER BY p.created_at DESC, p.rowid DESC LIMIT ?`,
+      )
+      .all(since ?? 0, limit) as Array<PaymentRow & { payee_name: string | null }>;
+    return rows.map((r) => ({ ...r, quote: this.getQuote(r.quote_id)! }));
+  }
+
+  /** Sats committed (amount + fee) by payments that left, or are leaving, the wallet since `since`. */
+  spentSince(since: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(q.amount_sats + COALESCE(p.fee_sats, q.fee_sats)), 0) AS total
+         FROM payments p JOIN quotes q ON q.id = p.quote_id
+         WHERE p.status IN ('sending', 'pending', 'sent') AND COALESCE(p.sent_at, p.created_at) >= ?`,
+      )
+      .get(since) as { total: number };
+    return row.total;
+  }
+
+  // limits
+
+  getLimits(): LimitsRow {
+    return this.db.prepare("SELECT per_tx_sats, daily_sats, require_confirm_above_sats FROM limits WHERE id = 1").get() as LimitsRow;
+  }
+
+  setLimits(l: LimitsRow): void {
+    this.db
+      .prepare("UPDATE limits SET per_tx_sats = @per_tx_sats, daily_sats = @daily_sats, require_confirm_above_sats = @require_confirm_above_sats WHERE id = 1")
+      .run(l);
+  }
+
+  // audit
+
+  audit(tool: string, args: unknown, ok: boolean, result: string): void {
+    this.db
+      .prepare("INSERT INTO audit_log (tool, args_json, ok, result, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(tool, JSON.stringify(args ?? {}), ok ? 1 : 0, result.slice(0, 2000), now());
+  }
+
+  recentAudit(limit: number): Array<{ tool: string; args_json: string; ok: number; result: string; created_at: number }> {
+    return this.db.prepare("SELECT tool, args_json, ok, result, created_at FROM audit_log ORDER BY id DESC LIMIT ?").all(limit) as never;
+  }
+}

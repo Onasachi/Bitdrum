@@ -1,0 +1,250 @@
+import path from "node:path";
+import { connect, defaultConfig } from "@breeztech/breez-sdk-spark";
+import type {
+  BreezSdk,
+  InputType,
+  LnurlPayRequestDetails,
+  Payment,
+  PrepareLnurlPayResponse,
+  PrepareSendPaymentResponse,
+  SdkEvent,
+  Seed,
+} from "breez-types";
+import type { Network } from "../config.js";
+import { classifyDestination } from "../destinations.js";
+import { UserError } from "../errors.js";
+import type {
+  Balance,
+  FundingMethod,
+  FundingRequest,
+  ParsedDestination,
+  PreparedSend,
+  SentPayment,
+  WalletPaymentStatus,
+  WalletPaymentUpdate,
+  WalletProvider,
+} from "./types.js";
+
+/** Breez's USD Stable Balance token (USDB on Spark). Mainnet only. */
+const USDB = {
+  label: "USDB",
+  tokenIdentifier: "btkn1xgrvjwey5ngcagvap2dzzvsy4uk8ua9x69k82dwvt5e7ef9drm9qztux87",
+};
+const RATE_CACHE_MS = 60_000;
+
+type Handle =
+  | { kind: "lnurl"; prepared: PrepareLnurlPayResponse }
+  | { kind: "send"; prepared: PrepareSendPaymentResponse; isBolt11: boolean };
+
+export interface BreezWalletOptions {
+  network: Network;
+  /** From passkey login or the encrypted mnemonic. */
+  seed: Seed;
+  dataDir: string;
+  apiKey?: string;
+  log?: (msg: string) => void;
+}
+
+export class BreezWallet implements WalletProvider {
+  readonly name = "breez-spark";
+  private listeners: Array<(u: WalletPaymentUpdate) => void> = [];
+  private rateCache?: { value: number; at: number };
+
+  private constructor(
+    private readonly sdk: BreezSdk,
+    private readonly network: Network,
+  ) {}
+
+  static async connect(opts: BreezWalletOptions): Promise<BreezWallet> {
+    if (opts.network === "mainnet" && !opts.apiKey) {
+      throw new Error("BREEZ_API_KEY is required on mainnet. Request one at https://breez.technology/request-api-key/");
+    }
+    const config = defaultConfig(opts.network);
+    if (opts.apiKey) config.apiKey = opts.apiKey;
+    if (opts.network === "mainnet") {
+      // Sats stay the default; the user opts into dollars with set_stable_balance.
+      config.stableBalanceConfig = { tokens: [USDB] };
+    }
+    const sdk = (await connect({
+      config,
+      seed: opts.seed,
+      storageDir: path.join(opts.dataDir, "breez"),
+    })) as BreezSdk;
+    const wallet = new BreezWallet(sdk, opts.network);
+    await sdk.addEventListener({ onEvent: (e: SdkEvent) => wallet.handleEvent(e) });
+    opts.log?.(`Breez SDK connected (${opts.network})`);
+    return wallet;
+  }
+
+  private handleEvent(e: SdkEvent): void {
+    if (e.type !== "paymentSucceeded" && e.type !== "paymentPending" && e.type !== "paymentFailed") return;
+    const update: WalletPaymentUpdate = {
+      walletPaymentId: e.payment.id,
+      status: e.payment.status as WalletPaymentStatus,
+      preimage: preimageOf(e.payment),
+      feeSats: Number(e.payment.fees),
+    };
+    for (const l of this.listeners) l(update);
+  }
+
+  onPaymentUpdate(listener: (u: WalletPaymentUpdate) => void): void {
+    this.listeners.push(listener);
+  }
+
+  async getBalance(): Promise<Balance> {
+    const info = await this.sdk.getInfo({ ensureSynced: false });
+    const supported = this.network === "mainnet";
+    let stableUsd = 0;
+    let active = false;
+    if (supported) {
+      const token = info.tokenBalances.get(USDB.tokenIdentifier);
+      if (token) stableUsd = Number(token.balance) / 10 ** token.tokenMetadata.decimals;
+      const settings = await this.sdk.getUserSettings();
+      active = settings.stableBalanceActiveLabel !== undefined;
+    }
+    return { sats: info.balanceSats, stableUsd, stableBalanceActive: active, stableBalanceSupported: supported };
+  }
+
+  async btcUsdRate(): Promise<number> {
+    if (this.rateCache && Date.now() - this.rateCache.at < RATE_CACHE_MS) return this.rateCache.value;
+    const { rates } = await this.sdk.listFiatRates();
+    const usd = rates.find((r) => r.coin === "USD");
+    if (!usd) throw new Error("The Breez fiat rate service returned no USD rate.");
+    this.rateCache = { value: usd.value, at: Date.now() };
+    return usd.value;
+  }
+
+  async parseDestination(input: string): Promise<ParsedDestination> {
+    const { type, value } = classifyDestination(input);
+    const parsed = await this.resolve(value);
+    switch (parsed.type) {
+      case "lightningAddress":
+        return { type, value, ...lnurlRange(parsed.payRequest) };
+      case "lnurlPay":
+        return { type, value, ...lnurlRange(parsed) };
+      case "bolt11Invoice":
+        return {
+          type,
+          value,
+          amountSats: parsed.amountMsat === undefined ? undefined : Math.ceil(parsed.amountMsat / 1000),
+          expiresAt: parsed.timestamp + parsed.expiry,
+          description: parsed.description,
+        };
+      case "sparkAddress":
+      case "sparkInvoice":
+        return { type, value };
+      default:
+        throw new UserError(`"${value}" resolved to an unsupported payment type (${parsed.type}).`);
+    }
+  }
+
+  private async resolve(value: string): Promise<InputType> {
+    try {
+      return await this.sdk.parse(value);
+    } catch (err) {
+      throw new UserError(`Could not resolve "${value}": ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async prepareSend(dest: ParsedDestination, amountSats: number, memo?: string): Promise<PreparedSend> {
+    if (dest.type === "lightning_address" || dest.type === "lnurl") {
+      const parsed = await this.resolve(dest.value);
+      const payRequest = toPayRequest(parsed);
+      const comment = memo && payRequest.commentAllowed > 0 ? memo.slice(0, payRequest.commentAllowed) : undefined;
+      const prepared = await this.sdk.prepareLnurlPay({ amount: BigInt(amountSats), payRequest, comment });
+      const handle: Handle = { kind: "lnurl", prepared };
+      return { destination: dest, amountSats: prepared.amountSats, feeSats: prepared.feeSats, handle };
+    }
+
+    const isBolt11 = dest.type === "bolt11";
+    const prepared = await this.sdk.prepareSendPayment({
+      paymentRequest: { type: "input", input: dest.value },
+      // Invoices that carry an amount must be paid exactly; don't override it.
+      amount: isBolt11 && dest.amountSats !== undefined ? undefined : BigInt(amountSats),
+    });
+    const handle: Handle = { kind: "send", prepared, isBolt11 };
+    return { destination: dest, amountSats: Number(prepared.amount), feeSats: sendFee(prepared), handle };
+  }
+
+  async send(prepared: PreparedSend, idempotencyKey: string): Promise<SentPayment> {
+    const handle = prepared.handle as Handle;
+    const payment =
+      handle.kind === "lnurl"
+        ? (await this.sdk.lnurlPay({ prepareResponse: handle.prepared, idempotencyKey })).payment
+        : (
+            await this.sdk.sendPayment({
+              prepareResponse: handle.prepared,
+              idempotencyKey,
+              options: handle.isBolt11 ? { type: "bolt11Invoice", preferSpark: false, completionTimeoutSecs: 30 } : undefined,
+            })
+          ).payment;
+    return {
+      walletPaymentId: payment.id,
+      status: payment.status as WalletPaymentStatus,
+      feeSats: Number(payment.fees),
+      preimage: preimageOf(payment),
+    };
+  }
+
+  async receive(method: FundingMethod, amountSats?: number, description = "LightPay wallet top-up"): Promise<FundingRequest> {
+    if (method === "lightning" && this.network !== "mainnet") {
+      throw new UserError("Lightning isn't available on regtest. Fund with method \"onchain\" (faucet) or \"spark\".");
+    }
+    const res = await this.sdk.receivePayment({
+      paymentMethod:
+        method === "lightning"
+          ? { type: "bolt11Invoice", description, amountSats }
+          : method === "onchain"
+            ? { type: "bitcoinAddress" }
+            : { type: "sparkAddress" },
+    });
+    const lnAddress = method === "lightning" ? (await this.sdk.getLightningAddress())?.lightningAddress : undefined;
+    return { method, paymentRequest: res.paymentRequest, feeSats: Number(res.fee), lightningAddress: lnAddress };
+  }
+
+  async setStableBalance(enabled: boolean): Promise<void> {
+    if (this.network !== "mainnet") {
+      throw new UserError("USD Stable Balance (USDB) is only available on mainnet.");
+    }
+    await this.sdk.updateUserSettings({
+      stableBalanceActiveLabel: enabled ? { type: "set", label: USDB.label } : { type: "unset" },
+    });
+  }
+
+  async close(): Promise<void> {
+    await this.sdk.disconnect();
+  }
+}
+
+function lnurlRange(req: LnurlPayRequestDetails): Pick<ParsedDestination, "minSats" | "maxSats" | "description"> {
+  return { minSats: Math.ceil(req.minSendable / 1000), maxSats: Math.floor(req.maxSendable / 1000) };
+}
+
+function toPayRequest(parsed: InputType): LnurlPayRequestDetails {
+  if (parsed.type === "lightningAddress") return parsed.payRequest;
+  if (parsed.type === "lnurlPay") {
+    const { type: _type, ...details } = parsed;
+    return details;
+  }
+  throw new UserError(`Expected a Lightning address or LNURL-pay, got ${parsed.type}.`);
+}
+
+function sendFee(prepared: PrepareSendPaymentResponse): number {
+  const m = prepared.paymentMethod;
+  switch (m.type) {
+    case "bolt11Invoice":
+      return m.lightningFeeSats;
+    case "sparkAddress":
+    case "sparkInvoice":
+      return Number(m.fee);
+    default:
+      throw new UserError(`Unsupported send method: ${m.type}.`);
+  }
+}
+
+function preimageOf(payment: Payment): string | undefined {
+  const d = payment.details;
+  if (d?.type === "lightning") return d.htlcDetails.preimage;
+  if (d?.type === "spark") return d.htlcDetails?.preimage;
+  return undefined;
+}
