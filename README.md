@@ -48,9 +48,16 @@ Try it without any wallet: `BITDRUM_WALLET=fake` runs an in-memory demo wallet w
 
 **Networks.** `regtest` is free and needs no API key, but supports only Spark and on-chain payments; get test coins from the [Lightspark faucet](https://app.lightspark.com/regtest-faucet). Lightning, Stable Balance and stablecoin payouts are mainnet only. Set `BITDRUM_NETWORK=mainnet` and `BREEZ_API_KEY`, then run `setup` again (each network has its own wallet).
 
-## Use it from your phone (remote mode)
+## Hosted: anyone can use it from their phone
 
-`serve --http` runs Bitdrum as a remote MCP server, which you add once as a **custom connector on claude.ai** and then use from the Claude iPhone/Android apps. Approvals happen in Safari with Face ID.
+`serve --http` runs Bitdrum as a public service. Anyone opens the home page, taps **Create my wallet**, confirms with Face ID, and gets a **personal connector URL** for claude.ai, which then also works in the Claude iPhone/Android apps. Every user has their own wallet, passkey, payees and limits; nobody can reach anyone else's.
+
+- **Sign up:** home page → *Create my wallet* → passkey → copy your connector URL → claude.ai *Settings → Connectors → Add custom connector*.
+- **Lost the URL?** Home page → *Sign in* with your passkey → you get a new URL and the old one stops working.
+- **Payments:** Claude gives you a link, you approve with Face ID, the payment sends.
+- **Idle wallets** are closed after 20 minutes; the next request asks you to unlock with Face ID.
+
+**Custody, honestly:** keys are derived from each user's passkey and never written to disk, but while a wallet is unlocked the server holds its keys in memory to sign payments. Run your own instance (below, or stdio mode) for full self-custody. Hosting wallets for the public may be regulated where you operate.
 
 **Deploy on Render** as a *Web Service* (Node):
 
@@ -59,16 +66,15 @@ Try it without any wallet: `BITDRUM_WALLET=fake` runs an in-memory demo wallet w
 | Build command | `npm ci && npm run build` |
 | Start command | `node dist/cli.js serve --http` |
 | Instance | Starter (free instances sleep and lose data) |
+| Health check path | `/healthz` |
 | Disk | mount path `/var/data`, 1 GB |
-| Env | `BITDRUM_HOME=/var/data`, `BITDRUM_NETWORK`, `BREEZ_API_KEY`, `BITDRUM_SECRET` (24+ random characters) |
+| Env | `BITDRUM_HOME=/var/data`, `BITDRUM_NETWORK`, `BREEZ_API_KEY`; optional `BITDRUM_SECRET` for a single owner wallet |
 
-Render provides `RENDER_EXTERNAL_URL` and `PORT`; elsewhere set `BITDRUM_PUBLIC_URL` (must be https).
+Render provides `RENDER_EXTERNAL_URL` and `PORT`; elsewhere set `BITDRUM_PUBLIC_URL` (must be https). Memory is about 90 MB plus 5–10 MB per open wallet; `BITDRUM_MAX_ACTIVE_WALLETS` (default 20) and `BITDRUM_IDLE_MINUTES` (default 20) bound it.
 
-**Connect:** on claude.ai, go to *Settings → Connectors → Add custom connector* and enter `https://<your-service>.onrender.com/mcp/<BITDRUM_SECRET>`. Then, in the Claude app, ask "what's my Bitdrum balance?". The first time, Claude replies with a link: open it, tap **Create passkey**, and confirm with Face ID. That creates your wallet. Payments work the same way: Claude gives you a link, you approve with Face ID, and the payment sends.
+**Why connector URLs contain a secret token:** the server is on the public internet so Claude's cloud can reach it. The token identifies the user and keeps everyone else out. Treat it like a password; signing in again replaces it. OAuth login is on the roadmap.
 
-**Why the URL has a secret:** the server is on the public internet so Claude's cloud can reach it. The secret is what stops anyone else from connecting their own Claude to your wallet server to read your balance and history or spam you with approval requests (they could never move money without your passkey). Treat the connector URL like a password; if it leaks, change `BITDRUM_SECRET` and update the connector. OAuth login is on the roadmap.
-
-**The passkey is bound to the domain.** Pick your final service name (or custom domain) *before* creating the wallet: the same passkey on another domain opens a different, empty wallet. Requires iOS 18+ / a browser with passkey PRF support.
+**Passkeys are bound to the domain.** Choose the final domain before people sign up: the same passkey on another domain opens a different, empty wallet. Requires iOS 18+ / a browser with passkey PRF support.
 
 ## Tools
 

@@ -26,9 +26,12 @@ export interface Prompt {
   /** Button label. */
   action: string;
   tone?: "default" | "pay";
+  /** Text shown in a copy box (e.g. a connector URL). */
+  copy?: string;
 }
 
-export type BridgeMethod = "deriveSeeds" | "createPasskey" | "isSupported";
+/** `show` displays a prompt with no ceremony and resolves once the page has rendered it. */
+export type BridgeMethod = "deriveSeeds" | "createPasskey" | "isSupported" | "show";
 
 interface Job {
   id: string;
@@ -70,6 +73,11 @@ export class PasskeyBridge {
   private lastSeen = 0;
 
   constructor(private readonly opts: BridgeOptions) {}
+
+  /** Session token: identifies this bridge's page and API calls. */
+  get sessionToken(): string {
+    return this.token;
+  }
 
   get url(): string {
     return `${this.opts.origin ?? `http://localhost:${this.port}`}/?t=${this.token}`;
@@ -113,6 +121,11 @@ export class PasskeyBridge {
     this.waiters = [];
     await new Promise<void>((resolve) => (this.server ? this.server.close(() => resolve()) : resolve()));
     this.server = undefined;
+  }
+
+  /** A ceremony is queued or in progress. */
+  get busy(): boolean {
+    return this.queue.length > 0 || this.active.size > 0;
   }
 
   /** True if the page polled recently, so a queued ceremony will be seen without opening a new tab. */
@@ -179,7 +192,7 @@ export class PasskeyBridge {
     }
 
     if (url.pathname.startsWith("/sdk/")) {
-      this.serveSdkFile(url.pathname.slice("/sdk/".length), res);
+      serveSdkFile(url.pathname.slice("/sdk/".length), res);
       return true;
     }
     if (url.pathname !== "/" && !url.pathname.startsWith("/api/")) return false;
@@ -235,16 +248,25 @@ export class PasskeyBridge {
     return false;
   }
 
-  private serveSdkFile(rel: string, res: http.ServerResponse): void {
-    const file = path.normalize(path.join(SDK_WEB_DIR, rel));
-    if (!file.startsWith(SDK_WEB_DIR + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
-      res.writeHead(404).end();
-      return;
-    }
-    const type = file.endsWith(".wasm") ? "application/wasm" : file.endsWith(".js") ? "text/javascript" : "application/octet-stream";
-    res.writeHead(200, { "Content-Type": type, "Cache-Control": "max-age=3600" });
-    fs.createReadStream(file).pipe(res);
+}
+
+/** Serves the Breez SDK's browser build, which the passkey page imports. */
+export function serveSdkFile(rel: string, res: http.ServerResponse): void {
+  const file = path.normalize(path.join(SDK_WEB_DIR, rel));
+  if (!file.startsWith(SDK_WEB_DIR + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    res.writeHead(404).end();
+    return;
   }
+  const type = file.endsWith(".wasm") ? "application/wasm" : file.endsWith(".js") ? "text/javascript" : "application/octet-stream";
+  res.writeHead(200, { "Content-Type": type, "Cache-Control": "max-age=3600" });
+  fs.createReadStream(file).pipe(res);
+}
+
+/** The session token a request carries, from `?t=` or the `x-bitdrum-token` header. */
+export function requestToken(req: http.IncomingMessage): string | undefined {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const header = req.headers["x-bitdrum-token"];
+  return url.searchParams.get("t") ?? (typeof header === "string" ? header : undefined);
 }
 
 function sendJson(res: http.ServerResponse, value: unknown, status = 200): void {

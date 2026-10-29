@@ -115,6 +115,11 @@ export class PasskeyKeys {
     return fs.existsSync(this.metaPath);
   }
 
+  /** base64url credential id of the registered passkey. */
+  get credentialId(): string {
+    return this.readMeta().credentialId;
+  }
+
   private readMeta(): PasskeyMeta {
     if (!fs.existsSync(this.metaPath)) throw new Error(`No passkey wallet at ${this.metaPath}. Run \`bitdrum-mcp setup\` first.`);
     const meta = JSON.parse(fs.readFileSync(this.metaPath, "utf8")) as PasskeyMeta;
@@ -205,4 +210,31 @@ function credentialBytes(meta: PasskeyMeta): Uint8Array {
 
 function sha256(data: Uint8Array): Buffer {
   return crypto.createHash("sha256").update(data).digest();
+}
+
+/** What a passkey sign-in proves: which credential answered, and the hash of its approval key. */
+export interface PasskeyIdentity {
+  credentialId: string;
+  approvalKeyHash: string;
+}
+
+/**
+ * Asks the browser behind `bridge` for any Bitdrum passkey on this domain,
+ * without knowing the user in advance. The caller looks the credential up and
+ * compares `approvalKeyHash` with the one stored at registration, which only
+ * the real authenticator can reproduce.
+ */
+export async function identifyPasskey(bridge: PasskeyBridge, prompt: Prompt): Promise<PasskeyIdentity> {
+  const res = decode(await bridge.call("deriveSeeds", [[APPROVAL_SALT], {}], prompt)) as DeriveSeedsResult;
+  const key = res.seeds[0];
+  if (!key || key.length !== 32 || !res.credentialId) throw new UserError("The passkey didn't return a usable answer. Try again.");
+  return { credentialId: Buffer.from(res.credentialId).toString("base64url"), approvalKeyHash: sha256(key).toString("hex") };
+}
+
+/** Reads the non-secret passkey record of a wallet directory, if any. */
+export function readPasskeyRecord(dataDir: string): Pick<PasskeyMeta, "credentialId" | "approvalKeyHash"> | undefined {
+  const file = path.join(dataDir, META_FILE);
+  if (!fs.existsSync(file)) return undefined;
+  const meta = JSON.parse(fs.readFileSync(file, "utf8")) as PasskeyMeta;
+  return { credentialId: meta.credentialId, approvalKeyHash: meta.approvalKeyHash };
 }

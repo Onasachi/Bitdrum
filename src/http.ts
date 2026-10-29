@@ -1,49 +1,84 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { readBody } from "./passkey/bridge.js";
-import { log, type Runtime } from "./runtime.js";
+import type { AppConfig } from "./config.js";
+import { errorMessage } from "./errors.js";
+import { Hub, OWNER_ID } from "./hosted.js";
+import { readBody, requestToken, serveSdkFile } from "./passkey/bridge.js";
+import { log } from "./runtime.js";
 import { createServer } from "./server.js";
+
+const LANDING_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "landing.html");
+const SIGNUPS_PER_IP_PER_HOUR = 10;
 
 export interface HttpOptions {
   port: number;
-  /** Path segment that guards the MCP endpoint: /mcp/<secret>. */
-  secret: string;
   origin: string;
+  /** Optional: connector secret for the single wallet that predates multi-user mode. */
+  ownerSecret?: string;
+  maxActive: number;
+  idleMs: number;
 }
 
 /**
- * Remote mode: MCP over Streamable HTTP for claude.ai custom connectors
- * (and so the Claude mobile apps), plus the passkey page on the same origin.
+ * Hosted mode: anyone can create a Bitdrum wallet from the landing page and
+ * gets a personal MCP connector URL (/mcp/<token>) for claude.ai, which also
+ * works in the Claude mobile apps. Each user's passkey page is served on the
+ * same origin, so approvals happen with their Face ID.
  */
-export async function serveHttp(rt: Runtime, opts: HttpOptions): Promise<http.Server> {
-  const sessions = new Map<string, StreamableHTTPServerTransport>();
-  const mcpPath = `/mcp/${opts.secret}`;
+export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{ server: http.Server; hub: Hub }> {
+  const hub = new Hub(config, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs });
+  const sessions = new Map<string, { transport: StreamableHTTPServerTransport; userId: string }>();
+  const mcpUrl = (token: string) => `${opts.origin}/mcp/${token}`;
+  const hits = new Map<string, number[]>();
 
-  const isMcpPath = (pathname: string): boolean => {
-    const a = Buffer.from(pathname);
-    const b = Buffer.from(mcpPath);
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  const userFor = (token: string): string | undefined => {
+    if (opts.ownerSecret && safeEqual(token, opts.ownerSecret)) return OWNER_ID;
+    return hub.registry.findByToken(token)?.id;
   };
 
-  const handleMcp = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+  const allow = (req: http.IncomingMessage): boolean => {
+    const fwd = req.headers["x-forwarded-for"];
+    const ip = (typeof fwd === "string" ? fwd.split(",")[0]!.trim() : undefined) ?? req.socket.remoteAddress ?? "?";
+    const since = Date.now() - 3_600_000;
+    const recent = (hits.get(ip) ?? []).filter((t) => t > since);
+    recent.push(Date.now());
+    hits.set(ip, recent);
+    return recent.length <= SIGNUPS_PER_IP_PER_HOUR;
+  };
+
+  const handleMcp = async (token: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    const userId = userFor(token);
+    if (!userId) {
+      res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
+      return;
+    }
     const sessionId = req.headers["mcp-session-id"];
     const body = req.method === "POST" ? JSON.parse((await readBody(req)) || "null") : undefined;
 
     const existing = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
-    if (existing) return existing.handleRequest(req, res, body);
+    if (existing && existing.userId === userId) {
+      await hub.runtime(userId); // keeps the wallet from idling out mid-conversation
+      return existing.transport.handleRequest(req, res, body);
+    }
 
     if (req.method === "POST" && !sessionId && isInitializeRequest(body)) {
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => crypto.randomUUID(),
         onsessioninitialized: (id) => {
-          sessions.set(id, transport);
+          sessions.set(id, { transport, userId });
         },
       });
       transport.onclose = () => {
         if (transport.sessionId) sessions.delete(transport.sessionId);
       };
+      // If the wallet is closed for being idle, end the session; the client starts a new one.
+      const rt = await hub.runtime(userId, () => void transport.close());
+      if (userId !== OWNER_ID) hub.registry.touch(userId);
       await createServer(rt).connect(transport);
       return transport.handleRequest(req, res, body);
     }
@@ -53,24 +88,60 @@ export async function serveHttp(rt: Runtime, opts: HttpOptions): Promise<http.Se
       .end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: sessionId ? "Session not found" : "No valid session" }, id: null }));
   };
 
-  const server = http.createServer((req, res) => {
+  const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? "/", "http://localhost");
-    (async () => {
-      if (url.pathname === "/healthz") {
-        res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
+    const p = url.pathname;
+
+    if (p === "/healthz") {
+      res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
+      return;
+    }
+    if (p.startsWith("/mcp/")) return handleMcp(p.slice("/mcp/".length), req, res);
+    if (p.startsWith("/sdk/")) return serveSdkFile(p.slice("/sdk/".length), res);
+
+    if ((p === "/start" || p === "/signin") && req.method === "POST") {
+      if (!allow(req)) {
+        res.writeHead(429, { "Content-Type": "text/plain" }).end("Too many attempts from your network. Try again in an hour.");
         return;
       }
-      if (isMcpPath(url.pathname)) return handleMcp(req, res);
-      if (rt.passkeys && (await rt.passkeys.bridge.handle(req, res))) return;
-      res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
-    })().catch((err) => {
-      log(`http ${req.method} ${url.pathname} failed: ${err instanceof Error ? err.message : String(err)}`);
-      if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" }).end("Internal error");
+      const next = p === "/start" ? await hub.signup(mcpUrl) : await hub.signin(mcpUrl);
+      res.writeHead(303, { Location: next }).end();
+      return;
+    }
+
+    const token = requestToken(req);
+    if (p === "/" && !token && req.method === "GET") {
+      res
+        .writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache", "X-Frame-Options": "DENY" })
+        .end(fs.readFileSync(LANDING_FILE, "utf8"));
+      return;
+    }
+    if (p === "/" || p.startsWith("/api/")) {
+      const bridge = token ? hub.bridgeFor(token) : undefined;
+      if (bridge && (await bridge.handle(req, res))) return;
+      res
+        .writeHead(403, { "Content-Type": "text/plain" })
+        .end("This link has expired. Ask Claude again for a fresh link, or open the Bitdrum home page to sign in.");
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
+  };
+
+  const server = http.createServer((req, res) => {
+    route(req, res).catch((err) => {
+      log(`http ${req.method} ${req.url?.split("?")[0]} failed: ${errorMessage(err)}`);
+      if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" }).end(`Error: ${errorMessage(err)}`);
     });
   });
 
   await new Promise<void>((resolve) => server.listen(opts.port, "0.0.0.0", resolve));
-  log(`HTTP server on :${opts.port}`);
-  log(`MCP connector URL: ${opts.origin}${mcpPath}`);
-  return server;
+  log(`HTTP server on :${opts.port}, home page ${opts.origin}`);
+  if (opts.ownerSecret) log(`owner connector URL: ${opts.origin}/mcp/<BITDRUM_SECRET>`);
+  return { server, hub };
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
 }

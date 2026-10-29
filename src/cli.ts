@@ -31,30 +31,37 @@ Environment:
   BITDRUM_NTFY_TOPIC  ntfy.sh topic for confirmation codes (code mode)
   BITDRUM_HOME        Data directory (default ~/.bitdrum)
 
-Remote mode (serve --http):
-  BITDRUM_SECRET      Required. Guards the MCP URL: <public url>/mcp/<secret>
+Hosted mode (serve --http): anyone can create a wallet at the public URL.
+  BITDRUM_SECRET      Optional. Connector secret for the single pre-existing owner wallet
   BITDRUM_PUBLIC_URL  Public https origin (defaults to RENDER_EXTERNAL_URL on Render)
   PORT                 Port to listen on (default 8787)
+  BITDRUM_MAX_ACTIVE_WALLETS  Wallets open at once (default 20)
+  BITDRUM_IDLE_MINUTES        Close a wallet after this long unused (default 20)
 
 Variables can also go in a .env file in the package root or src/.
 `;
 
 async function serveRemote(config: AppConfig): Promise<void> {
-  const secret = process.env.BITDRUM_SECRET ?? "";
-  if (secret.length < 24 || !/^[A-Za-z0-9_-]+$/.test(secret)) {
-    throw new Error("BITDRUM_SECRET must be at least 24 characters of letters, digits, - or _. It guards the connector URL.");
+  const secret = process.env.BITDRUM_SECRET || undefined;
+  if (secret !== undefined && (secret.length < 24 || !/^[A-Za-z0-9_-]+$/.test(secret))) {
+    throw new Error("BITDRUM_SECRET must be at least 24 characters of letters, digits, - or _. It guards the owner's connector URL.");
   }
   const port = Number(process.env.PORT ?? 8787);
   const origin = (process.env.BITDRUM_PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${port}`).replace(/\/+$/, "");
   if (!origin.startsWith("https://") && !origin.startsWith("http://localhost")) {
     throw new Error(`The public URL must be https (got ${origin}). Passkeys only work on secure origins.`);
   }
-  const rt = await createRuntime(config, { origin });
-  const server = await serveHttp(rt, { port, secret, origin });
-  log(`remote mode ready (${config.network}, passkey domain: ${new URL(origin).hostname})`);
+  const { server, hub } = await serveHttp(config, {
+    port,
+    origin,
+    ownerSecret: secret,
+    maxActive: Number(process.env.BITDRUM_MAX_ACTIVE_WALLETS ?? 20),
+    idleMs: Number(process.env.BITDRUM_IDLE_MINUTES ?? 20) * 60_000,
+  });
+  log(`hosted mode ready (${config.network}, passkey domain: ${new URL(origin).hostname}, ${hub.stats.users} users)`);
   const shutdown = async () => {
     server.close();
-    await rt.close().catch(() => {});
+    await hub.shutdown().catch(() => {});
     process.exit(0);
   };
   process.on("SIGINT", shutdown);

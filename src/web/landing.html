@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bitdrum</title>
+<meta name="description" content="Let your AI agent pay people over Bitcoin's Lightning Network, approved with your Face ID.">
+<style>
+  :root { --bg: #f6f5f1; --card: #ffffff; --ink: #1c1b18; --muted: #6b675e; --line: #e4e1d8; --accent: #e8890c; --accent-ink: #1c1b18; --warn-bg: #fdf3e2; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141412; --card: #1d1c19; --ink: #f1efe8; --muted: #a39f94; --line: #2e2c27; --accent: #f5a524; --accent-ink: #141412; --warn-bg: #2a2214; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 560px; margin: 0 auto; padding: 40px 16px 56px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 18px; margin-bottom: 36px; }
+  .brand svg { color: var(--accent); }
+  h1 { font-size: clamp(28px, 7vw, 40px); line-height: 1.1; letter-spacing: -0.02em; margin: 0 0 16px; }
+  .lede { color: var(--muted); font-size: 18px; margin: 0 0 28px; }
+  form { margin: 0; }
+  button { width: 100%; padding: 15px 16px; border: 0; border-radius: 12px; font: inherit; font-weight: 650; cursor: pointer; }
+  .primary { background: var(--accent); color: var(--accent-ink); }
+  .secondary { background: transparent; color: var(--ink); border: 1px solid var(--line); margin-top: 10px; }
+  ol { padding: 0; margin: 36px 0 0; list-style: none; counter-reset: step; }
+  ol li { counter-increment: step; display: grid; grid-template-columns: 32px 1fr; gap: 12px; padding: 14px 0; border-top: 1px solid var(--line); }
+  ol li::before { content: counter(step); display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--card); border: 1px solid var(--line); font-weight: 650; font-size: 14px; }
+  ol b { display: block; }
+  ol span { color: var(--muted); }
+  .note { margin-top: 32px; padding: 16px; border-radius: 12px; background: var(--warn-bg); font-size: 14px; color: var(--muted); }
+  .note b { color: var(--ink); }
+  footer { margin-top: 32px; font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>
+    Bitdrum
+  </div>
+
+  <h1>Your AI agent pays people in Bitcoin. You approve with Face ID.</h1>
+  <p class="lede">A Lightning wallet for Claude. Pay anyone in sats or dollars, or send USDC and USDT to other chains. Nothing moves without your passkey.</p>
+
+  <form method="post" action="/start"><button class="primary" type="submit">Create my wallet</button></form>
+  <form method="post" action="/signin"><button class="secondary" type="submit">I have a wallet: sign in</button></form>
+
+  <ol>
+    <li><div><b>Create your wallet with a passkey</b><span>Face ID, Touch ID or a security key. No seed phrase to write down.</span></div></li>
+    <li><div><b>Add your connector to Claude</b><span>On claude.ai: Settings → Connectors → Add custom connector. It then works in the Claude iPhone and Android apps too.</span></div></li>
+    <li><div><b>Ask Claude to pay someone</b><span>"Send Amaka 5,000 sats for the logo." Claude quotes it, you approve with Face ID, and it arrives in seconds.</span></div></li>
+  </ol>
+
+  <div class="note">
+    <b>Experimental. Use small amounts.</b> Your keys come from your passkey and are never stored, but while your wallet is unlocked this server holds them in memory to make payments. For full self-custody, run Bitdrum yourself (it's open source). Payments to other chains include a 0.5% Bitdrum fee.
+  </div>
+
+  <footer>Built on Breez SDK and Spark for the Bitcoin Build-a-thon 2026. MIT licensed.</footer>
+</main>
+</body>
+</html>

@@ -1,0 +1,279 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import Database from "better-sqlite3";
+import type { AppConfig } from "./config.js";
+import { now } from "./db/index.js";
+import { errorMessage } from "./errors.js";
+import { PasskeyBridge } from "./passkey/bridge.js";
+import { identifyPasskey, readPasskeyRecord } from "./passkey/index.js";
+import { createRuntime, log, type Runtime } from "./runtime.js";
+
+/** The wallet that existed before multi-user mode: reached with BITDRUM_SECRET, stored in the network data dir. */
+export const OWNER_ID = "owner";
+const SIGNUP_TIMEOUT_MS = 10 * 60_000;
+
+interface UserRow {
+  id: string;
+  token_hash: string;
+  credential_id: string;
+  created_at: number;
+  last_seen_at: number | null;
+}
+
+const hashToken = (token: string) => crypto.createHash("sha256").update(token).digest("hex");
+const newToken = () => crypto.randomBytes(24).toString("base64url");
+
+/**
+ * Who exists, and which connector token belongs to whom. Tokens are stored
+ * hashed; the plain token is shown to the user once.
+ */
+export class UserRegistry {
+  private readonly db: Database.Database;
+
+  constructor(file: string) {
+    this.db = new Database(file);
+    this.db.pragma("journal_mode = WAL");
+    this.db.exec(`CREATE TABLE IF NOT EXISTS users (
+      id            TEXT PRIMARY KEY,
+      token_hash    TEXT NOT NULL UNIQUE,
+      credential_id TEXT NOT NULL UNIQUE,
+      created_at    INTEGER NOT NULL,
+      last_seen_at  INTEGER
+    )`);
+  }
+
+  /** Adds a user and returns their connector token. */
+  create(id: string, credentialId: string): string {
+    const token = newToken();
+    this.db
+      .prepare("INSERT INTO users (id, token_hash, credential_id, created_at) VALUES (?, ?, ?, ?)")
+      .run(id, hashToken(token), credentialId, now());
+    return token;
+  }
+
+  findByToken(token: string): UserRow | undefined {
+    return this.db.prepare("SELECT * FROM users WHERE token_hash = ?").get(hashToken(token)) as UserRow | undefined;
+  }
+
+  findByCredential(credentialId: string): UserRow | undefined {
+    return this.db.prepare("SELECT * FROM users WHERE credential_id = ?").get(credentialId) as UserRow | undefined;
+  }
+
+  /** Issues a new connector token; the old one stops working. */
+  rotateToken(id: string): string {
+    const token = newToken();
+    this.db.prepare("UPDATE users SET token_hash = ? WHERE id = ?").run(hashToken(token), id);
+    return token;
+  }
+
+  touch(id: string): void {
+    this.db.prepare("UPDATE users SET last_seen_at = ? WHERE id = ?").run(now(), id);
+  }
+
+  count(): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
+
+export interface HubOptions {
+  origin: string;
+  /** Wallets kept open at once; the least recently used idle one is closed first. */
+  maxActive: number;
+  /** Close a wallet after this long without use. */
+  idleMs: number;
+}
+
+interface Active {
+  rt: Runtime;
+  lastUsed: number;
+  onEvict: Set<() => void>;
+}
+
+/**
+ * Hosted mode: one Bitdrum runtime (wallet, passkey page, database) per user,
+ * opened on demand and closed when idle so memory stays bounded.
+ */
+export class Hub {
+  readonly registry: UserRegistry;
+  private active = new Map<string, Active>();
+  private opening = new Map<string, Promise<Runtime>>();
+  /** Session token -> bridge, for routing passkey page requests. */
+  private bridges = new Map<string, PasskeyBridge>();
+  private pendingSignups = 0;
+  private timer: NodeJS.Timeout;
+
+  constructor(
+    private readonly config: AppConfig,
+    private readonly opts: HubOptions,
+  ) {
+    fs.mkdirSync(this.usersDir, { recursive: true, mode: 0o700 });
+    this.registry = new UserRegistry(path.join(config.dataDir, "users.db"));
+    this.timer = setInterval(() => void this.evictIdle(), 60_000);
+    this.timer.unref();
+  }
+
+  private get usersDir(): string {
+    return path.join(this.config.dataDir, "users");
+  }
+
+  private userDir(id: string): string {
+    return id === OWNER_ID ? this.config.dataDir : path.join(this.usersDir, id);
+  }
+
+  get stats() {
+    return { users: this.registry.count(), active_wallets: this.active.size, pending_signups: this.pendingSignups };
+  }
+
+  /** The user's runtime, opening it if needed. `onEvict` runs if it's closed later. */
+  async runtime(id: string, onEvict?: () => void): Promise<Runtime> {
+    const entry = this.active.get(id);
+    if (entry) {
+      entry.lastUsed = Date.now();
+      if (onEvict) entry.onEvict.add(onEvict);
+      return entry.rt;
+    }
+    let opening = this.opening.get(id);
+    if (!opening) {
+      opening = this.open(id).finally(() => this.opening.delete(id));
+      this.opening.set(id, opening);
+    }
+    const rt = await opening;
+    if (onEvict) this.active.get(id)?.onEvict.add(onEvict);
+    return rt;
+  }
+
+  private async open(id: string): Promise<Runtime> {
+    if (this.active.size >= this.opts.maxActive) await this.evictOne();
+    const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id) }, { origin: this.opts.origin });
+    if (rt.passkeys) this.bridges.set(rt.passkeys.bridge.sessionToken, rt.passkeys.bridge);
+    this.active.set(id, { rt, lastUsed: Date.now(), onEvict: new Set() });
+    return rt;
+  }
+
+  bridgeFor(token: string): PasskeyBridge | undefined {
+    return this.bridges.get(token);
+  }
+
+  private async close(id: string): Promise<void> {
+    const entry = this.active.get(id);
+    if (!entry) return;
+    this.active.delete(id);
+    if (entry.rt.passkeys) this.bridges.delete(entry.rt.passkeys.bridge.sessionToken);
+    for (const fn of entry.onEvict) fn();
+    await entry.rt.close().catch((err) => log(`closing wallet ${id}: ${errorMessage(err)}`));
+  }
+
+  /** Don't close a wallet while its owner is in the middle of a passkey prompt. */
+  private busy(entry: Active): boolean {
+    return entry.rt.passkeys?.bridge.busy ?? false;
+  }
+
+  private async evictOne(): Promise<void> {
+    const candidates = [...this.active.entries()].filter(([, e]) => !this.busy(e)).sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+    const oldest = candidates[0];
+    if (!oldest) throw new Error("Bitdrum is at capacity right now. Try again in a few minutes.");
+    await this.close(oldest[0]);
+  }
+
+  private async evictIdle(): Promise<void> {
+    const cutoff = Date.now() - this.opts.idleMs;
+    for (const [id, entry] of this.active) {
+      if (entry.lastUsed < cutoff && !this.busy(entry)) await this.close(id);
+    }
+  }
+
+  /**
+   * Starts a sign-up: a fresh wallet directory whose passkey page creates the
+   * passkey and wallet, then shows the new user their connector URL.
+   * Returns the page URL to send the browser to.
+   */
+  async signup(mcpUrl: (token: string) => string): Promise<string> {
+    if (this.pendingSignups >= 20) throw new Error("Too many sign-ups in progress. Try again in a minute.");
+    const id = `u_${crypto.randomBytes(9).toString("base64url")}`;
+    const rt = await this.runtime(id);
+    const bridge = rt.passkeys!.bridge;
+    this.pendingSignups += 1;
+
+    void (async () => {
+      let token: string;
+      try {
+        // First wallet use on an empty directory registers the passkey and opens the wallet.
+        await rt.session.get(SIGNUP_TIMEOUT_MS);
+        token = this.registry.create(id, rt.passkeys!.credentialId);
+        log(`new user ${id}`);
+      } catch (err) {
+        log(`sign-up ${id} not completed: ${errorMessage(err)}`);
+        await this.close(id);
+        fs.rmSync(this.userDir(id), { recursive: true, force: true });
+        return;
+      } finally {
+        this.pendingSignups -= 1;
+      }
+      // The account exists now. If they close the tab before seeing the URL, "Sign in" issues a new one.
+      await bridge.call("show", [], connectorPrompt("Your Bitdrum wallet is ready", mcpUrl(token))).catch(() => {});
+    })();
+    return bridge.url;
+  }
+
+  /**
+   * Sign in with an existing passkey to get a fresh connector URL (the old one
+   * stops working). Returns the page URL to send the browser to.
+   */
+  async signin(mcpUrl: (token: string) => string): Promise<string> {
+    const bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", origin: this.opts.origin });
+    this.bridges.set(bridge.sessionToken, bridge);
+    const done = () => setTimeout(() => this.bridges.delete(bridge.sessionToken), 5 * 60_000).unref();
+
+    void (async () => {
+      try {
+        const who = await identifyPasskey(bridge, {
+          title: "Sign in to Bitdrum",
+          detail: ["Use the passkey you created for Bitdrum. You'll get a new connector URL; the old one stops working."],
+          action: "Sign in with passkey",
+        });
+        const user = this.registry.findByCredential(who.credentialId);
+        const record = user && readPasskeyRecord(this.userDir(user.id));
+        if (!user || !record || !crypto.timingSafeEqual(Buffer.from(record.approvalKeyHash, "hex"), Buffer.from(who.approvalKeyHash, "hex"))) {
+          await bridge.call("show", [], {
+            title: "No Bitdrum wallet for that passkey",
+            detail: ["Create a wallet first, or pick the passkey you used when you signed up."],
+            action: "",
+          });
+          return;
+        }
+        const token = this.registry.rotateToken(user.id);
+        await bridge.call("show", [], connectorPrompt("Welcome back", mcpUrl(token)));
+      } catch (err) {
+        log(`sign-in not completed: ${errorMessage(err)}`);
+      } finally {
+        done();
+      }
+    })();
+    return bridge.url;
+  }
+
+  async shutdown(): Promise<void> {
+    clearInterval(this.timer);
+    for (const id of [...this.active.keys()]) await this.close(id);
+    this.registry.close();
+  }
+}
+
+function connectorPrompt(title: string, url: string) {
+  return {
+    title,
+    copy: url,
+    detail: [
+      "This is your personal connector URL. Keep it private, like a password.",
+      "On claude.ai (web or desktop): Settings → Connectors → Add custom connector → paste it.",
+      "Then ask Claude in any chat, including the iPhone app: \"What's my Bitdrum balance?\"",
+      "Payments always need your Face ID / passkey.",
+    ],
+    action: "",
+  };
+}

@@ -21,6 +21,8 @@
   button { width: 100%; padding: 14px 16px; border: 0; border-radius: 10px; background: var(--ink); color: var(--bg); font: inherit; font-weight: 600; cursor: pointer; }
   button.pay { background: var(--accent); color: var(--accent-ink); }
   button.secondary { background: transparent; color: var(--muted); margin-top: 8px; }
+  .copy { display: block; width: 100%; padding: 12px; margin: 0 0 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg);
+          color: var(--ink); font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; user-select: all; }
   button:disabled { opacity: .5; cursor: progress; }
   .status { color: var(--muted); margin: 0; }
   .status.ok { color: var(--ok); }
@@ -72,9 +74,17 @@
     return n;
   }
 
-  function render({ title, detail = [], status, tone, button, secondary }) {
+  function render({ title, detail = [], status, tone, button, secondary, copy }) {
     view.replaceChildren();
     view.append(el("h1", {}, title));
+    if (copy) {
+      view.append(el("code", { className: "copy" }, copy));
+      const b = el("button", {}, "Copy");
+      b.onclick = async () => {
+        try { await navigator.clipboard.writeText(copy); b.textContent = "Copied"; } catch { b.textContent = "Select the text above and copy it"; }
+      };
+      view.append(b);
+    }
     if (detail.length) {
       const ul = el("ul");
       for (const line of detail) ul.append(el("li", {}, line));
@@ -98,6 +108,10 @@
   }
 
   function handle(job) {
+    if (job.method === "show") {
+      render({ title: job.prompt.title, detail: job.prompt.detail, copy: job.prompt.copy, tone: "ok" });
+      return post({ id: job.id, ok: true, value: null });
+    }
     // isSupported needs no user gesture.
     if (job.method === "isSupported") {
       return run(job).then((value) => post({ id: job.id, ok: true, value }), (e) => post({ id: job.id, ok: false, error: { name: e.name, message: e.message } }));
@@ -136,7 +150,7 @@
       if (res.status === 403) { render({ title: "Session ended", status: "Open the latest link from Bitdrum.", tone: "err" }); break; }
       const job = await res.json();
       if (job.id) { await handle(job); idleShown = false; document.title = "Bitdrum Passkey"; continue; }
-      if (!idleShown && !view.querySelector("button")) {
+      if (!idleShown && !view.querySelector("button") && !view.querySelector(".copy")) {
         render({ title: "Ready", status: "Nothing to approve right now. Prompts appear here as your agent works." });
         idleShown = true;
       }
