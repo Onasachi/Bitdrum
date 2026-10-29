@@ -187,9 +187,9 @@ export class PaymentService {
     const [bal, rate] = await Promise.all([wallet.getBalance(), wallet.btcUsdRate().catch(() => null)]);
     return {
       sats: bal.sats,
-      stable_balance_usd: round2(bal.stableUsd),
-      stable_balance_active: bal.stableBalanceActive,
-      stable_balance_supported: bal.stableBalanceSupported,
+      bitcoin_usd: round2(bal.stableUsd),
+      holding: bal.stableBalanceActive ? "bitcoin_usd" : "sats",
+      bitcoin_usd_available: bal.stableBalanceSupported,
       btc_usd_rate: rate,
       total_usd: rate === null ? null : round2(satsToUsd(bal.sats, rate) + bal.stableUsd),
       total_sats_equivalent: rate === null ? bal.sats : bal.sats + usdToSats(bal.stableUsd, rate),
@@ -222,18 +222,18 @@ export class PaymentService {
   async setStableBalance(enabled: boolean, ctx: RequestContext = {}) {
     const wallet = await this.deps.wallet();
     const bal = await wallet.getBalance();
-    if (!bal.stableBalanceSupported) throw new UserError("USD Stable Balance (USDB) is only available on mainnet.");
+    if (!bal.stableBalanceSupported) throw new UserError("Bitcoin USD is only available on mainnet.");
     if (bal.stableBalanceActive === enabled) {
-      return { stable_balance_active: enabled, note: `Already holding ${enabled ? "dollars" : "sats"}.`, balance: await this.balance() };
+      return { holding: enabled ? "bitcoin_usd" : "sats", note: `Already holding ${enabled ? "Bitcoin USD" : "sats"}.`, balance: await this.balance() };
     }
-    // Converting moves value between BTC and USDB (with a small swap fee), so the human approves it.
+    // Converting moves value between BTC and Bitcoin USD (USDB, with a small swap fee), so the human approves it.
     return this.approveThen(
       ctx,
       {
-        title: enabled ? "Hold your balance in dollars?" : "Switch your balance back to sats?",
+        title: enabled ? "Hold your balance in Bitcoin USD?" : "Switch your balance back to sats?",
         detail: enabled
-          ? [`Converts ${fmtSats(bal.sats)} to USDB (US dollars on Spark).`, "Payments still go out over Lightning.", "A small conversion fee applies."]
-          : [`Converts ${fmtUsd(bal.stableUsd)} of USDB back to bitcoin.`, "A small conversion fee applies."],
+          ? [`Converts ${fmtSats(bal.sats)} to Bitcoin USD (USDB).`, "Payments still go out over Lightning, in sats.", "A small conversion fee applies."]
+          : [`Converts ${fmtUsd(bal.stableUsd)} of Bitcoin USD back to sats.`, "A small conversion fee applies."],
         action: "Approve with passkey",
       },
       "check get_balance",
@@ -246,10 +246,10 @@ export class PaymentService {
 
   private async stableBalanceResult(enabled: boolean) {
     return {
-      stable_balance_active: enabled,
+      holding: enabled ? "bitcoin_usd" : "sats",
       note: enabled
-        ? "Your balance will be held in dollars (USDB). Payments still settle over Lightning; dollars convert to sats automatically when you pay."
-        : "Your balance is back in sats. Any USDB converts back to bitcoin.",
+        ? "Your balance is now held in Bitcoin USD (USDB). Payments still settle over Lightning; Bitcoin USD converts to sats automatically when you pay."
+        : "Your balance is back in sats. Any Bitcoin USD converts back to sats.",
       balance: await this.balance(),
     };
   }

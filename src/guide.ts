@@ -38,7 +38,7 @@ const MENU: Record<string, MenuOption> = {
   usd: {
     option: "Hold Bitcoin USD instead of sats",
     say: "Hold my balance in Bitcoin USD",
-    what_happens: "Converts your balance to USDB so it doesn't move with the BTC price (mainnet, needs Face ID, small conversion fee). Payments still go out in sats.",
+    what_happens: "Converts your balance to Bitcoin USD (USDB) so it doesn't move with the BTC price (mainnet, needs Face ID, small conversion fee). Payments still go out in sats.",
   },
   stablecoin: {
     option: "Send USDC or USDT to another chain",
@@ -73,8 +73,8 @@ export async function buildGuide(service: PaymentService) {
     const total = bal.total_sats_equivalent;
     state = {
       sats: bal.sats,
-      bitcoin_usd: bal.stable_balance_usd,
-      holding: bal.stable_balance_active ? "Bitcoin USD (USDB)" : "sats",
+      bitcoin_usd: bal.bitcoin_usd,
+      holding: bal.holding === "bitcoin_usd" ? "Bitcoin USD" : "sats",
       total: bal.total_usd === null ? fmtSats(total) : `${fmtSats(total)} (≈ ${fmtUsd(bal.total_usd)})`,
       saved_payees: payees,
     };

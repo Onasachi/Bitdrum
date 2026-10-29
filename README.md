@@ -27,7 +27,7 @@ Bitdrum works in two units. Both live in the same wallet and both pay out over L
 **How amounts are shown.** The balance, every quote, the Face ID approval screen and every receipt show **both units**, at the live BTC/USD rate from Breez. For example:
 
 ```
-Balance     sats: 18,950 · stable_balance_usd (USDB): 12.40 · total_usd: 31.35
+Balance     sats: 18,950 · bitcoin_usd: 12.40 · holding: sats · total_usd: 31.35
 Approval    Pay 3,012 sats (≈ $3.00)
             To: Amaka · amaka@getalby.com
             Network fee: ~3 sats
@@ -123,7 +123,7 @@ Passkey page on bitdrum.xyz ◀── you approve with Face ID ─────�
 | `wallet_status` | Network, key type, lock state; starts a passkey unlock if needed |
 | `get_balance` | Sats, Bitcoin USD (USDB) balance, BTC/USD rate and the total in both units |
 | `fund_wallet` | Lightning invoice (in sats or dollars), Bitcoin address or Spark address to top up |
-| `set_stable_balance` | Hold the balance in Bitcoin USD (USDB) or back in sats; needs approval |
+| `set_bitcoin_usd` | Hold the balance in Bitcoin USD (USDB) or back in sats; needs approval |
 | `list_deposits` / `claim_deposit` | On-chain deposits waiting to be claimed (e.g. when fees were high), and claiming one; needs approval |
 | `add_payee` / `list_payees` / `remove_payee` | Payee book: Lightning address, LNURL, Spark address, or stablecoin address + chain + asset |
 | `list_payout_routes` | Chains and assets a stablecoin address can be paid on |

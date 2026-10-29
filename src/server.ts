@@ -17,7 +17,8 @@ export function createServer(rt: Runtime): McpServer {
     { name: "bitdrum", version: "0.1.0" },
     {
       instructions:
-        "Bitdrum is the user's self-custodial Bitcoin wallet. It pays people over Lightning, in sats or dollars, " +
+        "Bitdrum is the user's self-custodial Bitcoin wallet. It holds sats or Bitcoin USD (USDB, a dollar balance on Spark) and pays people over Lightning, " +
+        "in sats or dollar amounts. Call the dollar balance 'Bitcoin USD' when talking to the user. " +
         "and can pay out USDC/USDT to addresses on other chains (mainnet). " +
         "Payment flow: quote_payment, then pay; the human approves (passkey prompt in their browser, an approval dialog, or a code they read to you); then get_receipt. " +
         "If the user is new, asks for help, a menu, a tutorial, or what Bitdrum can do, call get_started and present its menu. " +
@@ -114,7 +115,7 @@ export function createServer(rt: Runtime): McpServer {
     (a) => PROMPTS.pay(a.who, a.amount, a.note),
   );
   prompt("payment_history", "Receipts and history", "Recent payments and receipts", PROMPTS.history);
-  prompt("bitcoin_usd", "Hold Bitcoin USD", "Learn about and switch to a dollar balance (USDB)", PROMPTS.bitcoinUsd);
+  prompt("bitcoin_usd", "Hold Bitcoin USD", "Learn about Bitcoin USD and switch your balance to it", PROMPTS.bitcoinUsd);
 
   tool(
     "wallet_status",
@@ -138,7 +139,7 @@ export function createServer(rt: Runtime): McpServer {
     { readOnlyHint: true },
   );
 
-  tool("get_balance", "Wallet balance in sats and USD Stable Balance, with the BTC/USD rate.", {}, () => s.balance(), { readOnlyHint: true });
+  tool("get_balance", "Wallet balance in sats and Bitcoin USD, with the BTC/USD rate and the total in both units.", {}, () => s.balance(), { readOnlyHint: true });
 
   tool(
     "fund_wallet",
@@ -155,10 +156,10 @@ export function createServer(rt: Runtime): McpServer {
   );
 
   tool(
-    "set_stable_balance",
-    "Hold the balance in dollars (USD Stable Balance, USDB on Spark) or switch back to sats. The human approves the conversion. Payments still settle over Lightning. Mainnet only.",
-    { enabled: z.boolean() },
-    (a) => s.setStableBalance(a.enabled, ctx()),
+    "set_bitcoin_usd",
+    "Hold the balance in Bitcoin USD (USDB, a dollar balance on Spark) or switch back to sats. The human approves the conversion. Payments still settle over Lightning in sats. Mainnet only.",
+    { hold: z.enum(["bitcoin_usd", "sats"]).describe("What to hold the balance in") },
+    (a) => s.setStableBalance(a.hold === "bitcoin_usd", ctx()),
   );
 
   const chain = z.string().optional().describe("Stablecoin addresses only: destination chain, e.g. base, ethereum, solana, tron");
@@ -263,7 +264,7 @@ export function createServer(rt: Runtime): McpServer {
 
   tool(
     "confirm_action",
-    `Code approval mode only: apply a pending action (limit increase, Stable Balance switch, deposit claim) with the code the human gave you. ${SAFETY}`,
+    `Code approval mode only: apply a pending action (limit increase, Bitcoin USD switch, deposit claim) with the code the human gave you. ${SAFETY}`,
     { action_id: z.string(), confirmation_code: z.string().regex(/^\s*\d{6}\s*$/, "a 6-digit code") },
     (a) => s.confirmAction(a.action_id, a.confirmation_code),
   );

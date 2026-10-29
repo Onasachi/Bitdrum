@@ -71,7 +71,7 @@ export class BreezWallet implements WalletProvider {
     const config = defaultConfig(opts.network);
     if (opts.apiKey) config.apiKey = opts.apiKey;
     if (opts.network === "mainnet") {
-      // Sats stay the default; the user opts into dollars with set_stable_balance.
+      // Sats stay the default; the user opts into Bitcoin USD (USDB) with set_bitcoin_usd.
       config.stableBalanceConfig = { tokens: [USDB] };
       // Stablecoin payouts to other chains. Partner fees are set in the Breez partner portal, not here.
       config.crossChainConfig = { defaultSlippageBps: PAYOUT_SLIPPAGE_BPS };
@@ -285,7 +285,7 @@ export class BreezWallet implements WalletProvider {
 
   async setStableBalance(enabled: boolean): Promise<void> {
     if (this.network !== "mainnet") {
-      throw new UserError("USD Stable Balance (USDB) is only available on mainnet.");
+      throw new UserError("Bitcoin USD is only available on mainnet.");
     }
     await this.sdk.updateUserSettings({
       stableBalanceActiveLabel: enabled ? { type: "set", label: USDB.label } : { type: "unset" },

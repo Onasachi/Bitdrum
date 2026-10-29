@@ -147,13 +147,13 @@ describe("payments with confirmation codes", () => {
   it("pays from the USD Stable Balance by converting back to sats", async () => {
     const pending = await t.service.setStableBalance(true);
     expect(pending).toMatchObject({ status: "awaiting_confirmation" });
-    expect((await t.service.balance()).stable_balance_active).toBe(false);
-    await t.service.confirmAction(pending.action_id as string, t.channel.last!);
-    expect((await t.service.balance()).stable_balance_usd).toBe(300);
+    expect((await t.service.balance()).holding).toBe("sats");
+    expect(await t.service.confirmAction(pending.action_id as string, t.channel.last!)).toMatchObject({ holding: "bitcoin_usd" });
+    expect(await t.service.balance()).toMatchObject({ bitcoin_usd: 300, holding: "bitcoin_usd", sats: 0 });
     const q = await t.service.quote({ destination: AMAKA, amount: 3, currency: "usd" });
     const p = await t.service.pay(q.quote_id);
     expect((await t.service.confirm(p.payment_id, t.channel.last!)).status).toBe("sent");
-    expect((await t.service.balance()).stable_balance_usd).toBeCloseTo(297, 1);
+    expect((await t.service.balance()).bitcoin_usd).toBeCloseTo(297, 1);
   });
 });
 
