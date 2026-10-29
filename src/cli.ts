@@ -11,41 +11,41 @@ import { createServer } from "./server.js";
 import { BreezWallet } from "./wallet/breez.js";
 import { createSeed, hasSeed, importSeed } from "./wallet/seed.js";
 
-const HELP = `lightpay-mcp: self-custodial Lightning payments for AI agents
+const HELP = `bitdrum-mcp: self-custodial Lightning payments for AI agents
 
 Usage:
-  lightpay-mcp                 Run the MCP server on stdio (what MCP clients launch)
-  lightpay-mcp serve --http    Run as a remote MCP server (claude.ai connectors, Claude mobile)
-  lightpay-mcp setup           Create the wallet with a passkey (opens your browser)
-  lightpay-mcp setup --mnemonic          Create an encrypted seed-phrase wallet instead (headless)
-  lightpay-mcp setup --import "<words>"  Import an existing seed phrase (mnemonic mode)
-  lightpay-mcp status          Show configuration and wallet location
+  bitdrum-mcp                 Run the MCP server on stdio (what MCP clients launch)
+  bitdrum-mcp serve --http    Run as a remote MCP server (claude.ai connectors, Claude mobile)
+  bitdrum-mcp setup           Create the wallet with a passkey (opens your browser)
+  bitdrum-mcp setup --mnemonic          Create an encrypted seed-phrase wallet instead (headless)
+  bitdrum-mcp setup --import "<words>"  Import an existing seed phrase (mnemonic mode)
+  bitdrum-mcp status          Show configuration and wallet location
 
 Environment:
-  LIGHTPAY_NETWORK     regtest (default) | mainnet
+  BITDRUM_NETWORK     regtest (default) | mainnet
   BREEZ_API_KEY        Breez API key (required on mainnet; also read from Breez_SDK)
-  LIGHTPAY_KEYS        passkey (default) | mnemonic
-  LIGHTPAY_PASSPHRASE  Encrypts the seed file (mnemonic mode only)
-  LIGHTPAY_APPROVAL    auto (default) | passkey | elicit | code
-  LIGHTPAY_WALLET      breez (default) | fake (offline demo, no real money)
-  LIGHTPAY_NTFY_TOPIC  ntfy.sh topic for confirmation codes (code mode)
-  LIGHTPAY_HOME        Data directory (default ~/.lightpay)
+  BITDRUM_KEYS        passkey (default) | mnemonic
+  BITDRUM_PASSPHRASE  Encrypts the seed file (mnemonic mode only)
+  BITDRUM_APPROVAL    auto (default) | passkey | elicit | code
+  BITDRUM_WALLET      breez (default) | fake (offline demo, no real money)
+  BITDRUM_NTFY_TOPIC  ntfy.sh topic for confirmation codes (code mode)
+  BITDRUM_HOME        Data directory (default ~/.bitdrum)
 
 Remote mode (serve --http):
-  LIGHTPAY_SECRET      Required. Guards the MCP URL: <public url>/mcp/<secret>
-  LIGHTPAY_PUBLIC_URL  Public https origin (defaults to RENDER_EXTERNAL_URL on Render)
+  BITDRUM_SECRET      Required. Guards the MCP URL: <public url>/mcp/<secret>
+  BITDRUM_PUBLIC_URL  Public https origin (defaults to RENDER_EXTERNAL_URL on Render)
   PORT                 Port to listen on (default 8787)
 
 Variables can also go in a .env file in the package root or src/.
 `;
 
 async function serveRemote(config: AppConfig): Promise<void> {
-  const secret = process.env.LIGHTPAY_SECRET ?? "";
+  const secret = process.env.BITDRUM_SECRET ?? "";
   if (secret.length < 24 || !/^[A-Za-z0-9_-]+$/.test(secret)) {
-    throw new Error("LIGHTPAY_SECRET must be at least 24 characters of letters, digits, - or _. It guards the connector URL.");
+    throw new Error("BITDRUM_SECRET must be at least 24 characters of letters, digits, - or _. It guards the connector URL.");
   }
   const port = Number(process.env.PORT ?? 8787);
-  const origin = (process.env.LIGHTPAY_PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${port}`).replace(/\/+$/, "");
+  const origin = (process.env.BITDRUM_PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${port}`).replace(/\/+$/, "");
   if (!origin.startsWith("https://") && !origin.startsWith("http://localhost")) {
     throw new Error(`The public URL must be https (got ${origin}). Passkeys only work on secure origins.`);
   }
@@ -78,7 +78,7 @@ async function serve(config: AppConfig): Promise<void> {
 async function setup(config: AppConfig, args: string[]): Promise<void> {
   const out = (msg = "") => process.stdout.write(`${msg}\n`);
   if (config.walletBackend === "fake") {
-    out("LIGHTPAY_WALLET=fake needs no setup.");
+    out("BITDRUM_WALLET=fake needs no setup.");
     return printClientConfig(config, out);
   }
   if (config.network === "mainnet" && !config.breezApiKey) throw new Error("Set BREEZ_API_KEY before creating a mainnet wallet.");
@@ -95,7 +95,7 @@ async function setup(config: AppConfig, args: string[]): Promise<void> {
       const words = args[importIdx + 1];
       if (!words) throw new Error('--import needs the seed phrase in quotes: --import "word1 word2 ..."');
       importSeed(config.dataDir, config.passphrase, words);
-      out("Imported your seed phrase (encrypted with LIGHTPAY_PASSPHRASE).");
+      out("Imported your seed phrase (encrypted with BITDRUM_PASSPHRASE).");
       seed = { type: "mnemonic" as const, mnemonic: words.trim().toLowerCase().split(/\s+/).join(" ") };
     } else {
       const mnemonic = createSeed(config.dataDir, config.passphrase);
@@ -105,7 +105,7 @@ async function setup(config: AppConfig, args: string[]): Promise<void> {
       out();
       seed = { type: "mnemonic" as const, mnemonic };
     }
-    out("Set LIGHTPAY_KEYS=mnemonic and LIGHTPAY_PASSPHRASE in your MCP client config.");
+    out("Set BITDRUM_KEYS=mnemonic and BITDRUM_PASSPHRASE in your MCP client config.");
   } else {
     if (PasskeyKeys.exists(config.dataDir) || hasSeed(config.dataDir)) {
       out(`A wallet already exists in ${config.dataDir}. Nothing to do.`);
@@ -147,14 +147,14 @@ function printClientConfig(config: AppConfig, out: (m?: string) => void): void {
   const isTs = self.endsWith(".ts");
   const command = isTs ? "npx" : "node";
   const cmdArgs = isTs ? ["tsx", self] : [self];
-  const env: Record<string, string> = { LIGHTPAY_NETWORK: config.network };
-  if (config.walletBackend === "fake") env.LIGHTPAY_WALLET = "fake";
-  if (config.keyMode === "mnemonic") env.LIGHTPAY_KEYS = "mnemonic";
-  out("Add LightPay to Claude Code:");
-  out(`  claude mcp add lightpay ${Object.entries(env).map(([k, v]) => `-e ${k}=${v}`).join(" ")} -- ${command} ${cmdArgs.join(" ")}`);
+  const env: Record<string, string> = { BITDRUM_NETWORK: config.network };
+  if (config.walletBackend === "fake") env.BITDRUM_WALLET = "fake";
+  if (config.keyMode === "mnemonic") env.BITDRUM_KEYS = "mnemonic";
+  out("Add Bitdrum to Claude Code:");
+  out(`  claude mcp add bitdrum ${Object.entries(env).map(([k, v]) => `-e ${k}=${v}`).join(" ")} -- ${command} ${cmdArgs.join(" ")}`);
   out();
   out("Or to Claude Desktop (claude_desktop_config.json):");
-  out(JSON.stringify({ mcpServers: { lightpay: { command, args: cmdArgs, env } } }, null, 2));
+  out(JSON.stringify({ mcpServers: { bitdrum: { command, args: cmdArgs, env } } }, null, 2));
   out();
   out(`The Breez API key is read from ${path.join(path.dirname(self), "..", ".env")} or src/.env, so it doesn't need to be in the client config.`);
 }
@@ -199,6 +199,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  process.stderr.write(`lightpay: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.stderr.write(`bitdrum: ${err instanceof Error ? err.message : String(err)}\n`);
   process.exit(1);
 });

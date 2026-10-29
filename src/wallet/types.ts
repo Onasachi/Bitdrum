@@ -23,7 +23,7 @@ export interface PayoutRoute extends PayoutTarget {
 export interface PayoutQuote extends PayoutTarget {
   provider: string;
   estimatedOut: number;
-  /** Provider fee plus the partner (LightPay) fee, in `serviceFeeAsset` units. */
+  /** Provider fee plus the partner (Bitdrum) fee, in `serviceFeeAsset` units. */
   serviceFee: number;
   serviceFeeAsset: string;
   /** Provider quote expiry, unix seconds. */

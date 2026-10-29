@@ -160,7 +160,7 @@ export class PaymentService {
       destination: dest.value,
       address_family: dest.family ?? null,
       routes: routes.map((r) => ({ chain: r.chain, asset: r.asset, provider: r.provider, min_usd: r.minUsd ?? null, max_usd: r.maxUsd ?? null })),
-      note: `Funded from your sats balance. The service fee includes LightPay's ${this.deps.partnerFeePct ?? 0.5}% fee.`,
+      note: `Funded from your sats balance. The service fee includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee.`,
     };
   }
 
@@ -374,7 +374,7 @@ export class PaymentService {
     }
 
     const code = this.deps.codes.issue(id);
-    const delivered = await deliverCode(this.deps.channels, `LightPay code: ${code}`, `${summary}\n\nConfirmation code: ${code}`);
+    const delivered = await deliverCode(this.deps.channels, `Bitdrum code: ${code}`, `${summary}\n\nConfirmation code: ${code}`);
     return this.view(
       store.getPayment(id)!,
       `Awaiting human confirmation. A 6-digit code was sent to the human via ${delivered.join(", ") || "the server log"}. ` +
@@ -408,7 +408,7 @@ export class PaymentService {
     const name = this.payeeName(q);
     const fee = p.fee_sats ?? q.fee_sats;
     const lines = [
-      "LightPay payment receipt",
+      "Bitdrum payment receipt",
       "------------------------",
       `Payment ID : ${p.id}`,
       `Paid to    : ${name ? `${name} <${q.destination}>` : q.destination}`,
@@ -421,7 +421,7 @@ export class PaymentService {
       ...(q.payout_chain
         ? [
             `Delivered  : ${p.payout_delivered ?? q.payout_estimated_out} ${q.payout_asset} on ${q.payout_chain}${p.payout_delivered === null ? " (estimated)" : ""}`,
-            `Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (includes LightPay's ${this.deps.partnerFeePct ?? 0.5}% fee)`,
+            `Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee)`,
             ...(p.payout_tx_hash ? [`Chain tx   : ${p.payout_tx_hash}`] : []),
           ]
         : []),
@@ -512,7 +512,7 @@ export class PaymentService {
     const changeId = `lc_${shortId()}`;
     this.pendingLimits.set(changeId, next);
     const code = this.deps.codes.issue(changeId);
-    const delivered = await deliverCode(this.deps.channels, `LightPay code: ${code}`, `${summary}\n\nConfirmation code: ${code}`);
+    const delivered = await deliverCode(this.deps.channels, `Bitdrum code: ${code}`, `${summary}\n\nConfirmation code: ${code}`);
     return {
       status: "awaiting_confirmation",
       change_id: changeId,
@@ -627,7 +627,7 @@ export class PaymentService {
       ...(q.payout_chain
         ? [
             `Recipient gets ≈ ${q.payout_estimated_out} ${q.payout_asset} on ${q.payout_chain}`,
-            `Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (incl. LightPay ${this.deps.partnerFeePct ?? 0.5}%)`,
+            `Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (incl. Bitdrum ${this.deps.partnerFeePct ?? 0.5}%)`,
           ]
         : []),
       `Network fee: ~${fmtSats(q.fee_sats)}`,

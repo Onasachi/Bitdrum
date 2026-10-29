@@ -31,7 +31,7 @@ export function hasSeed(dataDir: string): boolean {
 
 function requirePassphrase(passphrase: string | undefined): string {
   if (!passphrase || passphrase.length < 8) {
-    throw new Error("LIGHTPAY_PASSPHRASE must be set (at least 8 characters). It encrypts the wallet seed on disk.");
+    throw new Error("BITDRUM_PASSPHRASE must be set (at least 8 characters). It encrypts the wallet seed on disk.");
   }
   return passphrase;
 }
@@ -74,7 +74,7 @@ function writeSeed(dataDir: string, mnemonic: string, passphrase: string): void 
 export function loadSeed(dataDir: string, passphrase: string | undefined): string {
   const pass = requirePassphrase(passphrase);
   const file = seedPath(dataDir);
-  if (!fs.existsSync(file)) throw new Error(`No wallet found at ${file}. Run \`lightpay-mcp setup\` first.`);
+  if (!fs.existsSync(file)) throw new Error(`No wallet found at ${file}. Run \`bitdrum-mcp setup\` first.`);
   const data = JSON.parse(fs.readFileSync(file, "utf8")) as EncryptedSeed;
   const decipher = crypto.createDecipheriv(
     "aes-256-gcm",
@@ -85,6 +85,6 @@ export function loadSeed(dataDir: string, passphrase: string | undefined): strin
   try {
     return Buffer.concat([decipher.update(Buffer.from(data.ciphertext, "base64")), decipher.final()]).toString("utf8");
   } catch {
-    throw new Error("Could not decrypt the wallet seed: wrong LIGHTPAY_PASSPHRASE?");
+    throw new Error("Could not decrypt the wallet seed: wrong BITDRUM_PASSPHRASE?");
   }
 }

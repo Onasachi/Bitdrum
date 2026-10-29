@@ -265,7 +265,7 @@ export class BreezWallet implements WalletProvider {
     };
   }
 
-  async receive(method: FundingMethod, amountSats?: number, description = "LightPay wallet top-up"): Promise<FundingRequest> {
+  async receive(method: FundingMethod, amountSats?: number, description = "Bitdrum wallet top-up"): Promise<FundingRequest> {
     if (method === "lightning" && this.network !== "mainnet") {
       throw new UserError("Lightning isn't available on regtest. Fund with method \"onchain\" (faucet) or \"spark\".");
     }

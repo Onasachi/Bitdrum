@@ -39,7 +39,7 @@ export interface FakeWalletOptions {
 }
 
 /**
- * In-memory wallet for tests and offline demos (LIGHTPAY_WALLET=fake).
+ * In-memory wallet for tests and offline demos (BITDRUM_WALLET=fake).
  * Payments settle instantly with a random preimage. No real money moves.
  */
 export class FakeWallet implements WalletProvider {
@@ -142,7 +142,7 @@ export class FakeWallet implements WalletProvider {
         : method === "onchain"
           ? `bcrt1qfake${tag.slice(0, 30)}`
           : `sparkrt1fake${tag}`;
-    return { method, paymentRequest, feeSats: 0, lightningAddress: method === "lightning" ? "you@fake.lightpay" : undefined };
+    return { method, paymentRequest, feeSats: 0, lightningAddress: method === "lightning" ? "you@fake.bitdrum" : undefined };
   }
 
   async setStableBalance(enabled: boolean): Promise<void> {

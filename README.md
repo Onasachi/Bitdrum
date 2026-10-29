@@ -1,8 +1,8 @@
-# LightPay MCP
+# Bitdrum MCP
 
 **Your AI agent pays people over Bitcoin's Lightning Network, in sats or dollars, and only when you approve it with your passkey.**
 
-LightPay is an [MCP](https://modelcontextprotocol.io) server that gives Claude (or any MCP client) a self-custodial Bitcoin wallet built on [Breez SDK – Spark](https://sdk-doc-spark.breez.technology/). The agent can quote, request approval for, send and receipt payments to real people:
+Bitdrum is an [MCP](https://modelcontextprotocol.io) server that gives Claude (or any MCP client) a self-custodial Bitcoin wallet built on [Breez SDK – Spark](https://sdk-doc-spark.breez.technology/). The agent can quote, request approval for, send and receipt payments to real people:
 
 - **Sats first:** pay any Lightning address, BOLT11 invoice, LNURL or Spark address.
 - **Dollars optional:** hold a USD Stable Balance (USDB) and pay in dollar amounts. It still settles over Lightning.
@@ -15,13 +15,13 @@ Built for the Bitcoin Build-a-thon 2026, Track 1 (Greenfield).
 ## How it works
 
 ```
-Claude ──MCP (stdio)──▶ LightPay server ──▶ Breez SDK Spark ──▶ Lightning · Spark · cross-chain
+Claude ──MCP (stdio)──▶ Bitdrum server ──▶ Breez SDK Spark ──▶ Lightning · Spark · cross-chain
                           │  policy engine (limits, payee allowlist)
                           │  quotes · payees · receipts · audit log (SQLite)
                           └─ passkey page on http://localhost ◀── you approve with Touch ID / Face ID / security key
 ```
 
-**Keys.** On `setup`, LightPay opens a local page that creates a passkey (rpId `localhost`) using Breez's own browser `PasskeyProvider`. The wallet seed is derived from the passkey's WebAuthn PRF output each time the wallet unlocks. It is never written to disk.
+**Keys.** On `setup`, Bitdrum opens a local page that creates a passkey (rpId `localhost`) using Breez's own browser `PasskeyProvider`. The wallet seed is derived from the passkey's WebAuthn PRF output each time the wallet unlocks. It is never written to disk.
 
 **Approvals.** The agent calls `pay`; money doesn't move yet. The local page shows the payment ("Pay 5,000 sats to Amaka · amaka@… · fee ~3 sats") and you approve with your passkey. The server verifies the approval against a PRF output only your authenticator can produce, so an agent that read a malicious web page can't approve on your behalf, even though it can see the page URL. Clients without a browser can use MCP elicitation or a 6-digit code sent to you via desktop notification or [ntfy](https://ntfy.sh).
 
@@ -32,7 +32,7 @@ Claude ──MCP (stdio)──▶ LightPay server ──▶ Breez SDK Spark ─�
 Requires Node.js 22+ and a browser with passkey PRF support (Chrome, Safari, Edge; iCloud Keychain, Google Password Manager, 1Password or a FIDO2 key).
 
 ```sh
-git clone git@bitbucket.org:crackedstudios/rapido.git lightpay && cd lightpay
+git clone git@bitbucket.org:crackedstudios/rapido.git bitdrum && cd bitdrum
 npm install && npm run build
 cp .env.example .env          # add BREEZ_API_KEY for mainnet
 node dist/cli.js setup        # creates your passkey wallet (regtest by default)
@@ -41,16 +41,16 @@ node dist/cli.js setup        # creates your passkey wallet (regtest by default)
 `setup` prints the command to register the server with your client, e.g. for Claude Code:
 
 ```sh
-claude mcp add lightpay -e LIGHTPAY_NETWORK=regtest -- node /path/to/lightpay/dist/cli.js
+claude mcp add bitdrum -e BITDRUM_NETWORK=regtest -- node /path/to/bitdrum/dist/cli.js
 ```
 
-Try it without any wallet: `LIGHTPAY_WALLET=fake` runs an in-memory demo wallet with 100,000 fake sats.
+Try it without any wallet: `BITDRUM_WALLET=fake` runs an in-memory demo wallet with 100,000 fake sats.
 
-**Networks.** `regtest` is free and needs no API key, but supports only Spark and on-chain payments; get test coins from the [Lightspark faucet](https://app.lightspark.com/regtest-faucet). Lightning, Stable Balance and stablecoin payouts are mainnet only. Set `LIGHTPAY_NETWORK=mainnet` and `BREEZ_API_KEY`, then run `setup` again (each network has its own wallet).
+**Networks.** `regtest` is free and needs no API key, but supports only Spark and on-chain payments; get test coins from the [Lightspark faucet](https://app.lightspark.com/regtest-faucet). Lightning, Stable Balance and stablecoin payouts are mainnet only. Set `BITDRUM_NETWORK=mainnet` and `BREEZ_API_KEY`, then run `setup` again (each network has its own wallet).
 
 ## Use it from your phone (remote mode)
 
-`serve --http` runs LightPay as a remote MCP server, which you add once as a **custom connector on claude.ai** and then use from the Claude iPhone/Android apps. Approvals happen in Safari with Face ID.
+`serve --http` runs Bitdrum as a remote MCP server, which you add once as a **custom connector on claude.ai** and then use from the Claude iPhone/Android apps. Approvals happen in Safari with Face ID.
 
 **Deploy on Render** as a *Web Service* (Node):
 
@@ -60,11 +60,13 @@ Try it without any wallet: `LIGHTPAY_WALLET=fake` runs an in-memory demo wallet 
 | Start command | `node dist/cli.js serve --http` |
 | Instance | Starter (free instances sleep and lose data) |
 | Disk | mount path `/var/data`, 1 GB |
-| Env | `LIGHTPAY_HOME=/var/data`, `LIGHTPAY_NETWORK`, `BREEZ_API_KEY`, `LIGHTPAY_SECRET` (24+ random characters) |
+| Env | `BITDRUM_HOME=/var/data`, `BITDRUM_NETWORK`, `BREEZ_API_KEY`, `BITDRUM_SECRET` (24+ random characters) |
 
-Render provides `RENDER_EXTERNAL_URL` and `PORT`; elsewhere set `LIGHTPAY_PUBLIC_URL` (must be https).
+Render provides `RENDER_EXTERNAL_URL` and `PORT`; elsewhere set `BITDRUM_PUBLIC_URL` (must be https).
 
-**Connect:** on claude.ai, go to *Settings → Connectors → Add custom connector* and enter `https://<your-service>.onrender.com/mcp/<LIGHTPAY_SECRET>`. Then, in the Claude app, ask "what's my LightPay balance?". The first time, Claude replies with a link: open it, tap **Create passkey**, and confirm with Face ID. That creates your wallet. Payments work the same way: Claude gives you a link, you approve with Face ID, and the payment sends.
+**Connect:** on claude.ai, go to *Settings → Connectors → Add custom connector* and enter `https://<your-service>.onrender.com/mcp/<BITDRUM_SECRET>`. Then, in the Claude app, ask "what's my Bitdrum balance?". The first time, Claude replies with a link: open it, tap **Create passkey**, and confirm with Face ID. That creates your wallet. Payments work the same way: Claude gives you a link, you approve with Face ID, and the payment sends.
+
+**Why the URL has a secret:** the server is on the public internet so Claude's cloud can reach it. The secret is what stops anyone else from connecting their own Claude to your wallet server to read your balance and history or spam you with approval requests (they could never move money without your passkey). Treat the connector URL like a password; if it leaks, change `BITDRUM_SECRET` and update the connector. OAuth login is on the roadmap.
 
 **The passkey is bound to the domain.** Pick your final service name (or custom domain) *before* creating the wallet: the same passkey on another domain opens a different, empty wallet. Requires iOS 18+ / a browser with passkey PRF support.
 
@@ -86,14 +88,14 @@ Render provides `RENDER_EXTERNAL_URL` and `PORT`; elsewhere set `LIGHTPAY_PUBLIC
 
 ## Fees
 
-LightPay takes a **0.5% fee on cross-chain stablecoin payouts**. It is charged by Breez, not by this code:
+Bitdrum takes a **0.5% fee on cross-chain stablecoin payouts**. It is charged by Breez, not by this code:
 
 1. Sign in to the Breez partner portal with the account that owns your `BREEZ_API_KEY`.
 2. Set **Fee Percentage** to `0.5` (any value from 0.01% to 10%).
 3. Choose a **Payout Destination**: USDC on Solana (a Solana address) or USDB on Spark (a mainnet `spark1…` address).
 4. Save. Running servers pick up the new fee within an hour, or on restart.
 
-Breez adds the fee to the payout's service fee, so it appears in every quote and receipt. `LIGHTPAY_PARTNER_FEE_PCT` only labels it ("includes LightPay's 0.5% fee"), so keep it equal to the portal value. Flashnet keeps 20% of partner fees. You claim the rest from the portal once it reaches $1.
+Breez adds the fee to the payout's service fee, so it appears in every quote and receipt. `BITDRUM_PARTNER_FEE_PCT` only labels it ("includes Bitdrum's 0.5% fee"), so keep it equal to the portal value. Flashnet keeps 20% of partner fees. You claim the rest from the portal once it reaches $1.
 
 Lightning, Spark and Stable Balance payments carry only network fees; Breez has no partner fee for them.
 
@@ -101,17 +103,17 @@ Lightning, Spark and Stable Balance payments carry only network fees; Breez has 
 
 | Variable | Default | |
 |---|---|---|
-| `LIGHTPAY_NETWORK` | `regtest` | `regtest` or `mainnet` |
+| `BITDRUM_NETWORK` | `regtest` | `regtest` or `mainnet` |
 | `BREEZ_API_KEY` | — | Required on mainnet (`Breez_SDK` also works) |
-| `LIGHTPAY_KEYS` | `passkey` | `mnemonic` for headless servers: encrypted 12-word seed (AES-256-GCM, scrypt) |
-| `LIGHTPAY_PASSPHRASE` | — | Encrypts the seed in mnemonic mode |
-| `LIGHTPAY_APPROVAL` | `auto` | `auto` = passkey, else elicitation, else code. Or force `passkey`, `elicit`, `code` |
-| `LIGHTPAY_PARTNER_FEE_PCT` | `0.5` | Label for the cross-chain fee (see Fees) |
-| `LIGHTPAY_NTFY_TOPIC` | — | Send confirmation codes to `ntfy.sh/<topic>` |
-| `LIGHTPAY_WALLET` | `breez` | `fake` for an offline demo |
-| `LIGHTPAY_HOME` | `~/.lightpay` | Data directory (one subfolder per network) |
+| `BITDRUM_KEYS` | `passkey` | `mnemonic` for headless servers: encrypted 12-word seed (AES-256-GCM, scrypt) |
+| `BITDRUM_PASSPHRASE` | — | Encrypts the seed in mnemonic mode |
+| `BITDRUM_APPROVAL` | `auto` | `auto` = passkey, else elicitation, else code. Or force `passkey`, `elicit`, `code` |
+| `BITDRUM_PARTNER_FEE_PCT` | `0.5` | Label for the cross-chain fee (see Fees) |
+| `BITDRUM_NTFY_TOPIC` | — | Send confirmation codes to `ntfy.sh/<topic>` |
+| `BITDRUM_WALLET` | `breez` | `fake` for an offline demo |
+| `BITDRUM_HOME` | `~/.bitdrum` | Data directory (one subfolder per network) |
 
-`.env` in the repo root or `src/` is loaded automatically.
+`.env` in the repo root or `src/` is loaded automatically. Bitdrum was previously called LightPay: `LIGHTPAY_*` variables still work.
 
 ## Security notes
 

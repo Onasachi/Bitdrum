@@ -51,23 +51,33 @@ export function loadEnvFiles(): void {
   for (const file of [path.join(PACKAGE_ROOT, ".env"), path.join(PACKAGE_ROOT, "src", ".env")]) {
     if (fs.existsSync(file)) process.loadEnvFile(file);
   }
+  applyLegacyEnv();
+}
+
+/** Bitdrum was called LightPay: LIGHTPAY_* variables still work when the BITDRUM_* one isn't set. */
+export function applyLegacyEnv(env: NodeJS.ProcessEnv = process.env): void {
+  for (const [key, value] of Object.entries(env)) {
+    if (!key.startsWith("LIGHTPAY_")) continue;
+    const modern = `BITDRUM_${key.slice("LIGHTPAY_".length)}`;
+    if (env[modern] === undefined) env[modern] = value;
+  }
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  const network = oneOf("LIGHTPAY_NETWORK", env.LIGHTPAY_NETWORK, ["mainnet", "regtest"] as const, "regtest");
-  const home = env.LIGHTPAY_HOME || path.join(os.homedir(), ".lightpay");
+  const network = oneOf("BITDRUM_NETWORK", env.BITDRUM_NETWORK, ["mainnet", "regtest"] as const, "regtest");
+  const home = env.BITDRUM_HOME || path.join(os.homedir(), ".bitdrum");
   return {
     network,
-    walletBackend: oneOf("LIGHTPAY_WALLET", env.LIGHTPAY_WALLET, ["breez", "fake"] as const, "breez"),
+    walletBackend: oneOf("BITDRUM_WALLET", env.BITDRUM_WALLET, ["breez", "fake"] as const, "breez"),
     dataDir: path.join(home, network),
-    keyMode: oneOf("LIGHTPAY_KEYS", env.LIGHTPAY_KEYS, ["passkey", "mnemonic"] as const, "passkey"),
-    passphrase: env.LIGHTPAY_PASSPHRASE || undefined,
+    keyMode: oneOf("BITDRUM_KEYS", env.BITDRUM_KEYS, ["passkey", "mnemonic"] as const, "passkey"),
+    passphrase: env.BITDRUM_PASSPHRASE || undefined,
     breezApiKey: env.BREEZ_API_KEY || env.Breez_SDK || undefined,
-    approvalMode: oneOf("LIGHTPAY_APPROVAL", env.LIGHTPAY_APPROVAL, ["auto", "passkey", "elicit", "code"] as const, "auto"),
-    ntfyTopic: env.LIGHTPAY_NTFY_TOPIC || undefined,
-    desktopNotify: env.LIGHTPAY_DESKTOP_NOTIFY !== "0" && process.platform === "darwin",
-    quoteTtlSecs: positiveInt("LIGHTPAY_QUOTE_TTL_SECS", env.LIGHTPAY_QUOTE_TTL_SECS, 300),
-    approvalTtlSecs: positiveInt("LIGHTPAY_APPROVAL_TTL_SECS", env.LIGHTPAY_APPROVAL_TTL_SECS, 600),
-    partnerFeePct: env.LIGHTPAY_PARTNER_FEE_PCT ? Number(env.LIGHTPAY_PARTNER_FEE_PCT) : 0.5,
+    approvalMode: oneOf("BITDRUM_APPROVAL", env.BITDRUM_APPROVAL, ["auto", "passkey", "elicit", "code"] as const, "auto"),
+    ntfyTopic: env.BITDRUM_NTFY_TOPIC || undefined,
+    desktopNotify: env.BITDRUM_DESKTOP_NOTIFY !== "0" && process.platform === "darwin",
+    quoteTtlSecs: positiveInt("BITDRUM_QUOTE_TTL_SECS", env.BITDRUM_QUOTE_TTL_SECS, 300),
+    approvalTtlSecs: positiveInt("BITDRUM_APPROVAL_TTL_SECS", env.BITDRUM_APPROVAL_TTL_SECS, 600),
+    partnerFeePct: env.BITDRUM_PARTNER_FEE_PCT ? Number(env.BITDRUM_PARTNER_FEE_PCT) : 0.5,
   };
 }

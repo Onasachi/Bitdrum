@@ -72,7 +72,7 @@ export interface CodeChannel {
 export class StderrChannel implements CodeChannel {
   readonly name = "server log (stderr)";
   async send(title: string, body: string): Promise<void> {
-    process.stderr.write(`\n[lightpay] ===== ${title} =====\n${body}\n[lightpay] ${"=".repeat(title.length + 12)}\n\n`);
+    process.stderr.write(`\n[bitdrum] ===== ${title} =====\n${body}\n[bitdrum] ${"=".repeat(title.length + 12)}\n\n`);
   }
 }
 

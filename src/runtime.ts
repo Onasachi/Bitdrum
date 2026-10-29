@@ -16,7 +16,7 @@ import type { WalletProvider } from "./wallet/types.js";
 const UNLOCK_WAIT_MS = 45_000;
 
 export const log = (msg: string): void => {
-  process.stderr.write(`[lightpay] ${msg}\n`);
+  process.stderr.write(`[bitdrum] ${msg}\n`);
 };
 
 /**
@@ -88,7 +88,7 @@ export interface Runtime {
 
 export interface RuntimeOptions {
   /**
-   * Public origin (e.g. https://lightpay.onrender.com) when serving MCP over
+   * Public origin (e.g. https://bitdrum.onrender.com) when serving MCP over
    * HTTP. The passkey page is then served there instead of localhost, and the
    * wallet is created on first use from the user's phone.
    */
@@ -97,6 +97,7 @@ export interface RuntimeOptions {
 
 export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}): Promise<Runtime> {
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
+  // File name predates the Bitdrum rename; kept so existing data stays.
   const store = new Store(path.join(config.dataDir, "lightpay.db"));
   const remote = opts.origin !== undefined;
 
@@ -105,7 +106,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     ? new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, origin: opts.origin, openBrowser: !remote, log })
     : undefined;
   if (passkeys && !remote) {
-    if (!passkeys.registered) throw new Error(`No passkey wallet in ${config.dataDir}. Run \`lightpay-mcp setup\` first.`);
+    if (!passkeys.registered) throw new Error(`No passkey wallet in ${config.dataDir}. Run \`bitdrum-mcp setup\` first.`);
     await passkeys.bridge.start();
   }
 
@@ -121,7 +122,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
           // Remote mode: the first wallet use creates the wallet from the user's phone.
           seed = passkeys.registered ? await passkeys.unlock() : await passkeys.register();
         } else {
-          if (!hasSeed(config.dataDir)) throw new Error(`No wallet in ${config.dataDir}. Run \`lightpay-mcp setup\` first.`);
+          if (!hasSeed(config.dataDir)) throw new Error(`No wallet in ${config.dataDir}. Run \`bitdrum-mcp setup\` first.`);
           seed = { type: "mnemonic", mnemonic: loadSeed(config.dataDir, config.passphrase) };
         }
         wallet = await BreezWallet.connect({ network: config.network, seed, dataDir: config.dataDir, apiKey: config.breezApiKey, log });

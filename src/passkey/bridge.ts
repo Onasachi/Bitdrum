@@ -44,7 +44,7 @@ export interface BridgeOptions {
   rpName: string;
   userName: string;
   /**
-   * Public origin (e.g. https://lightpay.onrender.com) when the page is served
+   * Public origin (e.g. https://bitdrum.onrender.com) when the page is served
    * by an external HTTP server that calls `handle`. Unset: the bridge listens
    * on http://localhost itself.
    */
@@ -184,9 +184,9 @@ export class PasskeyBridge {
     }
     if (url.pathname !== "/" && !url.pathname.startsWith("/api/")) return false;
 
-    const authed = url.searchParams.get("t") === this.token || req.headers["x-lightpay-token"] === this.token;
+    const authed = url.searchParams.get("t") === this.token || req.headers["x-bitdrum-token"] === this.token;
     if (!authed) {
-      res.writeHead(403, { "Content-Type": "text/plain" }).end("Missing or invalid session token. Use the latest link from LightPay.");
+      res.writeHead(403, { "Content-Type": "text/plain" }).end("Missing or invalid session token. Use the latest link from Bitdrum.");
       return true;
     }
 

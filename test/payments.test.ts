@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { ApprovalCodes, type CodeChannel } from "../src/approvals.js";
-import type { ApprovalMode } from "../src/config.js";
+import { applyLegacyEnv, loadConfig, type ApprovalMode } from "../src/config.js";
 import { Store } from "../src/db/index.js";
 import { classifyDestination, bolt11AmountSats } from "../src/destinations.js";
 import { UserError } from "../src/errors.js";
@@ -241,7 +241,7 @@ describe("cross-chain stablecoin payouts", () => {
 
     const receipt = t.service.receipt(pending.payment_id);
     expect(receipt.text).toContain("Delivered  : 19.84 USDC on base");
-    expect(receipt.text).toContain("includes LightPay's 0.5% fee");
+    expect(receipt.text).toContain("includes Bitdrum's 0.5% fee");
   });
 
   it("lists routes by address family", async () => {
@@ -254,16 +254,27 @@ describe("cross-chain stablecoin payouts", () => {
 
 describe("encrypted seed", () => {
   it("round-trips and rejects a wrong passphrase", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lightpay-seed-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-seed-"));
     try {
       const words = createSeed(dir, "correct horse battery");
       expect(words.split(" ")).toHaveLength(12);
       expect(fs.readFileSync(path.join(dir, "seed.enc.json"), "utf8")).not.toContain(words.split(" ")[0]! + " ");
       expect(loadSeed(dir, "correct horse battery")).toBe(words);
-      expect(() => loadSeed(dir, "wrong passphrase")).toThrow(/wrong LIGHTPAY_PASSPHRASE/);
+      expect(() => loadSeed(dir, "wrong passphrase")).toThrow(/wrong BITDRUM_PASSPHRASE/);
       expect(() => createSeed(dir, "correct horse battery")).toThrow(/refusing to overwrite/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("config", () => {
+  it("still reads the pre-rename LIGHTPAY_* variables, with BITDRUM_* taking precedence", () => {
+    const env: NodeJS.ProcessEnv = { LIGHTPAY_NETWORK: "mainnet", LIGHTPAY_HOME: "/var/data", LIGHTPAY_APPROVAL: "code", BITDRUM_APPROVAL: "passkey" };
+    applyLegacyEnv(env);
+    const config = loadConfig(env);
+    expect(config.network).toBe("mainnet");
+    expect(config.dataDir).toBe("/var/data/mainnet");
+    expect(config.approvalMode).toBe("passkey");
   });
 });

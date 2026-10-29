@@ -8,8 +8,9 @@ import { PasskeyBridge, type Prompt } from "./bridge.js";
 
 const META_FILE = "passkey.json";
 /** PRF salt for payment approvals. Distinct from the SDK's wallet-derivation salts. */
+// Predates the Bitdrum rename. Never change it: enrolled approval keys are derived from it.
 const APPROVAL_SALT = "lightpay/payment-approval/v1";
-export const DEFAULT_LABEL = "LightPay";
+export const DEFAULT_LABEL = "Bitdrum";
 
 interface PasskeyMeta {
   version: 1;
@@ -46,7 +47,7 @@ const decode = (v: unknown): unknown =>
  * prompt the human will see with `withPrompt`.
  */
 class BridgePrfProvider implements PrfProvider {
-  private prompt: Prompt = { title: "Unlock your LightPay wallet", action: "Continue with passkey" };
+  private prompt: Prompt = { title: "Unlock your Bitdrum wallet", action: "Continue with passkey" };
 
   constructor(private readonly bridge: PasskeyBridge) {}
 
@@ -92,7 +93,7 @@ export class PasskeyKeys {
 
   constructor(private readonly opts: PasskeyKeysOptions) {
     this.bridge = new PasskeyBridge({
-      rpName: "LightPay",
+      rpName: "Bitdrum",
       userName: opts.label ?? DEFAULT_LABEL,
       openBrowser: opts.openBrowser,
       origin: opts.origin,
@@ -115,12 +116,12 @@ export class PasskeyKeys {
   }
 
   private readMeta(): PasskeyMeta {
-    if (!fs.existsSync(this.metaPath)) throw new Error(`No passkey wallet at ${this.metaPath}. Run \`lightpay-mcp setup\` first.`);
+    if (!fs.existsSync(this.metaPath)) throw new Error(`No passkey wallet at ${this.metaPath}. Run \`bitdrum-mcp setup\` first.`);
     const meta = JSON.parse(fs.readFileSync(this.metaPath, "utf8")) as PasskeyMeta;
     if (meta.rpId !== this.bridge.rpId) {
       throw new Error(
         `This wallet's passkey belongs to ${meta.rpId}, but the server now runs at ${this.bridge.rpId}. ` +
-          "Passkeys are bound to their domain: serve LightPay from the original domain to unlock it.",
+          "Passkeys are bound to their domain: serve Bitdrum from the original domain to unlock it.",
       );
     }
     return meta;
@@ -131,7 +132,7 @@ export class PasskeyKeys {
     if (fs.existsSync(this.metaPath)) throw new Error(`A passkey wallet already exists at ${this.metaPath}; refusing to overwrite it.`);
     const label = this.opts.label ?? DEFAULT_LABEL;
     const res = await this.provider.withPrompt(
-      { title: "Create your LightPay wallet", detail: ["Your passkey becomes your wallet key. There is no seed phrase to write down."], action: "Create passkey" },
+      { title: "Create your Bitdrum wallet", detail: ["Your passkey becomes your wallet key. There is no seed phrase to write down."], action: "Create passkey" },
       () => this.client.register({ label }),
     );
     if (!res.credential) throw new Error("The passkey provider returned no credential id.");
@@ -158,7 +159,7 @@ export class PasskeyKeys {
   async unlock(): Promise<Seed> {
     const meta = this.readMeta();
     const res = await this.provider.withPrompt(
-      { title: "Unlock your LightPay wallet", detail: ["Your agent asked to use your payments wallet."], action: "Unlock with passkey" },
+      { title: "Unlock your Bitdrum wallet", detail: ["Your agent asked to use your payments wallet."], action: "Unlock with passkey" },
       () => this.client.signIn({ label: meta.label, allowCredentials: [credentialBytes(meta)] }),
     );
     return res.wallet.seed;

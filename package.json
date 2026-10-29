@@ -1,5 +1,5 @@
 {
-  "name": "lightpay-mcp",
+  "name": "bitdrum-mcp",
   "version": "0.1.0",
   "description": "Self-custodial Lightning payments for AI agents over MCP, in sats or dollars, with human-in-the-loop approval.",
   "main": "dist/index.js",
@@ -44,7 +44,7 @@
   },
   "type": "module",
   "bin": {
-    "lightpay-mcp": "dist/cli.js"
+    "bitdrum-mcp": "dist/cli.js"
   },
   "files": [
     "dist"
