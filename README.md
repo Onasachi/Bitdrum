@@ -1,112 +1,175 @@
-# Bitdrum MCP
+# Bitdrum
 
-**Your AI agent pays people over Bitcoin's Lightning Network, in sats or dollars, and only when you approve it with your passkey.**
+**Your AI agent pays people in sats or Bitcoin USD, over Lightning, and only when you approve with Face ID.**
 
-Bitdrum is an [MCP](https://modelcontextprotocol.io) server that gives Claude (or any MCP client) a self-custodial Bitcoin wallet built on [Breez SDK – Spark](https://sdk-doc-spark.breez.technology/). The agent can quote, request approval for, send and receipt payments to real people:
+Bitdrum is an [MCP](https://modelcontextprotocol.io) server that gives Claude (or any MCP client) a Bitcoin wallet built on [Breez SDK – Spark](https://sdk-doc-spark.breez.technology/). You ask Claude to pay someone; Bitdrum quotes it, you approve it with your passkey, and the money arrives in seconds.
 
-- **Sats first:** pay any Lightning address, BOLT11 invoice, LNURL or Spark address.
-- **Dollars optional:** hold a USD Stable Balance (USDB) and pay in dollar amounts. It still settles over Lightning.
-- **Stablecoin payouts:** pay a USDC/USDT address on Base, Ethereum, Solana, Tron and more, funded from your sats balance (mainnet).
-- **Passkey wallet:** your passkey *is* the wallet key (Breez passkey login). No seed phrase on disk, and nothing for the agent to steal.
-- **Human in the loop:** every payment needs your passkey (or an approval dialog, or a one-time code) unless it's a small payment to a saved payee under a threshold you set.
+**Try it:** open **[bitdrum.xyz](https://bitdrum.xyz)**, or add this connector in Claude:
+
+```
+https://bitdrum.xyz/mcp
+```
 
 Built for the Bitcoin Build-a-thon 2026, Track 1 (Greenfield).
+
+## Two units: sats and Bitcoin USD
+
+Bitdrum works in two units. Both live in the same wallet and both pay out over Lightning.
+
+| | **Sats** (default) | **Bitcoin USD (USDB)** |
+|---|---|---|
+| What it is | Bitcoin, in satoshis (1 BTC = 100,000,000 sats) | A US-dollar stablecoin on Spark, Bitcoin's layer 2, held through Breez's **Stable Balance** |
+| Why you'd hold it | Bitcoin-native, no conversion | Your balance doesn't move with the BTC price |
+| How you pay | Amounts in sats: *"Send Amaka 5,000 sats"* | Amounts in dollars: *"Pay the contractor $3"* |
+| What goes over the wire | Sats, over Lightning or Spark | Still sats over Lightning: USDB converts to sats automatically at payment time |
+| Network | Mainnet and regtest | Mainnet only |
+
+**How amounts are shown.** The balance, every quote, the Face ID approval screen and every receipt show **both units**, at the live BTC/USD rate from Breez. For example:
+
+```
+Balance     sats: 18,950 · stable_balance_usd (USDB): 12.40 · total_usd: 31.35
+Approval    Pay 3,012 sats (≈ $3.00)
+            To: Amaka · amaka@getalby.com
+            Network fee: ~3 sats
+Receipt     Amount     : 3,012 sats ($3.00 @ $99,602.00/BTC)
+            Network fee: 3 sats
+            Preimage   : 9f2c…
+```
+
+**Switching.** *"Hold my balance in Bitcoin USD"* converts your sats to USDB; *"Switch back to sats"* converts it back. Each switch needs your Face ID, because it moves value between BTC and USDB and costs a small conversion fee. Paying from a USDB balance needs no extra step: Bitdrum converts just enough to sats when you pay.
+
+**Dollar amounts without holding dollars.** You can ask for a dollar amount ("pay $5") while holding sats. Bitdrum converts at the live rate and shows the sats amount before you approve.
+
+## What you can ask Claude
+
+- *"What's my Bitdrum balance?"* (in sats and Bitcoin USD)
+- *"Fund my wallet with 20,000 sats over Lightning."* (or an on-chain / Spark address)
+- *"Save Amaka as a payee, her Lightning address is amaka@…"*
+- *"Send Amaka 5,000 sats for the logo revisions."* or *"Pay Amaka $3."*
+- *"Send Kofi 20 USDC on Base."* (stablecoin payout to another chain, funded from your sats)
+- *"Show me the receipt."* (with the Lightning preimage as proof of payment)
+- *"Do I have any on-chain deposits waiting?"*
+
+## Get started
+
+1. **Add the connector** on claude.ai (web or desktop): *Settings → Connectors → Add custom connector* → `https://bitdrum.xyz/mcp` → Authentication **Sign in now** → **Connect**.
+2. **Create your wallet:** Bitdrum opens; tap **Create my wallet** and confirm with Face ID (or Touch ID / a security key). Your passkey *is* your wallet key: there's no seed phrase to write down. Already have a wallet? Tap **Sign in**.
+3. **Say "Bitdrum help"** in a new chat for a guided menu (below). It works anywhere Claude runs, including the Claude iPhone and Android apps. When Claude needs your approval, it gives you a link; tap it and confirm with Face ID.
+
+Requires a passkey with PRF support: iOS 18+, recent Chrome, Safari or Edge; iCloud Keychain, Google Password Manager, 1Password or a FIDO2 key.
+
+## Built-in tutorial
+
+New to Bitdrum? Say **"Bitdrum help"**, **"menu"** or **"what can you do?"**. Claude also offers this when you first connect. You get your wallet at a glance, the best next step, and a numbered menu:
+
+```
+Your wallet: 0 sats · Bitcoin USD $0.00
+Start here:  Top up with Lightning
+
+1. Check my balance
+2. Top up with Lightning
+3. Pay someone
+4. Save someone to pay
+5. Show my receive addresses
+6. Hold Bitcoin USD instead of sats
+7. Send USDC or USDT to another chain
+8. Receipts and history
+9. Safety limits
+```
+
+Each option comes with the exact phrase to say, e.g. *"Create a Lightning invoice for 5,000 sats"*. The suggested step follows your wallet: an empty wallet starts with **top up**, a funded one with **save someone to pay**, then **pay someone**, then **receipts**. If your wallet is locked, the unlock link comes first.
+
+**Ready-made prompts.** In apps with a prompt picker (on claude.ai and Claude Desktop: **+ → Bitdrum**), pick a task and fill in the blanks:
+
+| Prompt | You enter |
+|---|---|
+| Get started with Bitdrum | — |
+| Check my balance | — |
+| Top up with Lightning | an amount, e.g. `5000 sats` or `$5` |
+| Pay someone | who, the amount, an optional note |
+| Receipts and history | — |
+| Hold Bitcoin USD | — |
 
 ## How it works
 
 ```
-Claude ──MCP (stdio)──▶ Bitdrum server ──▶ Breez SDK Spark ──▶ Lightning · Spark · cross-chain
-                          │  policy engine (limits, payee allowlist)
-                          │  quotes · payees · receipts · audit log (SQLite)
-                          └─ passkey page on http://localhost ◀── you approve with Touch ID / Face ID / security key
+Claude (web, desktop, iOS, Android)
+   │  MCP over HTTPS, OAuth sign-in
+   ▼
+Bitdrum server  ── bitdrum.xyz ─────────────────────────────────────────┐
+   │  per-user wallet · policy engine (limits, payees) · quotes ·        │
+   │  receipts · audit log (SQLite)                                      │
+   ▼                                                                     │
+Breez SDK – Spark ──▶ Lightning · Spark (sats, USDB) · Bitcoin on-chain · cross-chain payouts
+                                                                         │
+Passkey page on bitdrum.xyz ◀── you approve with Face ID ────────────────┘
 ```
 
-**Keys.** On `setup`, Bitdrum opens a local page that creates a passkey (rpId `localhost`) using Breez's own browser `PasskeyProvider`. The wallet seed is derived from the passkey's WebAuthn PRF output each time the wallet unlocks. It is never written to disk.
+**Keys.** Your wallet's seed is derived from your passkey (Breez passkey login, WebAuthn PRF) every time the wallet unlocks. It is never written to disk. The passkey is bound to `bitdrum.xyz`.
 
-**Approvals.** The agent calls `pay`; money doesn't move yet. The local page shows the payment ("Pay 5,000 sats to Amaka · amaka@… · fee ~3 sats") and you approve with your passkey. The server verifies the approval against a PRF output only your authenticator can produce, so an agent that read a malicious web page can't approve on your behalf, even though it can see the page URL. Clients without a browser can use MCP elicitation or a 6-digit code sent to you via desktop notification or [ntfy](https://ntfy.sh).
+**Approvals.** `pay` never moves money by itself. You approve each payment on the Bitdrum page with your passkey ("Pay 5,000 sats (≈ $4.98) · To: Amaka · Network fee: ~3 sats"). The server checks the approval against a key only your authenticator can produce, so an agent that read a malicious web page can't approve for you, even if it sees the link. Raising limits, switching between sats and Bitcoin USD, and claiming on-chain deposits need the same approval.
 
-**Limits.** Per-payment and rolling 24-hour limits are enforced at quote time and again right before sending. Tightening limits applies at once; raising them needs your approval.
+**Limits.** A per-payment limit (default 50,000 sats) and a rolling 24-hour limit (default 200,000 sats) are checked at quote time and again right before sending. Tightening applies at once; raising needs your passkey. Dollar limits are converted to sats at the live rate.
 
-## Quick start
+**Sign-in.** One connector URL for everyone, with OAuth following the MCP authorization spec: protected resource metadata (RFC 9728), server metadata (RFC 8414), dynamic client registration (RFC 7591), PKCE S256 only, single-use codes, 24 h access tokens and rotating 90-day refresh tokens, all stored hashed. Signing in from another Claude account reaches the same wallet.
 
-Requires Node.js 22+ and a browser with passkey PRF support (Chrome, Safari, Edge; iCloud Keychain, Google Password Manager, 1Password or a FIDO2 key).
-
-```sh
-git clone git@bitbucket.org:crackedstudios/bitdrum.git bitdrum && cd bitdrum
-npm install && npm run build
-cp .env.example .env          # add BREEZ_API_KEY for mainnet
-node dist/cli.js setup        # creates your passkey wallet (regtest by default)
-```
-
-`setup` prints the command to register the server with your client, e.g. for Claude Code:
-
-```sh
-claude mcp add bitdrum -e BITDRUM_NETWORK=regtest -- node /path/to/bitdrum/dist/cli.js
-```
-
-Try it without any wallet: `BITDRUM_WALLET=fake` runs an in-memory demo wallet with 100,000 fake sats.
-
-**Networks.** `regtest` is free and needs no API key, but supports only Spark and on-chain payments; get test coins from the [Lightspark faucet](https://app.lightspark.com/regtest-faucet). Lightning, Stable Balance and stablecoin payouts are mainnet only. Set `BITDRUM_NETWORK=mainnet` and `BREEZ_API_KEY`, then run `setup` again (each network has its own wallet).
-
-## Hosted: anyone can use it from their phone
-
-`serve --http` runs Bitdrum as a public service with **one connector URL for everyone**: `https://<your-domain>/mcp`. It uses OAuth, so there are no secrets to copy:
-
-1. On claude.ai (web or desktop): *Settings → Connectors → Add custom connector* → paste `https://<your-domain>/mcp` → **Connect**.
-2. Bitdrum opens: **Create my wallet** (or **Sign in** if you have one) and confirm with Face ID.
-3. You're back in Claude, connected. It works in the Claude iPhone/Android apps too.
-
-Every user has their own wallet, passkey, payees and limits; the OAuth token says who's calling. Signing in from another Claude account reaches the same wallet. Payments are approved with Face ID through a link Claude gives you. Idle wallets close after 20 minutes and unlock again with Face ID.
-
-The OAuth server follows the MCP authorization spec: protected resource metadata (RFC 9728), server metadata (RFC 8414), dynamic client registration (RFC 7591), PKCE S256 only, single-use codes, 24 h access tokens with rotating 90-day refresh tokens, all stored hashed. MCP clients without OAuth can still get a personal `/mcp/<token>` link from the home page.
-
-**Custody, honestly:** keys are derived from each user's passkey and never written to disk, but while a wallet is unlocked the server holds its keys in memory to sign payments. Run your own instance (below, or stdio mode) for full self-custody. Hosting wallets for the public may be regulated where you operate.
-
-**Deploy on Render** as a *Web Service* (Node):
-
-| Setting | Value |
-|---|---|
-| Build command | `npm ci && npm run build` |
-| Start command | `node dist/cli.js serve --http` |
-| Instance | Starter (free instances sleep and lose data) |
-| Health check path | `/healthz` |
-| Disk | mount path `/var/data`, 1 GB |
-| Env | `BITDRUM_HOME=/var/data`, `BITDRUM_NETWORK`, `BREEZ_API_KEY`; optional `BITDRUM_SECRET` for a single owner wallet |
-
-Render provides `RENDER_EXTERNAL_URL` and `PORT`; elsewhere set `BITDRUM_PUBLIC_URL` (must be https). With a custom domain, set `BITDRUM_PUBLIC_URL=https://your.domain`: requests to any other host (like the `*.onrender.com` address) are then redirected there, so every passkey uses one domain. Memory is about 90 MB plus 5–10 MB per open wallet; `BITDRUM_MAX_ACTIVE_WALLETS` (default 20) and `BITDRUM_IDLE_MINUTES` (default 20) bound it.
-
-**Personal links** (`/mcp/<token>`, for clients without OAuth) contain a secret token that identifies the user. Treat them like a password; signing in again replaces them. The global `/mcp` URL is safe to share publicly.
-
-**Passkeys are bound to the domain.** Choose the final domain before people sign up: the same passkey on another domain opens a different, empty wallet. Requires iOS 18+ / a browser with passkey PRF support.
+**Custody, honestly.** Keys come from your passkey and are never stored, but on the hosted service the server holds your wallet's keys in memory while it is unlocked, to sign payments. Idle wallets close after 20 minutes. For full self-custody, run Bitdrum yourself (below).
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
+| `get_started` | Tutorial: wallet summary in sats and Bitcoin USD, the best next step, and the menu of things to ask |
 | `wallet_status` | Network, key type, lock state; starts a passkey unlock if needed |
-| `get_balance` | Sats, USD Stable Balance, BTC/USD rate |
-| `fund_wallet` | Lightning invoice, Bitcoin address or Spark address to top up |
-| `set_stable_balance` | Hold the balance in dollars (USDB) or sats |
-| `add_payee` / `list_payees` / `remove_payee` | Payee book (Lightning address, LNURL, Spark, or stablecoin address + chain + asset) |
+| `get_balance` | Sats, Bitcoin USD (USDB) balance, BTC/USD rate and the total in both units |
+| `fund_wallet` | Lightning invoice (in sats or dollars), Bitcoin address or Spark address to top up |
+| `set_stable_balance` | Hold the balance in Bitcoin USD (USDB) or back in sats; needs approval |
+| `list_deposits` / `claim_deposit` | On-chain deposits waiting to be claimed (e.g. when fees were high), and claiming one; needs approval |
+| `add_payee` / `list_payees` / `remove_payee` | Payee book: Lightning address, LNURL, Spark address, or stablecoin address + chain + asset |
 | `list_payout_routes` | Chains and assets a stablecoin address can be paid on |
-| `quote_payment` | Resolve destination, convert USD, estimate fees and payout, check limits. Moves no money |
-| `pay` | Start a payment; asks the human to approve |
-| `confirm_payment` | Code mode only: send with the code the human read out |
-| `payment_status` / `get_receipt` / `list_payments` | Status, receipt with preimage (or destination-chain tx), history |
-| `get_limits` / `set_limits` / `confirm_limits` | Spending policy |
+| `quote_payment` | Amount in sats or USD, converted at the live rate; fees, payout estimate and limit check. Moves no money |
+| `pay` | Start a payment; the human approves it |
+| `payment_status` / `get_receipt` / `list_payments` | Status, receipt (sats, USD, fee, preimage or destination-chain tx), history |
+| `get_limits` / `set_limits` | Spending policy |
+| `confirm_payment` / `confirm_action` | Code approval mode only (clients without a passkey page) |
 
 ## Fees
 
-Bitdrum takes a **0.5% fee on cross-chain stablecoin payouts**. It is charged by Breez, not by this code:
+- **Lightning, Spark and Bitcoin USD payments:** network fees only, shown in every quote (usually a few sats).
+- **Switching between sats and Bitcoin USD:** Breez's conversion fee and slippage (default limit 0.1%).
+- **Cross-chain stablecoin payouts** (USDC/USDT to other chains): the provider's fee plus a **0.5% Bitdrum fee**, shown as the service fee in every quote and receipt.
 
-1. Sign in to the Breez partner portal with the account that owns your `BREEZ_API_KEY`.
-2. Set **Fee Percentage** to `0.5` (any value from 0.01% to 10%).
-3. Choose a **Payout Destination**: USDC on Solana (a Solana address) or USDB on Spark (a mainnet `spark1…` address).
-4. Save. Running servers pick up the new fee within an hour, or on restart.
+The Bitdrum fee is charged by Breez under the partner program, not by this code. To set it, sign in to the Breez partner portal with the account that owns your `BREEZ_API_KEY`, set **Fee Percentage** (0.01–10%), and choose a **Payout Destination** (USDC on Solana or USDB on Spark). `BITDRUM_PARTNER_FEE_PCT` only labels the fee in quotes, so keep it equal to the portal value.
 
-Breez adds the fee to the payout's service fee, so it appears in every quote and receipt. `BITDRUM_PARTNER_FEE_PCT` only labels it ("includes Bitdrum's 0.5% fee"), so keep it equal to the portal value. Flashnet keeps 20% of partner fees. You claim the rest from the portal once it reaches $1.
+## Self-hosting
 
-Lightning, Spark and Stable Balance payments carry only network fees; Breez has no partner fee for them.
+### Local (stdio, full self-custody)
+
+```sh
+git clone git@bitbucket.org:crackedstudios/bitdrum.git && cd bitdrum
+npm install && npm run build
+cp .env.example .env          # add BREEZ_API_KEY for mainnet
+node dist/cli.js setup        # creates your passkey wallet (regtest by default)
+claude mcp add bitdrum -e BITDRUM_NETWORK=regtest -- node "$PWD/dist/cli.js"
+```
+
+Approvals open in your browser on `http://localhost`. `BITDRUM_WALLET=fake` runs an offline demo wallet with 100,000 fake sats.
+
+**Networks.** `regtest` is free and needs no API key but supports only Spark and on-chain payments (test coins from the [Lightspark faucet](https://app.lightspark.com/regtest-faucet)). Lightning, Bitcoin USD (Stable Balance) and stablecoin payouts are mainnet only.
+
+### Hosted (like bitdrum.xyz)
+
+`node dist/cli.js serve --http` runs the multi-user service. On Render, as a *Web Service*:
+
+| Setting | Value |
+|---|---|
+| Build / start | `npm ci && npm run build` / `node dist/cli.js serve --http` |
+| Instance | Starter (free instances sleep and lose data) |
+| Health check | `/healthz` |
+| Disk | mount path `/var/data`, 1 GB |
+| Env | `BITDRUM_HOME=/var/data`, `BITDRUM_NETWORK=mainnet`, `BREEZ_API_KEY`, `BITDRUM_PUBLIC_URL=https://your.domain` |
+
+With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to your domain. **Choose the final domain before anyone signs up**: passkeys are bound to it, and the same passkey on another domain opens a different, empty wallet. Memory is about 90 MB plus 5–10 MB per open wallet.
 
 ## Configuration
 
@@ -114,27 +177,38 @@ Lightning, Spark and Stable Balance payments carry only network fees; Breez has 
 |---|---|---|
 | `BITDRUM_NETWORK` | `regtest` | `regtest` or `mainnet` |
 | `BREEZ_API_KEY` | — | Required on mainnet (`Breez_SDK` also works) |
+| `BITDRUM_HOME` | `~/.bitdrum` | Data directory (one subfolder per network) |
+| `BITDRUM_PUBLIC_URL` | `RENDER_EXTERNAL_URL` | Hosted mode: canonical https origin |
+| `BITDRUM_SECRET` | — | Hosted mode: optional connector secret for a single owner wallet |
+| `BITDRUM_MAX_ACTIVE_WALLETS` | `20` | Hosted mode: wallets open at once |
+| `BITDRUM_IDLE_MINUTES` | `20` | Hosted mode: close a wallet after this long unused |
 | `BITDRUM_KEYS` | `passkey` | `mnemonic` for headless servers: encrypted 12-word seed (AES-256-GCM, scrypt) |
 | `BITDRUM_PASSPHRASE` | — | Encrypts the seed in mnemonic mode |
 | `BITDRUM_APPROVAL` | `auto` | `auto` = passkey, else elicitation, else code. Or force `passkey`, `elicit`, `code` |
 | `BITDRUM_PARTNER_FEE_PCT` | `0.5` | Label for the cross-chain fee (see Fees) |
 | `BITDRUM_NTFY_TOPIC` | — | Send confirmation codes to `ntfy.sh/<topic>` |
 | `BITDRUM_WALLET` | `breez` | `fake` for an offline demo |
-| `BITDRUM_HOME` | `~/.bitdrum` | Data directory (one subfolder per network) |
 
-`.env` in the repo root or `src/` is loaded automatically. Bitdrum was previously called LightPay: `LIGHTPAY_*` variables still work.
+A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a "did you mean" message instead of silently using defaults. `.env` in the repo root or `src/` is loaded automatically; `LIGHTPAY_*` names from before the rename still work.
 
 ## Security notes
 
-- The passkey is bound to `localhost`. A passkey that syncs (iCloud Keychain, Google Password Manager) is also your backup; a hardware key isn't, so register a second one or use mnemonic mode if you can't risk losing it.
-- Confirmation codes live only in server memory, never on disk, because agents like Claude Code can read local files.
-- Every tool call is written to the `audit_log` table (codes redacted).
-- Treat this as hackathon software. Start with small amounts.
+- A passkey that syncs (iCloud Keychain, Google Password Manager) is also your wallet backup. A hardware key isn't: register a second one, or self-host in mnemonic mode, if you can't risk losing it.
+- Confirmation codes live only in server memory, never on disk.
+- Every tool call is written to an audit log (codes redacted).
+- This is hackathon software on Bitcoin mainnet. Start with small amounts.
+
+## Roadmap
+
+- **Naira (NGN):** quote and pay in ₦, with bank payouts through a licensed off-ramp partner.
+- **More corridors:** GHS, KES.
+- **Recurring payments:** payroll and supplier runs.
+- **Anthropic Connectors Directory listing**, for one-click connect.
 
 ## Development
 
 ```sh
-npm test            # vitest, runs against the fake wallet
+npm test               # vitest, against the fake wallet
 npm run typecheck
 npm run dev -- setup   # run from source with tsx
 ```
