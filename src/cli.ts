@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadConfig, loadEnvFiles, type AppConfig } from "./config.js";
 import { PasskeyKeys } from "./passkey/index.js";
+import { serveHttp } from "./http.js";
 import { createRuntime, log } from "./runtime.js";
 import { createServer } from "./server.js";
 import { BreezWallet } from "./wallet/breez.js";
@@ -14,6 +15,7 @@ const HELP = `lightpay-mcp: self-custodial Lightning payments for AI agents
 
 Usage:
   lightpay-mcp                 Run the MCP server on stdio (what MCP clients launch)
+  lightpay-mcp serve --http    Run as a remote MCP server (claude.ai connectors, Claude mobile)
   lightpay-mcp setup           Create the wallet with a passkey (opens your browser)
   lightpay-mcp setup --mnemonic          Create an encrypted seed-phrase wallet instead (headless)
   lightpay-mcp setup --import "<words>"  Import an existing seed phrase (mnemonic mode)
@@ -29,8 +31,35 @@ Environment:
   LIGHTPAY_NTFY_TOPIC  ntfy.sh topic for confirmation codes (code mode)
   LIGHTPAY_HOME        Data directory (default ~/.lightpay)
 
+Remote mode (serve --http):
+  LIGHTPAY_SECRET      Required. Guards the MCP URL: <public url>/mcp/<secret>
+  LIGHTPAY_PUBLIC_URL  Public https origin (defaults to RENDER_EXTERNAL_URL on Render)
+  PORT                 Port to listen on (default 8787)
+
 Variables can also go in a .env file in the package root or src/.
 `;
+
+async function serveRemote(config: AppConfig): Promise<void> {
+  const secret = process.env.LIGHTPAY_SECRET ?? "";
+  if (secret.length < 24 || !/^[A-Za-z0-9_-]+$/.test(secret)) {
+    throw new Error("LIGHTPAY_SECRET must be at least 24 characters of letters, digits, - or _. It guards the connector URL.");
+  }
+  const port = Number(process.env.PORT ?? 8787);
+  const origin = (process.env.LIGHTPAY_PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${port}`).replace(/\/+$/, "");
+  if (!origin.startsWith("https://") && !origin.startsWith("http://localhost")) {
+    throw new Error(`The public URL must be https (got ${origin}). Passkeys only work on secure origins.`);
+  }
+  const rt = await createRuntime(config, { origin });
+  const server = await serveHttp(rt, { port, secret, origin });
+  log(`remote mode ready (${config.network}, passkey domain: ${new URL(origin).hostname})`);
+  const shutdown = async () => {
+    server.close();
+    await rt.close().catch(() => {});
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
 
 async function serve(config: AppConfig): Promise<void> {
   const rt = await createRuntime(config);
@@ -157,7 +186,7 @@ async function main(): Promise<void> {
   switch (cmd) {
     case undefined:
     case "serve":
-      return serve(config);
+      return rest.includes("--http") ? serveRemote(config) : serve(config);
     case "setup":
       await setup(config, rest);
       process.exit(0);

@@ -13,7 +13,8 @@ export const DEFAULT_LABEL = "LightPay";
 
 interface PasskeyMeta {
   version: 1;
-  rpId: "localhost";
+  /** Domain the passkey is bound to. The same passkey on another domain derives a different wallet. */
+  rpId: string;
   label: string;
   credentialId: string;
   /** sha256 of the approval PRF output. Lets us check approvals without storing anything secret. */
@@ -72,6 +73,8 @@ class BridgePrfProvider implements PrfProvider {
 
 export interface PasskeyKeysOptions {
   dataDir: string;
+  /** Public origin serving the passkey page (remote mode). Unset: http://localhost. */
+  origin?: string;
   apiKey?: string;
   label?: string;
   openBrowser?: boolean;
@@ -92,6 +95,7 @@ export class PasskeyKeys {
       rpName: "LightPay",
       userName: opts.label ?? DEFAULT_LABEL,
       openBrowser: opts.openBrowser,
+      origin: opts.origin,
       log: opts.log,
     });
     this.provider = new BridgePrfProvider(this.bridge);
@@ -106,9 +110,20 @@ export class PasskeyKeys {
     return path.join(this.opts.dataDir, META_FILE);
   }
 
+  get registered(): boolean {
+    return fs.existsSync(this.metaPath);
+  }
+
   private readMeta(): PasskeyMeta {
     if (!fs.existsSync(this.metaPath)) throw new Error(`No passkey wallet at ${this.metaPath}. Run \`lightpay-mcp setup\` first.`);
-    return JSON.parse(fs.readFileSync(this.metaPath, "utf8")) as PasskeyMeta;
+    const meta = JSON.parse(fs.readFileSync(this.metaPath, "utf8")) as PasskeyMeta;
+    if (meta.rpId !== this.bridge.rpId) {
+      throw new Error(
+        `This wallet's passkey belongs to ${meta.rpId}, but the server now runs at ${this.bridge.rpId}. ` +
+          "Passkeys are bound to their domain: serve LightPay from the original domain to unlock it.",
+      );
+    }
+    return meta;
   }
 
   /** Creates a new passkey, derives the wallet from it and enrolls the approval key. */
@@ -129,7 +144,7 @@ export class PasskeyKeys {
     fs.mkdirSync(this.opts.dataDir, { recursive: true, mode: 0o700 });
     const meta: PasskeyMeta = {
       version: 1,
-      rpId: "localhost",
+      rpId: this.bridge.rpId,
       label,
       credentialId: Buffer.from(credentialId).toString("base64url"),
       approvalKeyHash: sha256(approvalKey).toString("hex"),

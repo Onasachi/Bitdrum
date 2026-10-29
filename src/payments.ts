@@ -38,6 +38,8 @@ export interface ServiceDeps {
   passkey?: PasskeyApprover;
   /** Our cross-chain partner fee in percent, for display. It is charged by Breez per the partner portal setting. */
   partnerFeePct?: number;
+  /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
+  passkeyInlineWaitMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -354,10 +356,14 @@ export class PaymentService {
           this.cancel(id, errorMessage(err));
           throw err;
         });
-      const inline = await raceTimeout(approval, PASSKEY_INLINE_WAIT_MS);
+      const inline = await raceTimeout(approval, this.deps.passkeyInlineWaitMs ?? PASSKEY_INLINE_WAIT_MS);
       if (inline.done) return inline.value;
       approval.catch(() => {}); // settles later; the outcome lands in the DB
-      return this.view(store.getPayment(id)!, `Waiting for the human to approve with their passkey at ${this.deps.passkey!.url}. The payment sends as soon as they approve; check payment_status.`);
+      return this.view(
+        store.getPayment(id)!,
+        `Waiting for the human's approval. Give them this link to approve with their passkey (Face ID / Touch ID): ${this.deps.passkey!.url} ` +
+          "The payment sends as soon as they approve; then check payment_status.",
+      );
     }
 
     if (method === "elicitation") {
@@ -484,9 +490,19 @@ export class PaymentService {
     const summary = `Change spending limits\n${limitsDiff(current, next).join("\n")}`;
     const method = await this.pickMethod(ctx);
     if (method === "passkey") {
-      await this.deps.passkey!.approve({ title: "Raise spending limits?", detail: limitsDiff(current, next), action: "Approve with passkey" });
-      this.deps.store.setLimits(next);
-      return { status: "applied", approved_by: "passkey", limits: this.limitsView(next) };
+      const approval = this.deps
+        .passkey!.approve({ title: "Raise spending limits?", detail: limitsDiff(current, next), action: "Approve with passkey" })
+        .then(() => {
+          this.deps.store.setLimits(next);
+          return { status: "applied", approved_by: "passkey", limits: this.limitsView(next) };
+        });
+      const inline = await raceTimeout(approval, this.deps.passkeyInlineWaitMs ?? PASSKEY_INLINE_WAIT_MS);
+      if (inline.done) return inline.value;
+      approval.catch((err) => this.deps.log?.(`limit change not applied: ${errorMessage(err)}`));
+      return {
+        status: "awaiting_confirmation",
+        message: `Raising limits needs the human's passkey. Give them this link: ${this.deps.passkey!.url}. The change applies once they approve; check get_limits.`,
+      };
     }
     if (method === "elicitation") {
       if ((await ctx.elicit!(`Approve this change?\n\n${summary}`)) !== "accept") throw new UserError("The human declined the limit change.");

@@ -31,13 +31,14 @@ export class WalletSession {
   constructor(
     private readonly open: () => Promise<WalletProvider>,
     private readonly lockedHint: () => string,
+    private readonly defaultWaitMs = UNLOCK_WAIT_MS,
   ) {}
 
   get unlocked(): boolean {
     return this.wallet !== undefined;
   }
 
-  async get(waitMs = UNLOCK_WAIT_MS): Promise<WalletProvider> {
+  async get(waitMs = this.defaultWaitMs): Promise<WalletProvider> {
     if (this.wallet) return this.wallet;
     if (!this.opening) {
       this.opening = this.open().then(
@@ -85,14 +86,26 @@ export interface Runtime {
   close(): Promise<void>;
 }
 
-export async function createRuntime(config: AppConfig): Promise<Runtime> {
+export interface RuntimeOptions {
+  /**
+   * Public origin (e.g. https://lightpay.onrender.com) when serving MCP over
+   * HTTP. The passkey page is then served there instead of localhost, and the
+   * wallet is created on first use from the user's phone.
+   */
+  origin?: string;
+}
+
+export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}): Promise<Runtime> {
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
   const store = new Store(path.join(config.dataDir, "lightpay.db"));
+  const remote = opts.origin !== undefined;
 
   const usePasskey = config.walletBackend === "breez" && config.keyMode === "passkey";
-  const passkeys = usePasskey ? new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, log }) : undefined;
-  if (passkeys) {
-    if (!PasskeyKeys.exists(config.dataDir)) throw new Error(`No passkey wallet in ${config.dataDir}. Run \`lightpay-mcp setup\` first.`);
+  const passkeys = usePasskey
+    ? new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, origin: opts.origin, openBrowser: !remote, log })
+    : undefined;
+  if (passkeys && !remote) {
+    if (!passkeys.registered) throw new Error(`No passkey wallet in ${config.dataDir}. Run \`lightpay-mcp setup\` first.`);
     await passkeys.bridge.start();
   }
 
@@ -105,7 +118,8 @@ export async function createRuntime(config: AppConfig): Promise<Runtime> {
       } else {
         let seed: Seed;
         if (passkeys) {
-          seed = await passkeys.unlock();
+          // Remote mode: the first wallet use creates the wallet from the user's phone.
+          seed = passkeys.registered ? await passkeys.unlock() : await passkeys.register();
         } else {
           if (!hasSeed(config.dataDir)) throw new Error(`No wallet in ${config.dataDir}. Run \`lightpay-mcp setup\` first.`);
           seed = { type: "mnemonic", mnemonic: loadSeed(config.dataDir, config.passphrase) };
@@ -116,10 +130,15 @@ export async function createRuntime(config: AppConfig): Promise<Runtime> {
       log(`wallet unlocked (${wallet.name}, ${config.network})`);
       return wallet;
     },
-    () =>
-      passkeys
-        ? `The human needs to unlock it with their passkey at ${passkeys.bridge.url} (a browser tab should have opened).`
-        : "Check the server log.",
+    () => {
+      if (!passkeys) return "Check the server log.";
+      if (!remote) return `The human needs to unlock it with their passkey at ${passkeys.bridge.url} (a browser tab should have opened).`;
+      return passkeys.registered
+        ? `Give the human this link to unlock it with their passkey (Face ID / Touch ID): ${passkeys.bridge.url}`
+        : `No wallet exists yet. Give the human this link to create one with a passkey (Face ID / Touch ID): ${passkeys.bridge.url}`;
+    },
+    // Remote: the human can't act until they see the link, so answer quickly.
+    remote ? 3_000 : undefined,
   );
 
   const channels: CodeChannel[] = [new StderrChannel()];
@@ -132,6 +151,7 @@ export async function createRuntime(config: AppConfig): Promise<Runtime> {
     approvalMode: config.approvalMode,
     quoteTtlSecs: config.quoteTtlSecs,
     partnerFeePct: config.partnerFeePct,
+    passkeyInlineWaitMs: remote ? 2_000 : undefined,
     codes: new ApprovalCodes(config.approvalTtlSecs),
     channels,
     passkey: passkeys

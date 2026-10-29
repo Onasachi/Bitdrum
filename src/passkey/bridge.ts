@@ -43,6 +43,12 @@ interface Job {
 export interface BridgeOptions {
   rpName: string;
   userName: string;
+  /**
+   * Public origin (e.g. https://lightpay.onrender.com) when the page is served
+   * by an external HTTP server that calls `handle`. Unset: the bridge listens
+   * on http://localhost itself.
+   */
+  origin?: string;
   /** Opens the page in the default browser when a ceremony is queued and no page is connected. */
   openBrowser?: boolean;
   log?: (msg: string) => void;
@@ -66,15 +72,28 @@ export class PasskeyBridge {
   constructor(private readonly opts: BridgeOptions) {}
 
   get url(): string {
-    return `http://localhost:${this.port}/?t=${this.token}`;
+    return `${this.opts.origin ?? `http://localhost:${this.port}`}/?t=${this.token}`;
+  }
+
+  /** WebAuthn relying party id: the page's hostname. */
+  get rpId(): string {
+    return this.opts.origin ? new URL(this.opts.origin).hostname : "localhost";
+  }
+
+  private get remote(): boolean {
+    return this.opts.origin !== undefined;
   }
 
   async start(): Promise<void> {
-    if (this.server) return;
+    if (this.server || this.remote) return;
     const server = http.createServer((req, res) => {
-      this.handle(req, res).catch((err) => {
-        res.writeHead(500).end(String(err));
-      });
+      this.handle(req, res)
+        .then((handled) => {
+          if (!handled) res.writeHead(404).end();
+        })
+        .catch((err) => {
+          res.writeHead(500).end(String(err));
+        });
     });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -127,7 +146,7 @@ export class PasskeyBridge {
         this.queue.push(job);
       }
     });
-    if (!this.pageConnected && this.opts.openBrowser !== false) openInBrowser(this.url);
+    if (!this.remote && !this.pageConnected && this.opts.openBrowser !== false) openInBrowser(this.url);
     return result;
   }
 
@@ -150,26 +169,31 @@ export class PasskeyBridge {
     });
   }
 
-  private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  /** Serves the passkey page and its API. Returns false for paths it doesn't own. */
+  async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> {
     const url = new URL(req.url ?? "/", "http://localhost");
     // WebAuthn rpId "localhost" only works when the page origin is localhost, not 127.0.0.1.
-    if (req.headers.host && !req.headers.host.startsWith("localhost:")) {
+    if (!this.remote && req.headers.host && !req.headers.host.startsWith("localhost:")) {
       res.writeHead(302, { Location: `http://localhost:${this.port}${url.pathname}${url.search}` }).end();
-      return;
+      return true;
     }
 
-    if (url.pathname.startsWith("/sdk/")) return this.serveSdkFile(url.pathname.slice("/sdk/".length), res);
+    if (url.pathname.startsWith("/sdk/")) {
+      this.serveSdkFile(url.pathname.slice("/sdk/".length), res);
+      return true;
+    }
+    if (url.pathname !== "/" && !url.pathname.startsWith("/api/")) return false;
 
     const authed = url.searchParams.get("t") === this.token || req.headers["x-lightpay-token"] === this.token;
     if (!authed) {
-      res.writeHead(403, { "Content-Type": "text/plain" }).end("Missing or invalid session token. Use the link printed by LightPay.");
-      return;
+      res.writeHead(403, { "Content-Type": "text/plain" }).end("Missing or invalid session token. Use the latest link from LightPay.");
+      return true;
     }
 
     if (url.pathname === "/" && req.method === "GET") {
       const html = fs
         .readFileSync(PAGE_FILE, "utf8")
-        .replace("__CONFIG__", JSON.stringify({ token: this.token, rpName: this.opts.rpName, userName: this.opts.userName }));
+        .replace("__CONFIG__", JSON.stringify({ token: this.token, rpId: this.rpId, rpName: this.opts.rpName, userName: this.opts.userName }));
       res
         .writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
@@ -178,7 +202,7 @@ export class PasskeyBridge {
           "Referrer-Policy": "no-referrer",
         })
         .end(html);
-      return;
+      return true;
     }
 
     if (url.pathname === "/api/next" && req.method === "GET") {
@@ -186,13 +210,16 @@ export class PasskeyBridge {
       const job = await this.nextJob();
       this.lastSeen = Date.now();
       sendJson(res, job ? { id: job.id, method: job.method, args: job.args, prompt: job.prompt } : { id: null });
-      return;
+      return true;
     }
 
     if (url.pathname === "/api/result" && req.method === "POST") {
       const body = JSON.parse(await readBody(req)) as { id: string; ok: boolean; value?: unknown; error?: { name: string; message: string } };
       const job = this.active.get(body.id);
-      if (!job) return sendJson(res, { ok: false, error: "unknown or expired job" }, 404);
+      if (!job) {
+        sendJson(res, { ok: false, error: "unknown or expired job" }, 404);
+        return true;
+      }
       this.active.delete(body.id);
       clearTimeout(job.timer);
       if (body.ok) job.resolve(body.value);
@@ -202,10 +229,10 @@ export class PasskeyBridge {
         job.reject(err);
       }
       sendJson(res, { ok: true });
-      return;
+      return true;
     }
 
-    res.writeHead(404).end();
+    return false;
   }
 
   private serveSdkFile(rel: string, res: http.ServerResponse): void {
@@ -224,7 +251,7 @@ function sendJson(res: http.ServerResponse, value: unknown, status = 200): void 
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify(value));
 }
 
-async function readBody(req: http.IncomingMessage): Promise<string> {
+export async function readBody(req: http.IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {

@@ -46,7 +46,7 @@
   try {
     const { PasskeyProvider } = await import("/sdk/passkey-prf-provider/index.js");
     provider = new PasskeyProvider(
-      { rpId: "localhost", rpName: CONFIG.rpName, userName: CONFIG.userName },
+      { rpId: CONFIG.rpId, rpName: CONFIG.rpName, userName: CONFIG.userName },
       { hints: ["client-device"] },
     );
   } catch (err) {
