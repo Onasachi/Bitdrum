@@ -18,6 +18,12 @@
   h1 { font-size: clamp(28px, 7vw, 40px); line-height: 1.1; letter-spacing: -0.02em; margin: 0 0 16px; }
   .lede { color: var(--muted); font-size: 18px; margin: 0 0 28px; }
   form { margin: 0; }
+  .url { display: flex; gap: 8px; align-items: stretch; margin: 0 0 10px; }
+  .url code { flex: 1; min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--card);
+              font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; user-select: all; }
+  .url button { width: auto; padding: 0 18px; }
+  .small { font-size: 14px; color: var(--muted); margin-top: 14px; }
+  .small button { width: auto; padding: 0; background: none; color: var(--muted); font: inherit; text-decoration: underline; font-weight: 400; }
   button { width: 100%; padding: 15px 16px; border: 0; border-radius: 12px; font: inherit; font-weight: 650; cursor: pointer; }
   .primary { background: var(--accent); color: var(--accent-ink); }
   .secondary { background: transparent; color: var(--ink); border: 1px solid var(--line); margin-top: 10px; }
@@ -41,14 +47,18 @@
   <h1>Your AI agent pays people in Bitcoin. You approve with Face ID.</h1>
   <p class="lede">A Lightning wallet for Claude. Pay anyone in sats or dollars, or send USDC and USDT to other chains. Nothing moves without your passkey.</p>
 
-  <form method="post" action="/start"><button class="primary" type="submit">Create my wallet</button></form>
-  <form method="post" action="/signin"><button class="secondary" type="submit">I have a wallet: sign in</button></form>
+  <div class="url"><code id="mcp">__ORIGIN__/mcp</code><button class="primary" type="button" id="copy">Copy</button></div>
 
   <ol>
-    <li><div><b>Create your wallet with a passkey</b><span>Face ID, Touch ID or a security key. No seed phrase to write down.</span></div></li>
-    <li><div><b>Add your connector to Claude</b><span>On claude.ai: Settings → Connectors → Add custom connector. It then works in the Claude iPhone and Android apps too.</span></div></li>
-    <li><div><b>Ask Claude to pay someone</b><span>"Send Amaka 5,000 sats for the logo." Claude quotes it, you approve with Face ID, and it arrives in seconds.</span></div></li>
+    <li><div><b>Add Bitdrum to Claude</b><span>On claude.ai (web or desktop): Settings → Connectors → Add custom connector → paste the URL above → Connect.</span></div></li>
+    <li><div><b>Create your wallet with Face ID</b><span>Bitdrum opens; tap Create my wallet. Your passkey is your wallet, with no seed phrase to write down. Already have one? Sign in.</span></div></li>
+    <li><div><b>Ask Claude to pay someone</b><span>In any chat, including the Claude iPhone and Android apps: "Send Amaka 5,000 sats for the logo." You approve with Face ID.</span></div></li>
   </ol>
+
+  <div class="small">Using an MCP client without OAuth?
+    <form method="post" action="/start" style="display:inline"><button type="submit">Get a personal link</button></form> ·
+    <form method="post" action="/signin" style="display:inline"><button type="submit">recover it</button></form>
+  </div>
 
   <div class="note">
     <b>Experimental. Use small amounts.</b> Your keys come from your passkey and are never stored, but while your wallet is unlocked this server holds them in memory to make payments. For full self-custody, run Bitdrum yourself (it's open source). Payments to other chains include a 0.5% Bitdrum fee.
@@ -56,5 +66,11 @@
 
   <footer>Built on Breez SDK and Spark for the Bitcoin Build-a-thon 2026. MIT licensed.</footer>
 </main>
+<script>
+  document.getElementById("copy").addEventListener("click", async (e) => {
+    try { await navigator.clipboard.writeText(document.getElementById("mcp").textContent); e.target.textContent = "Copied"; }
+    catch { e.target.textContent = "Select and copy"; }
+  });
+</script>
 </body>
 </html>

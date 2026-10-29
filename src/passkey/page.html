@@ -107,7 +107,13 @@
     throw new Error(`unknown method ${job.method}`);
   }
 
-  function handle(job) {
+  async function handle(job) {
+    if (job.method === "redirect") {
+      render({ title: job.prompt.title, detail: job.prompt.detail, tone: "ok" });
+      await post({ id: job.id, ok: true, value: null });
+      window.location.assign(job.args[0]);
+      return new Promise(() => {}); // stop polling; the page is navigating away
+    }
     if (job.method === "show") {
       render({ title: job.prompt.title, detail: job.prompt.detail, copy: job.prompt.copy, tone: "ok" });
       return post({ id: job.id, ok: true, value: null });

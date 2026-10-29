@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import type { AppConfig } from "./config.js";
 import { now } from "./db/index.js";
 import { errorMessage } from "./errors.js";
-import { PasskeyBridge } from "./passkey/bridge.js";
+import { PasskeyBridge, type Prompt } from "./passkey/bridge.js";
 import { identifyPasskey, readPasskeyRecord } from "./passkey/index.js";
 import { createRuntime, log, type Runtime } from "./runtime.js";
 
@@ -79,6 +79,9 @@ export class UserRegistry {
     this.db.close();
   }
 }
+
+/** What the passkey page does once sign-up or sign-in succeeds. */
+export type Finish = { show: Prompt } | { redirect: string };
 
 export interface HubOptions {
   origin: string;
@@ -192,7 +195,7 @@ export class Hub {
    * passkey and wallet, then shows the new user their connector URL.
    * Returns the page URL to send the browser to.
    */
-  async signup(mcpUrl: (token: string) => string): Promise<string> {
+  async signup(finish: (userId: string, connectorToken: string) => Finish | Promise<Finish>): Promise<string> {
     if (this.pendingSignups >= 20) throw new Error("Too many sign-ups in progress. Try again in a minute.");
     const id = `u_${crypto.randomBytes(9).toString("base64url")}`;
     const rt = await this.runtime(id);
@@ -214,8 +217,8 @@ export class Hub {
       } finally {
         this.pendingSignups -= 1;
       }
-      // The account exists now. If they close the tab before seeing the URL, "Sign in" issues a new one.
-      await bridge.call("show", [], connectorPrompt("Your Bitdrum wallet is ready", mcpUrl(token))).catch(() => {});
+      // The account exists now. If they close the tab before this, signing in again picks it up.
+      await present(bridge, await finish(id, token)).catch(() => {});
     })();
     return bridge.url;
   }
@@ -224,7 +227,7 @@ export class Hub {
    * Sign in with an existing passkey to get a fresh connector URL (the old one
    * stops working). Returns the page URL to send the browser to.
    */
-  async signin(mcpUrl: (token: string) => string): Promise<string> {
+  async signin(finish: (userId: string) => Finish | Promise<Finish>): Promise<string> {
     const bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", origin: this.opts.origin });
     this.bridges.set(bridge.sessionToken, bridge);
     const done = () => setTimeout(() => this.bridges.delete(bridge.sessionToken), 5 * 60_000).unref();
@@ -246,8 +249,7 @@ export class Hub {
           });
           return;
         }
-        const token = this.registry.rotateToken(user.id);
-        await bridge.call("show", [], connectorPrompt("Welcome back", mcpUrl(token)));
+        await present(bridge, await finish(user.id));
       } catch (err) {
         log(`sign-in not completed: ${errorMessage(err)}`);
       } finally {
@@ -264,7 +266,12 @@ export class Hub {
   }
 }
 
-function connectorPrompt(title: string, url: string) {
+function present(bridge: PasskeyBridge, f: Finish): Promise<unknown> {
+  if ("redirect" in f) return bridge.call("redirect", [f.redirect], { title: "Connected", detail: ["Returning you to Claude…"], action: "" });
+  return bridge.call("show", [], f.show);
+}
+
+export function connectorPrompt(title: string, url: string): Prompt {
   return {
     title,
     copy: url,

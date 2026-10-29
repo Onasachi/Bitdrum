@@ -50,12 +50,15 @@ Try it without any wallet: `BITDRUM_WALLET=fake` runs an in-memory demo wallet w
 
 ## Hosted: anyone can use it from their phone
 
-`serve --http` runs Bitdrum as a public service. Anyone opens the home page, taps **Create my wallet**, confirms with Face ID, and gets a **personal connector URL** for claude.ai, which then also works in the Claude iPhone/Android apps. Every user has their own wallet, passkey, payees and limits; nobody can reach anyone else's.
+`serve --http` runs Bitdrum as a public service with **one connector URL for everyone**: `https://<your-domain>/mcp`. It uses OAuth, so there are no secrets to copy:
 
-- **Sign up:** home page → *Create my wallet* → passkey → copy your connector URL → claude.ai *Settings → Connectors → Add custom connector*.
-- **Lost the URL?** Home page → *Sign in* with your passkey → you get a new URL and the old one stops working.
-- **Payments:** Claude gives you a link, you approve with Face ID, the payment sends.
-- **Idle wallets** are closed after 20 minutes; the next request asks you to unlock with Face ID.
+1. On claude.ai (web or desktop): *Settings → Connectors → Add custom connector* → paste `https://<your-domain>/mcp` → **Connect**.
+2. Bitdrum opens: **Create my wallet** (or **Sign in** if you have one) and confirm with Face ID.
+3. You're back in Claude, connected. It works in the Claude iPhone/Android apps too.
+
+Every user has their own wallet, passkey, payees and limits; the OAuth token says who's calling. Signing in from another Claude account reaches the same wallet. Payments are approved with Face ID through a link Claude gives you. Idle wallets close after 20 minutes and unlock again with Face ID.
+
+The OAuth server follows the MCP authorization spec: protected resource metadata (RFC 9728), server metadata (RFC 8414), dynamic client registration (RFC 7591), PKCE S256 only, single-use codes, 24 h access tokens with rotating 90-day refresh tokens, all stored hashed. MCP clients without OAuth can still get a personal `/mcp/<token>` link from the home page.
 
 **Custody, honestly:** keys are derived from each user's passkey and never written to disk, but while a wallet is unlocked the server holds its keys in memory to sign payments. Run your own instance (below, or stdio mode) for full self-custody. Hosting wallets for the public may be regulated where you operate.
 
@@ -72,7 +75,7 @@ Try it without any wallet: `BITDRUM_WALLET=fake` runs an in-memory demo wallet w
 
 Render provides `RENDER_EXTERNAL_URL` and `PORT`; elsewhere set `BITDRUM_PUBLIC_URL` (must be https). Memory is about 90 MB plus 5–10 MB per open wallet; `BITDRUM_MAX_ACTIVE_WALLETS` (default 20) and `BITDRUM_IDLE_MINUTES` (default 20) bound it.
 
-**Why connector URLs contain a secret token:** the server is on the public internet so Claude's cloud can reach it. The token identifies the user and keeps everyone else out. Treat it like a password; signing in again replaces it. OAuth login is on the roadmap.
+**Personal links** (`/mcp/<token>`, for clients without OAuth) contain a secret token that identifies the user. Treat them like a password; signing in again replaces them. The global `/mcp` URL is safe to share publicly.
 
 **Passkeys are bound to the domain.** Choose the final domain before people sign up: the same passkey on another domain opens a different, empty wallet. Requires iOS 18+ / a browser with passkey PRF support.
 

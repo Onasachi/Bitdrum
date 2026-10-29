@@ -30,8 +30,11 @@ export interface Prompt {
   copy?: string;
 }
 
-/** `show` displays a prompt with no ceremony and resolves once the page has rendered it. */
-export type BridgeMethod = "deriveSeeds" | "createPasskey" | "isSupported" | "show";
+/**
+ * `show` displays a prompt with no ceremony and resolves once the page has rendered it.
+ * `redirect` sends the browser to `args[0]` (e.g. back to Claude after OAuth sign-in).
+ */
+export type BridgeMethod = "deriveSeeds" | "createPasskey" | "isSupported" | "show" | "redirect";
 
 interface Job {
   id: string;

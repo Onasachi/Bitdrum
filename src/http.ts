@@ -7,8 +7,9 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { AppConfig } from "./config.js";
 import { errorMessage } from "./errors.js";
-import { Hub, OWNER_ID } from "./hosted.js";
+import { Hub, OWNER_ID, connectorPrompt } from "./hosted.js";
 import { readBody, requestToken, serveSdkFile } from "./passkey/bridge.js";
+import { OAuthServer } from "./oauth.js";
 import { log } from "./runtime.js";
 import { createServer } from "./server.js";
 
@@ -51,12 +52,9 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     return recent.length <= SIGNUPS_PER_IP_PER_HOUR;
   };
 
-  const handleMcp = async (token: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-    const userId = userFor(token);
-    if (!userId) {
-      res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
-      return;
-    }
+  const oauth = new OAuthServer({ origin: opts.origin, dataDir: config.dataDir, hub, allow });
+
+  const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     const sessionId = req.headers["mcp-session-id"];
     const body = req.method === "POST" ? JSON.parse((await readBody(req)) || "null") : undefined;
 
@@ -96,7 +94,22 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
       return;
     }
-    if (p.startsWith("/mcp/")) return handleMcp(p.slice("/mcp/".length), req, res);
+    if (await oauth.handle(req, res)) return;
+    // Global connector URL: one address for everyone, the OAuth token says who's calling.
+    if (p === "/mcp") {
+      const userId = oauth.userFor(req);
+      if (!userId) return oauth.challenge(res, req.headers.authorization ? "invalid_token" : undefined);
+      return handleMcp(userId, req, res);
+    }
+    // Personal connector URLs from before OAuth (and the owner wallet) keep working.
+    if (p.startsWith("/mcp/")) {
+      const userId = userFor(p.slice("/mcp/".length));
+      if (!userId) {
+        res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
+        return;
+      }
+      return handleMcp(userId, req, res);
+    }
     if (p.startsWith("/sdk/")) return serveSdkFile(p.slice("/sdk/".length), res);
 
     if ((p === "/start" || p === "/signin") && req.method === "POST") {
@@ -104,7 +117,10 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
         res.writeHead(429, { "Content-Type": "text/plain" }).end("Too many attempts from your network. Try again in an hour.");
         return;
       }
-      const next = p === "/start" ? await hub.signup(mcpUrl) : await hub.signin(mcpUrl);
+      const next =
+        p === "/start"
+          ? await hub.signup((_id, token) => ({ show: connectorPrompt("Your Bitdrum wallet is ready", mcpUrl(token)) }))
+          : await hub.signin((id) => ({ show: connectorPrompt("Welcome back", mcpUrl(hub.registry.rotateToken(id))) }));
       res.writeHead(303, { Location: next }).end();
       return;
     }
@@ -113,7 +129,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     if (p === "/" && !token && req.method === "GET") {
       res
         .writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache", "X-Frame-Options": "DENY" })
-        .end(fs.readFileSync(LANDING_FILE, "utf8"));
+        .end(fs.readFileSync(LANDING_FILE, "utf8").replaceAll("__ORIGIN__", opts.origin));
       return;
     }
     if (p === "/" || p.startsWith("/api/")) {
@@ -137,6 +153,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
   await new Promise<void>((resolve) => server.listen(opts.port, "0.0.0.0", resolve));
   log(`HTTP server on :${opts.port}, home page ${opts.origin}`);
   if (opts.ownerSecret) log(`owner connector URL: ${opts.origin}/mcp/<BITDRUM_SECRET>`);
+  log(`global connector URL: ${opts.origin}/mcp (OAuth)`);
   return { server, hub };
 }
 
