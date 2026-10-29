@@ -310,3 +310,37 @@ describe("on-chain deposits", () => {
     await expect(t.service.claimDeposit("cd".repeat(32), 1)).rejects.toThrow(/more than the deposit/);
   });
 });
+
+describe("get_started guide", () => {
+  it("suggests the next step from the wallet's state", async () => {
+    const { buildGuide } = await import("../src/guide.js");
+    const empty = setup({ balance: 0 });
+    const g1 = await buildGuide(empty.service);
+    expect(g1.suggested_next_step.option).toBe("Top up with Lightning");
+    expect(g1.menu.map((m) => m.option)).toContain("Pay someone");
+    expect(g1.wallet).toMatchObject({ sats: 0, holding: "sats", saved_payees: 0 });
+
+    const funded = setup({ balance: 10_000 });
+    expect((await buildGuide(funded.service)).suggested_next_step.option).toBe("Save someone to pay");
+    await funded.service.addPayee("Amaka", AMAKA);
+    expect((await buildGuide(funded.service)).suggested_next_step.option).toBe("Pay someone");
+  });
+
+  it("still shows the menu when the wallet is locked", async () => {
+    const { buildGuide } = await import("../src/guide.js");
+    const store = new Store(":memory:");
+    const service = new PaymentService({
+      store,
+      wallet: async () => {
+        throw new UserError("Wallet is locked. Give the human this link: https://bitdrum.xyz/?t=x");
+      },
+      approvalMode: "code",
+      quoteTtlSecs: 300,
+      codes: new ApprovalCodes(600),
+      channels: [],
+    });
+    const g = await buildGuide(service);
+    expect(g.notice).toMatch(/locked.*bitdrum\.xyz/);
+    expect(g.menu.length).toBeGreaterThan(5);
+  });
+});

@@ -1,0 +1,113 @@
+import { UserError, errorMessage } from "./errors.js";
+import type { PaymentService } from "./payments.js";
+import { fmtSats, fmtUsd } from "./units.js";
+
+export interface MenuOption {
+  option: string;
+  /** What the user can say to Claude. */
+  say: string;
+  what_happens: string;
+}
+
+const MENU: Record<string, MenuOption> = {
+  balance: {
+    option: "Check my balance",
+    say: "What's my Bitdrum balance?",
+    what_happens: "Shows your sats and Bitcoin USD (USDB), with the total in both units.",
+  },
+  topup: {
+    option: "Top up with Lightning",
+    say: "Create a Lightning invoice for 5,000 sats",
+    what_happens: "Gives you an invoice to pay from any Lightning wallet or exchange. Arrives in seconds. You can also ask for an amount in dollars.",
+  },
+  address: {
+    option: "Show my receive addresses",
+    say: "Show me my Bitdrum addresses",
+    what_happens: "Your Spark and Bitcoin on-chain addresses. Lightning is fastest and cheapest for small amounts.",
+  },
+  payee: {
+    option: "Save someone to pay",
+    say: "Save Amaka as a payee, her Lightning address is amaka@example.com",
+    what_happens: "Adds them to your payee book so you can pay them by name.",
+  },
+  pay: {
+    option: "Pay someone",
+    say: "Send Amaka 1,000 sats for the logo",
+    what_happens: "Claude quotes it and gives you a link; you approve with Face ID and it arrives in seconds. Dollar amounts work too: \"Pay Amaka $2\".",
+  },
+  usd: {
+    option: "Hold Bitcoin USD instead of sats",
+    say: "Hold my balance in Bitcoin USD",
+    what_happens: "Converts your balance to USDB so it doesn't move with the BTC price (mainnet, needs Face ID, small conversion fee). Payments still go out in sats.",
+  },
+  stablecoin: {
+    option: "Send USDC or USDT to another chain",
+    say: "Send Kofi 20 USDC on Base",
+    what_happens: "Pays a stablecoin address on Base, Ethereum, Solana, Tron and more, funded from your balance. Includes a 0.5% Bitdrum fee, shown before you approve.",
+  },
+  history: {
+    option: "Receipts and history",
+    say: "Show my recent payments",
+    what_happens: "Your payments with status; ask for a receipt to get the amount, fee and Lightning proof of payment.",
+  },
+  limits: {
+    option: "Safety limits",
+    say: "What are my spending limits?",
+    what_happens: "Per-payment and daily caps. Lowering applies at once; raising needs Face ID.",
+  },
+};
+
+/**
+ * A personalized getting-started menu: the user's wallet state, the most
+ * useful next step, and things they can ask, with exact phrases to say.
+ */
+export async function buildGuide(service: PaymentService) {
+  let state: Record<string, unknown> | null = null;
+  let next: MenuOption;
+  let notice: string | undefined;
+
+  try {
+    const bal = await service.balance();
+    const payees = service.listPayees().length;
+    const payments = service.list(1).length;
+    const total = bal.total_sats_equivalent;
+    state = {
+      sats: bal.sats,
+      bitcoin_usd: bal.stable_balance_usd,
+      holding: bal.stable_balance_active ? "Bitcoin USD (USDB)" : "sats",
+      total: bal.total_usd === null ? fmtSats(total) : `${fmtSats(total)} (≈ ${fmtUsd(bal.total_usd)})`,
+      saved_payees: payees,
+    };
+    next = total === 0 ? MENU.topup! : payees === 0 ? MENU.payee! : payments === 0 ? MENU.pay! : MENU.history!;
+  } catch (err) {
+    // A locked or brand-new wallet still gets the menu, plus how to unlock it.
+    notice = err instanceof UserError ? err.message : `Couldn't read the wallet: ${errorMessage(err)}`;
+    next = MENU.balance!;
+  }
+
+  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", "history", "limits"];
+  return {
+    welcome:
+      "Bitdrum is your Bitcoin wallet inside Claude. Pay people in sats or Bitcoin USD over Lightning; nothing moves without your Face ID.",
+    wallet: state,
+    ...(notice ? { notice } : {}),
+    suggested_next_step: next,
+    menu: order.map((k) => MENU[k]!),
+    how_approvals_work:
+      "When a payment (or a limit increase, or a switch to Bitcoin USD) needs you, Claude gives you a link. Open it, check the details, and approve with Face ID or Touch ID.",
+    present_as:
+      "Show the wallet summary in one line, then the menu as a short numbered list of option names (not the full details), and ask what they'd like to do. Lead with suggested_next_step. If there's a notice with a link, show that first.",
+  };
+}
+
+/** Text prompts offered in MCP clients' prompt pickers (e.g. claude.ai's + menu). */
+export const PROMPTS = {
+  getStarted: "Show me what I can do with Bitdrum. Call get_started and give me the menu.",
+  balance: "What's my Bitdrum balance, in sats and Bitcoin USD?",
+  topUp: (amount: string) =>
+    `Create a Bitdrum Lightning invoice so I can top up ${amount}. Show the invoice so I can copy it, and tell me when it's paid if I ask.`,
+  pay: (who: string, amount: string, note?: string) =>
+    `Pay ${who} ${amount} with Bitdrum${note ? ` for "${note}"` : ""}. If ${who} isn't a saved payee, ask me for their Lightning address first. Quote it, then start the payment and give me the approval link.`,
+  history: "Show my recent Bitdrum payments, and offer a receipt for any of them.",
+  bitcoinUsd: "Explain Bitdrum's Bitcoin USD (USDB) balance in two sentences, then ask if I want to switch my balance to it.",
+};
