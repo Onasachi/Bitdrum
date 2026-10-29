@@ -89,6 +89,30 @@
     padding: 13px 15px; border-radius: 8px; background: var(--gold); color: var(--on-gold); font-weight: 700;
   }
 
+  /* --- Guided menu --- */
+  .menu-band .wrap {
+    display: grid; gap: clamp(32px, 4vw, 56px); align-items: center;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
+  }
+  .menu-copy { display: grid; gap: 22px; align-content: start; }
+  .menu-points { display: grid; gap: 18px; margin: 0; padding: 0; list-style: none; }
+  .menu-points h3 { font-size: 18px; font-stretch: 110%; margin-bottom: 4px; }
+  .menu-points p { font-size: 15px; color: var(--body); }
+  .menu-card {
+    padding: 24px 26px; border: 1px solid var(--line); border-left: 3px solid var(--gold);
+    border-radius: var(--radius); background: var(--surface);
+    font-family: var(--mono); font-size: 14px; line-height: 1.7;
+  }
+  .menu-card .wallet { color: var(--ink); }
+  .menu-card .start { color: var(--gold); }
+  .menu-card ol { margin: 14px 0; padding-left: 1.7em; color: var(--body); }
+  .menu-card ol li::marker { color: var(--muted); }
+  .menu-card .ask { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); }
+  .menu-card .say { margin-top: 12px; color: var(--body); }
+  .menu-card .say b { display: block; color: var(--muted); font-weight: 400; }
+  /* Keep every menu line unwrapped on a phone, so it still reads as a menu. */
+  @media (max-width: 560px) { .menu-card { font-size: 12px; padding: 20px 18px; } }
+
   /* --- Sections --- */
   section { padding: clamp(56px, 7vw, 88px) 0; }
   .section-head { display: grid; gap: 14px; max-width: 48rem; margin-bottom: clamp(32px, 4vw, 48px); }
@@ -165,6 +189,7 @@
     </a>
     <nav class="site-nav" aria-label="Main">
       <a href="#how">How it works</a>
+      <a href="#menu">The menu</a>
       <a href="#safety">Safety</a>
       <a href="#rails">What you can pay</a>
       <a href="#faq">FAQ</a>
@@ -235,10 +260,51 @@
     </div>
   </section>
 
+  <section id="menu" class="menu-band on-ink">
+    <div class="wrap">
+      <div class="menu-copy">
+        <p class="eyebrow">02 · The menu</p>
+        <h2>You never have to guess what to say.</h2>
+        <p class="lede">Say “help”, “menu” or “what can you do?” — or just connect for the first time — and Claude lays out everything Bitdrum can do, starting from where your wallet actually is.</p>
+        <ul class="menu-points">
+          <li>
+            <h3>It starts where you are</h3>
+            <p>The first suggestion follows your wallet: empty, it offers a top-up; funded with nobody saved, it offers to save a payee; ready to go, it offers your first payment.</p>
+          </li>
+          <li>
+            <h3>It gives you the words</h3>
+            <p>Every option comes with the exact phrase to say, so you learn Bitdrum by copying rather than by reading a manual.</p>
+          </li>
+          <li>
+            <h3>It works on a locked wallet</h3>
+            <p>Come back after your wallet has idled out and you still get the menu, with the Face ID unlock link at the top.</p>
+          </li>
+        </ul>
+      </div>
+
+      <div class="menu-card" aria-label="Example of the Bitdrum menu in Claude">
+        <p class="wallet">Your wallet: 0 sats · Bitcoin USD $0.00</p>
+        <p class="start">Start here: Top up with Lightning</p>
+        <ol>
+          <li>Check my balance</li>
+          <li>Top up with Lightning</li>
+          <li>Pay someone</li>
+          <li>Save someone to pay</li>
+          <li>Show my receive addresses</li>
+          <li>Hold Bitcoin USD instead of sats</li>
+          <li>Receipts and history</li>
+          <li>Safety limits</li>
+        </ol>
+        <p class="ask">What would you like to do?</p>
+        <p class="say"><b>you say</b>“Create a Lightning invoice for 5,000 sats”</p>
+      </div>
+    </div>
+  </section>
+
   <section id="safety">
     <div class="wrap">
       <div class="section-head">
-        <p class="eyebrow">02 · Safety</p>
+        <p class="eyebrow">03 · Safety</p>
         <h2>Money that moves at agent speed, with a human holding the brake.</h2>
       </div>
       <div class="features">
@@ -265,7 +331,7 @@
   <section id="rails">
     <div class="wrap">
       <div class="section-head">
-        <p class="eyebrow">03 · What you can pay</p>
+        <p class="eyebrow">04 · What you can pay</p>
         <h2>Sats or dollars. Sent in seconds.</h2>
       </div>
       <div class="rails">
@@ -288,7 +354,7 @@
   <section id="faq">
     <div class="wrap">
       <div class="section-head">
-        <p class="eyebrow">04 · Questions</p>
+        <p class="eyebrow">05 · Questions</p>
         <h2>Before you connect</h2>
       </div>
       <div class="faq">
