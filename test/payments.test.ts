@@ -1,0 +1,269 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { beforeEach, describe, expect, it } from "vitest";
+import { ApprovalCodes, type CodeChannel } from "../src/approvals.js";
+import type { ApprovalMode } from "../src/config.js";
+import { Store } from "../src/db/index.js";
+import { classifyDestination, bolt11AmountSats } from "../src/destinations.js";
+import { UserError } from "../src/errors.js";
+import { PaymentService, type PasskeyApprover, type RequestContext } from "../src/payments.js";
+import { FakeWallet } from "../src/wallet/fake.js";
+import { createSeed, loadSeed } from "../src/wallet/seed.js";
+
+const AMAKA = "amaka@getalby.com";
+const EVM = "0x52908400098527886E0F7030069857D2E4169EE7";
+
+class CaptureChannel implements CodeChannel {
+  readonly name = "test";
+  last?: string;
+  async send(title: string): Promise<void> {
+    this.last = /(\d{6})/.exec(title)?.[1];
+  }
+}
+
+function setup(opts: { mode?: ApprovalMode; passkey?: PasskeyApprover; balance?: number } = {}) {
+  const store = new Store(":memory:");
+  const wallet = new FakeWallet({ balanceSats: opts.balance ?? 300_000, btcUsdRate: 100_000, feeSats: 3 });
+  const channel = new CaptureChannel();
+  const service = new PaymentService({
+    store,
+    wallet: async () => wallet,
+    approvalMode: opts.mode ?? "code",
+    quoteTtlSecs: 300,
+    codes: new ApprovalCodes(600),
+    channels: [channel],
+    passkey: opts.passkey,
+  });
+  service.attachWallet(wallet);
+  return { store, wallet, channel, service };
+}
+
+describe("destinations", () => {
+  it("classifies supported formats", () => {
+    expect(classifyDestination("lightning:Amaka@GetAlby.com")).toEqual({ type: "lightning_address", value: "amaka@getalby.com" });
+    expect(classifyDestination("lnbc2500u1pvjluezpp5qqqsyq").type).toBe("bolt11");
+    expect(classifyDestination("lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserxfq5fns").type).toBe("lnurl");
+    expect(classifyDestination("sparkrt1pgss9uc9lnepkk4e").type).toBe("spark_address");
+    expect(classifyDestination(EVM)).toMatchObject({ type: "crosschain_address", family: "evm" });
+    expect(classifyDestination("TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7")).toMatchObject({ type: "crosschain_address", family: "tron" });
+    expect(classifyDestination("7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV")).toMatchObject({ type: "crosschain_address", family: "solana" });
+  });
+
+  it("rejects on-chain bitcoin and junk with a useful message", () => {
+    expect(() => classifyDestination("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq")).toThrow(/On-chain Bitcoin/);
+    expect(() => classifyDestination("hello")).toThrow(/Unrecognized destination/);
+  });
+
+  it("reads invoice amounts", () => {
+    expect(bolt11AmountSats("lnbc2500u1pvjluez")).toBe(250_000);
+    expect(bolt11AmountSats("lnbcrt10n1abc")).toBe(1);
+    expect(bolt11AmountSats("lnbc1pvjluez")).toBeUndefined();
+  });
+});
+
+describe("payments with confirmation codes", () => {
+  let t: ReturnType<typeof setup>;
+  beforeEach(() => {
+    t = setup();
+  });
+
+  it("quotes, waits for the human's code, sends and receipts", async () => {
+    await t.service.addPayee("Amaka", AMAKA);
+    const quote = await t.service.quote({ payee: "amaka", amount: 5_000, currency: "sats", memo: "logo revisions" });
+    expect(quote).toMatchObject({ amount_sats: 5_000, fee_sats: 3, amount_usd: 5, needs_human_approval: true });
+
+    const pending = await t.service.pay(quote.quote_id);
+    expect(pending.status).toBe("awaiting_confirmation");
+    expect(t.wallet.sent).toHaveLength(0);
+    expect(t.channel.last).toMatch(/^\d{6}$/);
+
+    const sent = await t.service.confirm(pending.payment_id, t.channel.last!);
+    expect(sent.status).toBe("sent");
+    expect(t.wallet.sats).toBe(300_000 - 5_003);
+
+    const receipt = t.service.receipt(pending.payment_id);
+    expect(receipt.preimage).toMatch(/^[0-9a-f]{64}$/);
+    expect(receipt.text).toContain("Amaka <amaka@getalby.com>");
+    expect(receipt.text).toContain("logo revisions");
+  });
+
+  it("cancels after three wrong codes and never sends", async () => {
+    const quote = await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" });
+    const pending = await t.service.pay(quote.quote_id);
+    const wrong = t.channel.last === "000000" ? "111111" : "000000";
+    await expect(t.service.confirm(pending.payment_id, wrong)).rejects.toThrow(/2 attempts left/);
+    await expect(t.service.confirm(pending.payment_id, wrong)).rejects.toThrow(/1 attempt left/);
+    await expect(t.service.confirm(pending.payment_id, wrong)).rejects.toThrow(/cancelled/);
+    await expect(t.service.confirm(pending.payment_id, t.channel.last!)).resolves.toMatchObject({ status: "cancelled" });
+    expect(t.wallet.sent).toHaveLength(0);
+  });
+
+  it("sends exactly once when the same quote is paid and confirmed twice", async () => {
+    const quote = await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" });
+    const first = await t.service.pay(quote.quote_id);
+    const again = await t.service.pay(quote.quote_id);
+    expect(again.payment_id).toBe(first.payment_id);
+    const code = t.channel.last!;
+    await t.service.confirm(first.payment_id, code);
+    const second = await t.service.confirm(first.payment_id, code);
+    expect(second.status).toBe("sent");
+    expect(t.wallet.sent).toHaveLength(1);
+  });
+
+  it("blocks payments over the per-payment limit at quote time", async () => {
+    await expect(t.service.quote({ destination: AMAKA, amount: 500_000, currency: "sats" })).rejects.toThrow(/per-payment limit/);
+  });
+
+  it("enforces the rolling daily limit", async () => {
+    await t.service.setLimits({ daily: 60_000, currency: "sats" });
+    for (const amount of [40_000, 15_000]) {
+      const q = await t.service.quote({ destination: AMAKA, amount, currency: "sats" });
+      const p = await t.service.pay(q.quote_id);
+      await t.service.confirm(p.payment_id, t.channel.last!);
+    }
+    await expect(t.service.quote({ destination: AMAKA, amount: 10_000, currency: "sats" })).rejects.toThrow(/daily limit/);
+  });
+
+  it("converts dollar amounts at the live rate", async () => {
+    const quote = await t.service.quote({ destination: AMAKA, amount: 3, currency: "usd" });
+    expect(quote).toMatchObject({ amount_sats: 3_000, amount_usd: 3, btc_usd_rate: 100_000 });
+  });
+
+  it("refuses to pay a fixed-amount invoice a different amount", async () => {
+    await expect(t.service.quote({ destination: "lnbcrt10u1pvjluezqqsyq", amount: 5, currency: "sats" })).rejects.toThrow(/exactly 1,000 sats/);
+    await expect(t.service.quote({ destination: "lnbcrt10u1pvjluezqqsyq", currency: "sats" })).resolves.toMatchObject({ amount_sats: 1_000 });
+  });
+
+  it("fails cleanly on insufficient balance", async () => {
+    t.wallet.sats = 100;
+    const quote = await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" });
+    const pending = await t.service.pay(quote.quote_id);
+    const result = await t.service.confirm(pending.payment_id, t.channel.last!);
+    expect(result).toMatchObject({ status: "failed" });
+    expect(result.error).toMatch(/insufficient balance: need 1,003 sats, have 100 sats/);
+  });
+
+  it("pays from the USD Stable Balance by converting back to sats", async () => {
+    await t.service.setStableBalance(true);
+    expect((await t.service.balance()).stable_balance_usd).toBe(300);
+    const q = await t.service.quote({ destination: AMAKA, amount: 3, currency: "usd" });
+    const p = await t.service.pay(q.quote_id);
+    expect((await t.service.confirm(p.payment_id, t.channel.last!)).status).toBe("sent");
+    expect((await t.service.balance()).stable_balance_usd).toBeCloseTo(297, 1);
+  });
+});
+
+describe("policy and limits", () => {
+  it("auto-approves small payments to saved payees only", async () => {
+    const t = setup();
+    // Raising the threshold is a loosening, so it needs the human's code first.
+    const change = await t.service.setLimits({ require_confirm_above: 2_000, currency: "sats" });
+    expect(change).toMatchObject({ status: "awaiting_confirmation" });
+    t.service.confirmLimits((change as { change_id: string }).change_id, t.channel.last!);
+
+    await t.service.addPayee("Amaka", AMAKA);
+    const small = await t.service.pay((await t.service.quote({ payee: "Amaka", amount: 1_500, currency: "sats" })).quote_id);
+    expect(small).toMatchObject({ status: "sent", approval: "auto" });
+
+    const stranger = await t.service.pay((await t.service.quote({ destination: "bob@walletofsatoshi.com", amount: 1_500, currency: "sats" })).quote_id);
+    expect(stranger.status).toBe("awaiting_confirmation");
+
+    const big = await t.service.pay((await t.service.quote({ payee: "Amaka", amount: 2_500, currency: "sats" })).quote_id);
+    expect(big.status).toBe("awaiting_confirmation");
+  });
+
+  it("applies tighter limits immediately and needs approval to loosen", async () => {
+    const t = setup();
+    expect(await t.service.setLimits({ per_tx: 10_000, currency: "sats" })).toMatchObject({ status: "applied" });
+    const pending = await t.service.setLimits({ per_tx: 100_000, currency: "sats" });
+    expect(pending).toMatchObject({ status: "awaiting_confirmation" });
+    expect(t.service.getLimits().per_tx_sats).toBe(10_000);
+    expect(() => t.service.confirmLimits((pending as { change_id: string }).change_id, "999999x")).toThrow(UserError);
+  });
+});
+
+describe("other approval channels", () => {
+  it("sends when the human accepts via elicitation and cancels on decline", async () => {
+    const t = setup({ mode: "auto" });
+    const accept: RequestContext = { elicit: async () => "accept" };
+    const decline: RequestContext = { elicit: async () => "decline" };
+    const ok = await t.service.pay((await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" })).quote_id, accept);
+    expect(ok).toMatchObject({ status: "sent", approval: "elicitation" });
+    const q = await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" });
+    await expect(t.service.pay(q.quote_id, decline)).rejects.toThrow(/declined/);
+    expect(t.wallet.sent).toHaveLength(1);
+  });
+
+  it("prefers the passkey and only sends after it approves", async () => {
+    const prompts: string[] = [];
+    let allow = true;
+    const passkey: PasskeyApprover = {
+      url: "http://localhost:1/?t=x",
+      approve: async (p) => {
+        prompts.push(p.detail?.join(" | ") ?? "");
+        if (!allow) throw new UserError("The human declined the payment in the passkey prompt.");
+      },
+    };
+    const t = setup({ mode: "auto", passkey });
+    const ok = await t.service.pay((await t.service.quote({ destination: AMAKA, amount: 2_000, currency: "sats", memo: "rent" })).quote_id, {
+      elicit: async () => "accept",
+    });
+    expect(ok).toMatchObject({ status: "sent", approval: "passkey" });
+    expect(prompts[0]).toContain("Pay 2,000 sats");
+    expect(prompts[0]).toContain("Memo: rent");
+
+    allow = false;
+    const q = await t.service.quote({ destination: AMAKA, amount: 2_000, currency: "sats" });
+    await expect(t.service.pay(q.quote_id)).rejects.toThrow(/declined/);
+    expect(t.wallet.sent).toHaveLength(1);
+  });
+});
+
+describe("cross-chain stablecoin payouts", () => {
+  it("saves a stablecoin payee, quotes what they receive, and records the chain tx", async () => {
+    const t = setup();
+    await expect(t.service.addPayee("Kofi", EVM)).rejects.toThrow(/need `chain` and `asset`/);
+    await expect(t.service.addPayee("Kofi", EVM, undefined, { chain: "tron", asset: "USDT" })).rejects.toThrow(/Can't pay USDT on tron/);
+    const payee = await t.service.addPayee("Kofi", EVM, "supplier", { chain: "Base", asset: "usdc" });
+    expect(payee.payout).toEqual({ chain: "base", asset: "USDC" });
+
+    const quote = await t.service.quote({ payee: "Kofi", amount: 20, currency: "usd" });
+    expect(quote.amount_sats).toBe(20_000);
+    expect(quote.payout).toMatchObject({ chain: "base", asset: "USDC", estimated_out: 19.84, service_fee: 0.16, partner_fee_pct: 0.5 });
+    expect(quote.summary).toContain("Recipient gets ≈ 19.84 USDC on base");
+
+    const pending = await t.service.pay(quote.quote_id);
+    const sent = await t.service.confirm(pending.payment_id, t.channel.last!);
+    expect(sent.status).toBe("sent");
+    expect(sent.payout).toMatchObject({ status: "completed", delivered: 19.84 });
+    expect(sent.payout?.chain_tx).toMatch(/^0x[0-9a-f]{64}$/);
+
+    const receipt = t.service.receipt(pending.payment_id);
+    expect(receipt.text).toContain("Delivered  : 19.84 USDC on base");
+    expect(receipt.text).toContain("includes LightPay's 0.5% fee");
+  });
+
+  it("lists routes by address family", async () => {
+    const t = setup();
+    const routes = await t.service.payoutRoutes("TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7");
+    expect(routes.routes.map((r) => `${r.asset}@${r.chain}`)).toEqual(["USDT@tron"]);
+    await expect(t.service.payoutRoutes(AMAKA)).rejects.toThrow(/only apply to stablecoin/);
+  });
+});
+
+describe("encrypted seed", () => {
+  it("round-trips and rejects a wrong passphrase", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lightpay-seed-"));
+    try {
+      const words = createSeed(dir, "correct horse battery");
+      expect(words.split(" ")).toHaveLength(12);
+      expect(fs.readFileSync(path.join(dir, "seed.enc.json"), "utf8")).not.toContain(words.split(" ")[0]! + " ");
+      expect(loadSeed(dir, "correct horse battery")).toBe(words);
+      expect(() => loadSeed(dir, "wrong passphrase")).toThrow(/wrong LIGHTPAY_PASSPHRASE/);
+      expect(() => createSeed(dir, "correct horse battery")).toThrow(/refusing to overwrite/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
