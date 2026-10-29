@@ -1,4 +1,44 @@
-export type DestinationType = "lightning_address" | "lnurl" | "bolt11" | "spark_address";
+export type DestinationType = "lightning_address" | "lnurl" | "bolt11" | "spark_address" | "crosschain_address";
+
+/** Address family of a cross-chain (stablecoin) payout address. */
+export type ChainFamily = "evm" | "solana" | "tron";
+
+/** Where a cross-chain payout lands: a chain and asset, e.g. base / USDC. */
+export interface PayoutTarget {
+  chain: string;
+  asset: string;
+}
+
+export interface PayoutRoute extends PayoutTarget {
+  provider: string;
+  decimals: number;
+  /** Bounds on the sats we send, when the provider publishes them. */
+  minSats?: number;
+  maxSats?: number;
+  minUsd?: number;
+  maxUsd?: number;
+}
+
+/** Provider estimate for a cross-chain payout, in the destination asset's units (e.g. 19.87 USDC). */
+export interface PayoutQuote extends PayoutTarget {
+  provider: string;
+  estimatedOut: number;
+  /** Provider fee plus the partner (LightPay) fee, in `serviceFeeAsset` units. */
+  serviceFee: number;
+  serviceFeeAsset: string;
+  /** Provider quote expiry, unix seconds. */
+  expiresAt: number;
+}
+
+export type PayoutStatus = "pending" | "completed" | "failed" | "refundNeeded" | "refunded";
+
+export interface PayoutUpdate {
+  status: PayoutStatus;
+  /** Transaction on the destination chain. */
+  txHash?: string;
+  /** Amount delivered, in the destination asset's units. */
+  delivered?: number;
+}
 
 export interface ParsedDestination {
   type: DestinationType;
@@ -12,6 +52,8 @@ export interface ParsedDestination {
   /** Allowed range for LNURL-pay / Lightning address payments. */
   minSats?: number;
   maxSats?: number;
+  /** For cross-chain addresses. */
+  family?: ChainFamily;
 }
 
 export interface Balance {
@@ -26,6 +68,8 @@ export interface PreparedSend {
   destination: ParsedDestination;
   amountSats: number;
   feeSats: number;
+  /** Set for cross-chain payouts. */
+  payout?: PayoutQuote;
   /** Backend-specific prepared request; only meaningful to the provider that made it. */
   handle: unknown;
 }
@@ -38,6 +82,7 @@ export interface SentPayment {
   feeSats: number;
   /** Lightning preimage: proof that the recipient was paid. */
   preimage?: string;
+  payout?: PayoutUpdate;
 }
 
 export interface WalletPaymentUpdate {
@@ -45,6 +90,7 @@ export interface WalletPaymentUpdate {
   status: WalletPaymentStatus;
   preimage?: string;
   feeSats?: number;
+  payout?: PayoutUpdate;
 }
 
 export type FundingMethod = "lightning" | "onchain" | "spark";
@@ -67,7 +113,10 @@ export interface WalletProvider {
   /** USD per BTC. */
   btcUsdRate(): Promise<number>;
   parseDestination(input: string): Promise<ParsedDestination>;
-  prepareSend(destination: ParsedDestination, amountSats: number, memo?: string): Promise<PreparedSend>;
+  /** Chains and assets a cross-chain address can be paid on. */
+  listPayoutRoutes(destination: ParsedDestination): Promise<PayoutRoute[]>;
+  /** `payout` is required for cross-chain destinations. */
+  prepareSend(destination: ParsedDestination, amountSats: number, memo?: string, payout?: PayoutTarget): Promise<PreparedSend>;
   /** Moves money. `idempotencyKey` must be stable across retries of the same payment. */
   send(prepared: PreparedSend, idempotencyKey: string): Promise<SentPayment>;
   receive(method: FundingMethod, amountSats?: number, description?: string): Promise<FundingRequest>;

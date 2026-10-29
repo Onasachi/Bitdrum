@@ -1,12 +1,16 @@
 import { UserError } from "./errors.js";
-import type { DestinationType } from "./wallet/types.js";
+import type { ChainFamily, DestinationType } from "./wallet/types.js";
 
 const BECH32 = "[02-9ac-hj-np-z]";
 const LIGHTNING_ADDRESS = /^[a-z0-9._+-]+@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/i;
 const LNURL = new RegExp(`^lnurl1${BECH32}+$`, "i");
 const BOLT11 = new RegExp(`^ln(bc|tb|bcrt|tbs)(\\d+[munp]?)?1${BECH32}+$`, "i");
 const SPARK = new RegExp(`^spark[a-z]*1${BECH32}+$`, "i");
-const BITCOIN = new RegExp(`^(bc1|tb1|bcrt1)${BECH32}+$|^[13mn2][a-km-zA-HJ-NP-Z1-9]{25,39}$`);
+const BITCOIN_BECH32 = new RegExp(`^(bc1|tb1|bcrt1)${BECH32}+$`, "i");
+const BITCOIN_LEGACY = /^[13mn2][a-km-zA-HJ-NP-Z1-9]{25,34}$/;
+const EVM = /^0x[0-9a-fA-F]{40}$/;
+const TRON = /^T[1-9A-HJ-NP-Za-km-z]{33}$/;
+const SOLANA = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 export function normalizeDestination(input: string): string {
   const trimmed = input.trim();
@@ -17,21 +21,24 @@ export function normalizeDestination(input: string): string {
  * Cheap syntactic check before asking the wallet to resolve a destination.
  * Lets us reject typos and unsupported formats with a precise message.
  */
-export function classifyDestination(input: string): { type: DestinationType; value: string } {
+export function classifyDestination(input: string): { type: DestinationType; value: string; family?: ChainFamily } {
   const value = normalizeDestination(input);
   if (LIGHTNING_ADDRESS.test(value)) return { type: "lightning_address", value: value.toLowerCase() };
   if (LNURL.test(value)) return { type: "lnurl", value };
   if (BOLT11.test(value)) return { type: "bolt11", value };
   if (SPARK.test(value)) return { type: "spark_address", value };
-  if (BITCOIN.test(value)) {
+  if (EVM.test(value)) return { type: "crosschain_address", value, family: "evm" };
+  if (TRON.test(value)) return { type: "crosschain_address", value, family: "tron" };
+  if (BITCOIN_BECH32.test(value) || BITCOIN_LEGACY.test(value)) {
     throw new UserError(
       "On-chain Bitcoin addresses aren't supported as payment destinations in v1. " +
         "Ask the recipient for a Lightning address (name@domain), a BOLT11 invoice, an LNURL or a Spark address.",
     );
   }
+  if (SOLANA.test(value)) return { type: "crosschain_address", value, family: "solana" };
   throw new UserError(
-    `Unrecognized destination "${value}". Expected a Lightning address (name@domain), ` +
-      "a BOLT11 invoice (lnbc...), an LNURL (lnurl1...) or a Spark address (spark1...).",
+    `Unrecognized destination "${value}". Expected a Lightning address (name@domain), a BOLT11 invoice (lnbc...), ` +
+      "an LNURL (lnurl1...), a Spark address (spark1...), or a USDC/USDT address on an EVM chain, Solana or Tron.",
   );
 }
 

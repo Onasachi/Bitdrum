@@ -6,12 +6,14 @@ import { UserError, errorMessage } from "./errors.js";
 import type { Prompt } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
 import { fmtSats, fmtUsd, satsToUsd, usdToSats } from "./units.js";
-import type { WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { PayoutQuote, PayoutTarget, PayoutUpdate, SentPayment, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
 /** Allowed fee increase between quote and send before we refuse and ask for a new quote. */
 const FEE_TOLERANCE = (quoted: number) => Math.max(10, Math.ceil(quoted * 0.5));
+/** Allowed drop in a cross-chain payout estimate between quote and send. */
+const PAYOUT_TOLERANCE = 0.01;
 
 export type ElicitResult = "accept" | "decline" | "unsupported";
 
@@ -34,12 +36,17 @@ export interface ServiceDeps {
   codes: ApprovalCodes;
   channels: CodeChannel[];
   passkey?: PasskeyApprover;
+  /** Our cross-chain partner fee in percent, for display. It is charged by Breez per the partner portal setting. */
+  partnerFeePct?: number;
   log?: (msg: string) => void;
 }
 
 export interface QuoteInput {
   payee?: string;
   destination?: string;
+  /** Cross-chain destinations: chain and asset to deliver. */
+  chain?: string;
+  asset?: string;
   amount?: number;
   currency: Currency;
   memo?: string;
@@ -62,14 +69,39 @@ export class PaymentService {
   /** Keeps local payment rows in sync with settlement events from the wallet. */
   attachWallet(wallet: WalletProvider): void {
     wallet.onPaymentUpdate((u: WalletPaymentUpdate) => {
-      const status: PaymentStatus = u.status === "completed" ? "sent" : u.status === "failed" ? "failed" : "pending";
-      this.deps.store.updatePaymentByWalletId(u.walletPaymentId, { status, preimage: u.preimage ?? null, fee_sats: u.feeSats ?? null });
+      const p = this.deps.store.getPaymentByWalletId(u.walletPaymentId);
+      // Never downgrade a payment we've already seen complete.
+      if (!p || p.status === "sent") return;
+      const isPayout = this.deps.store.getQuote(p.quote_id)?.dest_type === "crosschain_address";
+      this.deps.store.updatePayment(p.id, this.settlement(u, isPayout));
     });
+  }
+
+  /** Maps a wallet result to our status. Cross-chain payments are sent only once the destination chain confirms. */
+  private settlement(u: WalletPaymentUpdate | SentPayment, isPayout: boolean): Partial<PaymentRow> {
+    const fields: Partial<PaymentRow> = {};
+    if (u.preimage) fields.preimage = u.preimage;
+    if (u.feeSats !== undefined) fields.fee_sats = u.feeSats;
+    if (u.payout) {
+      fields.payout_status = u.payout.status;
+      if (u.payout.txHash) fields.payout_tx_hash = u.payout.txHash;
+      if (u.payout.delivered !== undefined) fields.payout_delivered = u.payout.delivered;
+    }
+    if (u.status === "failed") {
+      fields.status = "failed";
+      fields.error = "the wallet reported the payment as failed";
+    } else if (!isPayout) {
+      fields.status = u.status === "completed" ? "sent" : "pending";
+    } else {
+      fields.status = payoutStatus(u.payout);
+      if (fields.status === "failed") fields.error = `the ${u.payout?.status === "refunded" ? "cross-chain leg failed and was refunded" : "cross-chain leg failed"}`;
+    }
+    return fields;
   }
 
   // ---- payees ----
 
-  async addPayee(name: string, destination: string, note?: string) {
+  async addPayee(name: string, destination: string, note?: string, payout?: Partial<PayoutTarget>) {
     const { store } = this.deps;
     const cleanName = name.trim();
     if (!cleanName) throw new UserError("Payee name can't be empty.");
@@ -81,13 +113,53 @@ export class PaymentService {
     }
     const existing = store.findPayeeByDestination(dest.value);
     if (existing) throw new UserError(`That destination is already saved as "${existing.name}" (${existing.id}).`);
-    const row = { id: `pe_${shortId()}`, name: cleanName, destination: dest.value, dest_type: dest.type, note: note ?? null, created_at: now() };
+    let target: PayoutTarget | null = null;
+    if (dest.type === "crosschain_address") {
+      if (!payout?.chain || !payout.asset) throw new UserError("Stablecoin payees need `chain` and `asset` (e.g. base + USDC). Use list_payout_routes to see the options.");
+      const route = (await wallet.listPayoutRoutes(dest)).find(
+        (r) => r.chain.toLowerCase() === payout.chain!.trim().toLowerCase() && r.asset.toLowerCase() === payout.asset!.trim().toLowerCase(),
+      );
+      if (!route) throw new UserError(`Can't pay ${payout.asset} on ${payout.chain} to this address. Use list_payout_routes to see the options.`);
+      target = { chain: route.chain, asset: route.asset };
+    } else if (payout?.chain || payout?.asset) {
+      throw new UserError("`chain` and `asset` only apply to stablecoin (cross-chain) addresses.");
+    }
+    const row = {
+      id: `pe_${shortId()}`,
+      name: cleanName,
+      destination: dest.value,
+      dest_type: dest.type,
+      note: note ?? null,
+      payout_chain: target?.chain ?? null,
+      payout_asset: target?.asset ?? null,
+      created_at: now(),
+    };
     store.insertPayee(row);
-    return { payee_id: row.id, name: row.name, destination: row.destination, type: row.dest_type };
+    return { payee_id: row.id, name: row.name, destination: row.destination, type: row.dest_type, payout: target };
   }
 
   listPayees() {
-    return this.deps.store.listPayees().map((p) => ({ payee_id: p.id, name: p.name, destination: p.destination, type: p.dest_type, note: p.note }));
+    return this.deps.store.listPayees().map((p) => ({
+      payee_id: p.id,
+      name: p.name,
+      destination: p.destination,
+      type: p.dest_type,
+      payout: p.payout_chain ? { chain: p.payout_chain, asset: p.payout_asset } : null,
+      note: p.note,
+    }));
+  }
+
+  async payoutRoutes(destination: string) {
+    const wallet = await this.deps.wallet();
+    const dest = await wallet.parseDestination(destination);
+    if (dest.type !== "crosschain_address") throw new UserError("Routes only apply to stablecoin addresses (EVM 0x…, Solana or Tron).");
+    const routes = await wallet.listPayoutRoutes(dest);
+    return {
+      destination: dest.value,
+      address_family: dest.family ?? null,
+      routes: routes.map((r) => ({ chain: r.chain, asset: r.asset, provider: r.provider, min_usd: r.minUsd ?? null, max_usd: r.maxUsd ?? null })),
+      note: `Funded from your sats balance. The service fee includes LightPay's ${this.deps.partnerFeePct ?? 0.5}% fee.`,
+    };
   }
 
   removePayee(payee: string) {
@@ -194,7 +266,14 @@ export class PaymentService {
     if (dest.minSats !== undefined && amountSats < dest.minSats) throw new UserError(`The recipient accepts at least ${fmtSats(dest.minSats)}.`);
     if (dest.maxSats !== undefined && amountSats > dest.maxSats) throw new UserError(`The recipient accepts at most ${fmtSats(dest.maxSats)}.`);
 
-    const prepared = await wallet.prepareSend(dest, amountSats, input.memo);
+    let target: PayoutTarget | undefined;
+    if (dest.type === "crosschain_address") {
+      const chain = input.chain ?? payee?.payout_chain ?? undefined;
+      const asset = input.asset ?? payee?.payout_asset ?? undefined;
+      if (!chain || !asset) throw new UserError("Paying a stablecoin address needs `chain` and `asset` (e.g. base + USDC). See list_payout_routes.");
+      target = { chain, asset };
+    }
+    const prepared = await wallet.prepareSend(dest, amountSats, input.memo, target);
     const decision = evaluatePayment({
       amountSats,
       feeSats: prepared.feeSats,
@@ -215,6 +294,7 @@ export class PaymentService {
       fee_sats: prepared.feeSats,
       btc_usd_rate: rate,
       memo: input.memo ?? null,
+      ...payoutColumns(prepared.payout),
       created_at: now(),
       expires_at: now() + this.deps.quoteTtlSecs,
       status: "open",
@@ -230,6 +310,7 @@ export class PaymentService {
       fee_sats: prepared.feeSats,
       total_sats: amountSats + prepared.feeSats,
       btc_usd_rate: rate,
+      payout: this.payoutView(row),
       expires_at: iso(row.expires_at),
       needs_human_approval: decision.needsConfirmation,
       summary: this.describe(row, savedPayee?.name),
@@ -331,6 +412,13 @@ export class PaymentService {
       ...(q.memo ? [`Memo       : ${q.memo}`] : []),
       `Sent at    : ${p.sent_at ? iso(p.sent_at) : "unknown"}`,
       `Approved by: ${p.approval === "auto" ? "policy (saved payee under auto-approve threshold)" : `human (${p.approval})`}`,
+      ...(q.payout_chain
+        ? [
+            `Delivered  : ${p.payout_delivered ?? q.payout_estimated_out} ${q.payout_asset} on ${q.payout_chain}${p.payout_delivered === null ? " (estimated)" : ""}`,
+            `Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (includes LightPay's ${this.deps.partnerFeePct ?? 0.5}% fee)`,
+            ...(p.payout_tx_hash ? [`Chain tx   : ${p.payout_tx_hash}`] : []),
+          ]
+        : []),
       ...(p.preimage ? [`Preimage   : ${p.preimage}`, "", "The preimage proves payment: it hashes to the invoice's payment hash and only the recipient could reveal it."] : []),
     ];
     return {
@@ -343,6 +431,7 @@ export class PaymentService {
       memo: q.memo,
       sent_at: p.sent_at ? iso(p.sent_at) : null,
       preimage: p.preimage,
+      payout: this.payoutView(q, p),
       wallet_payment_id: p.wallet_payment_id,
       text: lines.join("\n"),
     };
@@ -470,7 +559,14 @@ export class PaymentService {
     try {
       const wallet = await this.deps.wallet();
       const dest = await wallet.parseDestination(quote.destination);
-      const prepared = await wallet.prepareSend(dest, quote.amount_sats, quote.memo ?? undefined);
+      const target = quote.payout_chain && quote.payout_asset ? { chain: quote.payout_chain, asset: quote.payout_asset } : undefined;
+      const prepared = await wallet.prepareSend(dest, quote.amount_sats, quote.memo ?? undefined, target);
+      if (prepared.payout && quote.payout_estimated_out !== null) {
+        const floor = quote.payout_estimated_out * (1 - PAYOUT_TOLERANCE);
+        if (prepared.payout.estimatedOut < floor) {
+          return fail(`the recipient would now get ${prepared.payout.estimatedOut} ${prepared.payout.asset} instead of ~${quote.payout_estimated_out}; quote again`);
+        }
+      }
       if (prepared.amountSats !== quote.amount_sats) return fail(`amount changed from ${fmtSats(quote.amount_sats)} to ${fmtSats(prepared.amountSats)}; quote again`);
       if (prepared.feeSats > quote.fee_sats + FEE_TOLERANCE(quote.fee_sats)) {
         return fail(`network fee rose from ${fmtSats(quote.fee_sats)} to ${fmtSats(prepared.feeSats)}; quote again`);
@@ -483,13 +579,7 @@ export class PaymentService {
 
       store.updatePayment(paymentId, { approval, sent_at: now() });
       const sent = await wallet.send(prepared, paymentId);
-      store.updatePayment(paymentId, {
-        status: sent.status === "completed" ? "sent" : sent.status === "failed" ? "failed" : "pending",
-        wallet_payment_id: sent.walletPaymentId,
-        preimage: sent.preimage ?? null,
-        fee_sats: sent.feeSats,
-        error: sent.status === "failed" ? "the wallet reported the payment as failed" : null,
-      });
+      store.updatePayment(paymentId, { wallet_payment_id: sent.walletPaymentId, ...this.settlement(sent, !!prepared.payout) });
     } catch (err) {
       this.deps.log?.(`payment ${paymentId} failed: ${errorMessage(err)}`);
       return fail(errorMessage(err));
@@ -518,6 +608,12 @@ export class PaymentService {
     return [
       `Pay ${fmtSats(q.amount_sats)}${usd}`,
       `To: ${payeeName ? `${payeeName} · ${q.destination}` : `${q.destination} (not a saved payee)`}`,
+      ...(q.payout_chain
+        ? [
+            `Recipient gets ≈ ${q.payout_estimated_out} ${q.payout_asset} on ${q.payout_chain}`,
+            `Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (incl. LightPay ${this.deps.partnerFeePct ?? 0.5}%)`,
+          ]
+        : []),
       `Network fee: ~${fmtSats(q.fee_sats)}`,
       ...(q.memo ? [`Memo: ${q.memo}`] : []),
     ].join("\n");
@@ -540,10 +636,25 @@ export class PaymentService {
       memo: q.memo,
       approval: p.approval,
       preimage: p.preimage,
+      payout: this.payoutView(q, p),
       error: p.error,
       created_at: iso(p.created_at),
       sent_at: p.sent_at ? iso(p.sent_at) : null,
       ...(message ? { message } : {}),
+    };
+  }
+
+  private payoutView(q: QuoteRow, p?: PaymentRow) {
+    if (!q.payout_chain) return null;
+    return {
+      chain: q.payout_chain,
+      asset: q.payout_asset,
+      provider: q.payout_provider,
+      estimated_out: q.payout_estimated_out,
+      service_fee: q.payout_service_fee,
+      service_fee_asset: q.payout_fee_asset,
+      partner_fee_pct: this.deps.partnerFeePct ?? 0.5,
+      ...(p ? { status: p.payout_status, delivered: p.payout_delivered, chain_tx: p.payout_tx_hash } : {}),
     };
   }
 
@@ -583,3 +694,26 @@ async function raceTimeout<T>(p: Promise<T>, ms: number): Promise<{ done: true; 
 const shortId = () => crypto.randomBytes(6).toString("base64url");
 const iso = (ts: number) => new Date(ts * 1000).toISOString();
 const round2 = (n: number) => Math.round(n * 100) / 100;
+
+function payoutColumns(payout?: PayoutQuote) {
+  return {
+    payout_chain: payout?.chain ?? null,
+    payout_asset: payout?.asset ?? null,
+    payout_provider: payout?.provider ?? null,
+    payout_estimated_out: payout?.estimatedOut ?? null,
+    payout_service_fee: payout?.serviceFee ?? null,
+    payout_fee_asset: payout?.serviceFeeAsset ?? null,
+  };
+}
+
+function payoutStatus(payout?: PayoutUpdate): PaymentStatus {
+  switch (payout?.status) {
+    case "completed":
+      return "sent";
+    case "failed":
+    case "refunded":
+      return "failed";
+    default:
+      return "pending";
+  }
+}

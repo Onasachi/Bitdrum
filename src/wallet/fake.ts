@@ -7,11 +7,29 @@ import type {
   FundingMethod,
   FundingRequest,
   ParsedDestination,
+  PayoutRoute,
+  PayoutTarget,
   PreparedSend,
   SentPayment,
   WalletPaymentUpdate,
   WalletProvider,
 } from "./types.js";
+
+const FAKE_ROUTES: Record<string, Array<{ chain: string; asset: string }>> = {
+  evm: [
+    { chain: "base", asset: "USDC" },
+    { chain: "ethereum", asset: "USDC" },
+    { chain: "polygon", asset: "USDT" },
+  ],
+  solana: [
+    { chain: "solana", asset: "USDC" },
+    { chain: "solana", asset: "USDT" },
+  ],
+  tron: [{ chain: "tron", asset: "USDT" }],
+};
+
+/** Provider fee + partner fee taken from cross-chain payouts in the fake (0.3% + 0.5%). */
+export const FAKE_PAYOUT_FEE_RATE = 0.008;
 
 export interface FakeWalletOptions {
   balanceSats?: number;
@@ -50,13 +68,41 @@ export class FakeWallet implements WalletProvider {
   }
 
   async parseDestination(input: string): Promise<ParsedDestination> {
-    const { type, value } = classifyDestination(input);
+    const { type, value, family } = classifyDestination(input);
+    if (type === "crosschain_address") return { type, value, family };
     if (type === "bolt11") return { type, value, amountSats: bolt11AmountSats(value) };
     if (type === "lightning_address" || type === "lnurl") return { type, value, minSats: 1, maxSats: 10_000_000 };
     return { type, value };
   }
 
-  async prepareSend(destination: ParsedDestination, amountSats: number): Promise<PreparedSend> {
+  async listPayoutRoutes(destination: ParsedDestination): Promise<PayoutRoute[]> {
+    const routes = FAKE_ROUTES[destination.family ?? ""] ?? [];
+    return routes.map((r) => ({ ...r, provider: "fake", decimals: 6, minUsd: 1, maxUsd: 10_000 }));
+  }
+
+  async prepareSend(destination: ParsedDestination, amountSats: number, _memo?: string, payout?: PayoutTarget): Promise<PreparedSend> {
+    if (destination.type === "crosschain_address") {
+      const route = (await this.listPayoutRoutes(destination)).find(
+        (r) => r.chain === payout?.chain.toLowerCase() && r.asset === payout?.asset.toUpperCase(),
+      );
+      if (!route) throw new UserError(`No route for ${payout?.asset} on ${payout?.chain} to this address.`);
+      const usd = (amountSats / 1e8) * this.rate;
+      return {
+        destination,
+        amountSats,
+        feeSats: this.feeSats,
+        payout: {
+          chain: route.chain,
+          asset: route.asset,
+          provider: "fake",
+          estimatedOut: round6(usd * (1 - FAKE_PAYOUT_FEE_RATE)),
+          serviceFee: round6(usd * FAKE_PAYOUT_FEE_RATE),
+          serviceFeeAsset: route.asset,
+          expiresAt: Math.floor(Date.now() / 1000) + 120,
+        },
+        handle: null,
+      };
+    }
     return { destination, amountSats: destination.amountSats ?? amountSats, feeSats: this.feeSats, handle: null };
   }
 
@@ -77,7 +123,10 @@ export class FakeWallet implements WalletProvider {
       walletPaymentId: `fake_${crypto.randomUUID()}`,
       status: "completed",
       feeSats: prepared.feeSats,
-      preimage: crypto.randomBytes(32).toString("hex"),
+      preimage: prepared.payout ? undefined : crypto.randomBytes(32).toString("hex"),
+      payout: prepared.payout
+        ? { status: "completed", txHash: `0x${crypto.randomBytes(32).toString("hex")}`, delivered: prepared.payout.estimatedOut }
+        : undefined,
     };
     this.byKey.set(idempotencyKey, result);
     this.sent.push({ destination: prepared.destination.value, amountSats: prepared.amountSats, idempotencyKey });
@@ -113,3 +162,5 @@ export class FakeWallet implements WalletProvider {
 
   async close(): Promise<void> {}
 }
+
+const round6 = (n: number) => Math.round(n * 1e6) / 1e6;

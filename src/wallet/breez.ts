@@ -2,6 +2,8 @@ import path from "node:path";
 import { connect, defaultConfig } from "@breeztech/breez-sdk-spark";
 import type {
   BreezSdk,
+  CrossChainAddressDetails,
+  CrossChainRoutePair,
   InputType,
   LnurlPayRequestDetails,
   Payment,
@@ -18,6 +20,9 @@ import type {
   FundingMethod,
   FundingRequest,
   ParsedDestination,
+  PayoutRoute,
+  PayoutTarget,
+  PayoutUpdate,
   PreparedSend,
   SentPayment,
   WalletPaymentStatus,
@@ -31,6 +36,8 @@ const USDB = {
   tokenIdentifier: "btkn1xgrvjwey5ngcagvap2dzzvsy4uk8ua9x69k82dwvt5e7ef9drm9qztux87",
 };
 const RATE_CACHE_MS = 60_000;
+/** Max price movement accepted on a cross-chain swap. */
+const PAYOUT_SLIPPAGE_BPS = 100;
 
 type Handle =
   | { kind: "lnurl"; prepared: PrepareLnurlPayResponse }
@@ -64,6 +71,8 @@ export class BreezWallet implements WalletProvider {
     if (opts.network === "mainnet") {
       // Sats stay the default; the user opts into dollars with set_stable_balance.
       config.stableBalanceConfig = { tokens: [USDB] };
+      // Stablecoin payouts to other chains. Partner fees are set in the Breez partner portal, not here.
+      config.crossChainConfig = { defaultSlippageBps: PAYOUT_SLIPPAGE_BPS };
     }
     const sdk = (await connect({
       config,
@@ -77,12 +86,13 @@ export class BreezWallet implements WalletProvider {
   }
 
   private handleEvent(e: SdkEvent): void {
-    if (e.type !== "paymentSucceeded" && e.type !== "paymentPending" && e.type !== "paymentFailed") return;
+    if (e.type !== "paymentSucceeded" && e.type !== "paymentPending" && e.type !== "paymentFailed" && e.type !== "paymentMetadataUpdated") return;
     const update: WalletPaymentUpdate = {
       walletPaymentId: e.payment.id,
       status: e.payment.status as WalletPaymentStatus,
       preimage: preimageOf(e.payment),
       feeSats: Number(e.payment.fees),
+      payout: payoutOf(e.payment),
     };
     for (const l of this.listeners) l(update);
   }
@@ -115,9 +125,16 @@ export class BreezWallet implements WalletProvider {
   }
 
   async parseDestination(input: string): Promise<ParsedDestination> {
-    const { type, value } = classifyDestination(input);
+    const { type, value, family } = classifyDestination(input);
+    if (type === "crosschain_address" && this.network !== "mainnet") {
+      throw new UserError("Stablecoin payouts to other chains are only available on mainnet.");
+    }
     const parsed = await this.resolve(value);
     switch (parsed.type) {
+      case "crossChainAddress":
+        return { type: "crosschain_address", value, family };
+      case "bitcoinAddress":
+        throw new UserError("On-chain Bitcoin addresses aren't supported as payment destinations in v1.");
       case "lightningAddress":
         return { type, value, ...lnurlRange(parsed.payRequest) };
       case "lnurlPay":
@@ -146,7 +163,34 @@ export class BreezWallet implements WalletProvider {
     }
   }
 
-  async prepareSend(dest: ParsedDestination, amountSats: number, memo?: string): Promise<PreparedSend> {
+  private async routesFor(dest: ParsedDestination): Promise<CrossChainRoutePair[]> {
+    if (this.network !== "mainnet") throw new UserError("Stablecoin payouts to other chains are only available on mainnet.");
+    const parsed = await this.resolve(dest.value);
+    if (parsed.type !== "crossChainAddress") throw new UserError(`"${dest.value}" isn't a cross-chain address.`);
+    const { type: _type, ...addressDetails } = parsed;
+    const routes = await this.sdk.getCrossChainRoutes({ type: "send", addressDetails: addressDetails as CrossChainAddressDetails });
+    // We fund payouts from the sats balance; Stable Balance converts back to sats when needed.
+    return routes.filter((r) => r.acceptedAssets.some((a) => a.asset.type === "bitcoin"));
+  }
+
+  async listPayoutRoutes(dest: ParsedDestination): Promise<PayoutRoute[]> {
+    return (await this.routesFor(dest)).map((r) => {
+      const limits = r.acceptedAssets.find((a) => a.asset.type === "bitcoin")?.limits;
+      return {
+        chain: r.chain,
+        asset: r.asset,
+        provider: r.provider,
+        decimals: r.decimals,
+        minSats: limits?.minAmount === undefined ? undefined : Number(limits.minAmount),
+        maxSats: limits?.maxAmount === undefined ? undefined : Number(limits.maxAmount),
+        minUsd: limits?.minUsdCents === undefined ? undefined : limits.minUsdCents / 100,
+        maxUsd: limits?.maxUsdCents === undefined ? undefined : limits.maxUsdCents / 100,
+      };
+    });
+  }
+
+  async prepareSend(dest: ParsedDestination, amountSats: number, memo?: string, payout?: PayoutTarget): Promise<PreparedSend> {
+    if (dest.type === "crosschain_address") return this.preparePayout(dest, amountSats, payout);
     if (dest.type === "lightning_address" || dest.type === "lnurl") {
       const parsed = await this.resolve(dest.value);
       const payRequest = toPayRequest(parsed);
@@ -166,6 +210,40 @@ export class BreezWallet implements WalletProvider {
     return { destination: dest, amountSats: Number(prepared.amount), feeSats: sendFee(prepared), handle };
   }
 
+  private async preparePayout(dest: ParsedDestination, amountSats: number, target?: PayoutTarget): Promise<PreparedSend> {
+    if (!target) throw new UserError("Paying a stablecoin address needs `chain` and `asset` (e.g. chain base, asset USDC). See list_payout_routes.");
+    const routes = await this.routesFor(dest);
+    const route = routes.find((r) => sameRoute(r, target));
+    if (!route) {
+      const available = routes.map((r) => `${r.asset} on ${r.chain}`).join(", ");
+      throw new UserError(`No route for ${target.asset} on ${target.chain} to this address. Available: ${available || "none"}.`);
+    }
+    const prepared = await this.sdk.prepareSendPayment({
+      paymentRequest: { type: "crossChain", address: dest.value, route, maxSlippageBps: PAYOUT_SLIPPAGE_BPS },
+      amount: BigInt(amountSats),
+    });
+    const m = prepared.paymentMethod;
+    if (m.type !== "crossChainAddress") throw new Error(`Expected a cross-chain quote, got ${m.type}.`);
+    // amountIn is what leaves the wallet in sats; anything above the requested amount is fees.
+    const totalSats = Math.max(Number(m.amountIn), amountSats) + m.sourceTransferFeeSats;
+    const handle: Handle = { kind: "send", prepared, isBolt11: false };
+    return {
+      destination: dest,
+      amountSats,
+      feeSats: totalSats - amountSats,
+      payout: {
+        chain: route.chain,
+        asset: route.asset,
+        provider: route.provider,
+        estimatedOut: Number(m.estimatedOut) / 10 ** route.decimals,
+        serviceFee: Number(m.serviceFeeAmount) / 10 ** (m.serviceFeeAssetDecimals ?? route.decimals),
+        serviceFeeAsset: m.serviceFeeAsset ?? route.asset,
+        expiresAt: Math.floor(Date.parse(m.expiresAt) / 1000),
+      },
+      handle,
+    };
+  }
+
   async send(prepared: PreparedSend, idempotencyKey: string): Promise<SentPayment> {
     const handle = prepared.handle as Handle;
     const payment =
@@ -183,6 +261,7 @@ export class BreezWallet implements WalletProvider {
       status: payment.status as WalletPaymentStatus,
       feeSats: Number(payment.fees),
       preimage: preimageOf(payment),
+      payout: payoutOf(payment),
     };
   }
 
@@ -247,4 +326,21 @@ function preimageOf(payment: Payment): string | undefined {
   if (d?.type === "lightning") return d.htlcDetails.preimage;
   if (d?.type === "spark") return d.htlcDetails?.preimage;
   return undefined;
+}
+
+function sameRoute(r: CrossChainRoutePair, t: PayoutTarget): boolean {
+  const chain = t.chain.trim().toLowerCase();
+  return r.asset.toLowerCase() === t.asset.trim().toLowerCase() && (r.chain.toLowerCase() === chain || r.chainId === t.chain.trim());
+}
+
+/** Status of the cross-chain leg, if this payment had one. */
+function payoutOf(payment: Payment): PayoutUpdate | undefined {
+  const d = payment.details;
+  const info = d && "conversionInfo" in d ? d.conversionInfo : undefined;
+  if (!info || info.type === "amm") return undefined;
+  return {
+    status: info.status,
+    txHash: info.type === "orchestra" ? info.externalTxHash : undefined,
+    delivered: info.deliveredAmount === undefined ? undefined : Number(info.deliveredAmount) / 10 ** info.assetDecimals,
+  };
 }

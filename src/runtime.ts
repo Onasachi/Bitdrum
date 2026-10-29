@@ -131,6 +131,7 @@ export async function createRuntime(config: AppConfig): Promise<Runtime> {
     wallet: () => session.get(),
     approvalMode: config.approvalMode,
     quoteTtlSecs: config.quoteTtlSecs,
+    partnerFeePct: config.partnerFeePct,
     codes: new ApprovalCodes(config.approvalTtlSecs),
     channels,
     passkey: passkeys

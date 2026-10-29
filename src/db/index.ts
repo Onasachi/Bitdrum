@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import type { DestinationType } from "../wallet/types.js";
+import type { DestinationType, PayoutStatus } from "../wallet/types.js";
 
 export type Currency = "sats" | "usd";
 export type QuoteStatus = "open" | "used" | "expired";
@@ -17,10 +17,23 @@ export interface PayeeRow {
   destination: string;
   dest_type: DestinationType;
   note: string | null;
+  /** Cross-chain payees: where the stablecoin lands. */
+  payout_chain: string | null;
+  payout_asset: string | null;
   created_at: number;
 }
 
-export interface QuoteRow {
+/** Cross-chain payout estimate, in the destination asset's units. */
+export interface QuotePayout {
+  payout_chain: string | null;
+  payout_asset: string | null;
+  payout_provider: string | null;
+  payout_estimated_out: number | null;
+  payout_service_fee: number | null;
+  payout_fee_asset: string | null;
+}
+
+export interface QuoteRow extends QuotePayout {
   id: string;
   payee_id: string | null;
   destination: string;
@@ -45,6 +58,9 @@ export interface PaymentRow {
   preimage: string | null;
   fee_sats: number | null;
   error: string | null;
+  payout_status: PayoutStatus | null;
+  payout_tx_hash: string | null;
+  payout_delivered: number | null;
   created_at: number;
   sent_at: number | null;
 }
@@ -64,6 +80,8 @@ CREATE TABLE IF NOT EXISTS payees (
   destination TEXT NOT NULL,
   dest_type   TEXT NOT NULL,
   note        TEXT,
+  payout_chain TEXT,
+  payout_asset TEXT,
   created_at  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS quotes (
@@ -77,6 +95,12 @@ CREATE TABLE IF NOT EXISTS quotes (
   fee_sats     INTEGER NOT NULL,
   btc_usd_rate REAL,
   memo         TEXT,
+  payout_chain         TEXT,
+  payout_asset         TEXT,
+  payout_provider      TEXT,
+  payout_estimated_out REAL,
+  payout_service_fee   REAL,
+  payout_fee_asset     TEXT,
   created_at   INTEGER NOT NULL,
   expires_at   INTEGER NOT NULL,
   status       TEXT NOT NULL
@@ -90,6 +114,9 @@ CREATE TABLE IF NOT EXISTS payments (
   preimage          TEXT,
   fee_sats          INTEGER,
   error             TEXT,
+  payout_status     TEXT,
+  payout_tx_hash    TEXT,
+  payout_delivered  REAL,
   created_at        INTEGER NOT NULL,
   sent_at           INTEGER
 );
@@ -134,7 +161,7 @@ export class Store {
 
   insertPayee(p: PayeeRow): void {
     this.db
-      .prepare("INSERT INTO payees (id, name, destination, dest_type, note, created_at) VALUES (@id, @name, @destination, @dest_type, @note, @created_at)")
+      .prepare("INSERT INTO payees (id, name, destination, dest_type, note, payout_chain, payout_asset, created_at) VALUES (@id, @name, @destination, @dest_type, @note, @payout_chain, @payout_asset, @created_at)")
       .run(p);
   }
 
@@ -164,8 +191,10 @@ export class Store {
   insertQuote(q: QuoteRow): void {
     this.db
       .prepare(
-        `INSERT INTO quotes (id, payee_id, destination, dest_type, amount_sats, amount_usd, currency, fee_sats, btc_usd_rate, memo, created_at, expires_at, status)
-         VALUES (@id, @payee_id, @destination, @dest_type, @amount_sats, @amount_usd, @currency, @fee_sats, @btc_usd_rate, @memo, @created_at, @expires_at, @status)`,
+        `INSERT INTO quotes (id, payee_id, destination, dest_type, amount_sats, amount_usd, currency, fee_sats, btc_usd_rate, memo,
+           payout_chain, payout_asset, payout_provider, payout_estimated_out, payout_service_fee, payout_fee_asset, created_at, expires_at, status)
+         VALUES (@id, @payee_id, @destination, @dest_type, @amount_sats, @amount_usd, @currency, @fee_sats, @btc_usd_rate, @memo,
+           @payout_chain, @payout_asset, @payout_provider, @payout_estimated_out, @payout_service_fee, @payout_fee_asset, @created_at, @expires_at, @status)`,
       )
       .run(q);
   }
@@ -207,15 +236,8 @@ export class Store {
     this.db.prepare(`UPDATE payments SET ${set} WHERE id = @id`).run({ ...fields, id });
   }
 
-  updatePaymentByWalletId(walletPaymentId: string, fields: Pick<PaymentRow, "status"> & Partial<Pick<PaymentRow, "preimage" | "fee_sats">>): number {
-    const row = this.db.prepare("SELECT id, status FROM payments WHERE wallet_payment_id = ?").get(walletPaymentId) as
-      | { id: string; status: PaymentStatus }
-      | undefined;
-    // A terminal status from the SDK is authoritative; never downgrade a sent payment.
-    if (!row || row.status === "sent") return 0;
-    const clean = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
-    this.updatePayment(row.id, clean);
-    return 1;
+  getPaymentByWalletId(walletPaymentId: string): PaymentRow | undefined {
+    return this.db.prepare("SELECT * FROM payments WHERE wallet_payment_id = ?").get(walletPaymentId) as PaymentRow | undefined;
   }
 
   listPayments(limit: number, since?: number): Array<PaymentRow & { quote: QuoteRow; payee_name: string | null }> {

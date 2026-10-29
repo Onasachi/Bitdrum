@@ -24,6 +24,11 @@ export interface AppConfig {
   desktopNotify: boolean;
   quoteTtlSecs: number;
   approvalTtlSecs: number;
+  /**
+   * Our fee on cross-chain payouts, in percent. Breez charges it per the
+   * partner portal setting; this value is only used to label quotes and receipts.
+   */
+  partnerFeePct: number;
 }
 
 function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], fallback: T): T {
@@ -63,5 +68,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     desktopNotify: env.LIGHTPAY_DESKTOP_NOTIFY !== "0" && process.platform === "darwin",
     quoteTtlSecs: positiveInt("LIGHTPAY_QUOTE_TTL_SECS", env.LIGHTPAY_QUOTE_TTL_SECS, 300),
     approvalTtlSecs: positiveInt("LIGHTPAY_APPROVAL_TTL_SECS", env.LIGHTPAY_APPROVAL_TTL_SECS, 600),
+    partnerFeePct: env.LIGHTPAY_PARTNER_FEE_PCT ? Number(env.LIGHTPAY_PARTNER_FEE_PCT) : 0.5,
   };
 }
