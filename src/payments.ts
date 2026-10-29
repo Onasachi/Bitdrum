@@ -64,7 +64,8 @@ export interface LimitsInput {
 type Method = "passkey" | "elicitation" | "code";
 
 export class PaymentService {
-  private pendingLimits = new Map<string, LimitsRow>();
+  /** Actions waiting for a confirmation code (code approval mode only). */
+  private pendingActions = new Map<string, (approvedBy: string) => Promise<Record<string, unknown>> | Record<string, unknown>>();
 
   constructor(private readonly deps: ServiceDeps) {}
 
@@ -218,9 +219,32 @@ export class PaymentService {
     };
   }
 
-  async setStableBalance(enabled: boolean) {
+  async setStableBalance(enabled: boolean, ctx: RequestContext = {}) {
     const wallet = await this.deps.wallet();
-    await wallet.setStableBalance(enabled);
+    const bal = await wallet.getBalance();
+    if (!bal.stableBalanceSupported) throw new UserError("USD Stable Balance (USDB) is only available on mainnet.");
+    if (bal.stableBalanceActive === enabled) {
+      return { stable_balance_active: enabled, note: `Already holding ${enabled ? "dollars" : "sats"}.`, balance: await this.balance() };
+    }
+    // Converting moves value between BTC and USDB (with a small swap fee), so the human approves it.
+    return this.approveThen(
+      ctx,
+      {
+        title: enabled ? "Hold your balance in dollars?" : "Switch your balance back to sats?",
+        detail: enabled
+          ? [`Converts ${fmtSats(bal.sats)} to USDB (US dollars on Spark).`, "Payments still go out over Lightning.", "A small conversion fee applies."]
+          : [`Converts ${fmtUsd(bal.stableUsd)} of USDB back to bitcoin.`, "A small conversion fee applies."],
+        action: "Approve with passkey",
+      },
+      "check get_balance",
+      async (approvedBy) => {
+        await wallet.setStableBalance(enabled);
+        return { ...(await this.stableBalanceResult(enabled)), approved_by: approvedBy };
+      },
+    );
+  }
+
+  private async stableBalanceResult(enabled: boolean) {
     return {
       stable_balance_active: enabled,
       note: enabled
@@ -228,6 +252,61 @@ export class PaymentService {
         : "Your balance is back in sats. Any USDB converts back to bitcoin.",
       balance: await this.balance(),
     };
+  }
+
+  // ---- on-chain deposits ----
+
+  async deposits() {
+    const wallet = await this.deps.wallet();
+    const list = await wallet.listDeposits();
+    return {
+      deposits: await Promise.all(
+        list.map(async (d) => {
+          const quote = d.mature ? await wallet.quoteDepositClaim(d.txid, d.vout).catch(() => null) : null;
+          return {
+            txid: d.txid,
+            vout: d.vout,
+            amount_sats: d.amountSats,
+            ready_to_claim: d.mature,
+            claim_fee_sats: quote?.feeSats ?? null,
+            you_receive_sats: quote?.creditSats ?? null,
+            why_not_claimed: d.problem ?? (d.mature ? null : "waiting for confirmations"),
+          };
+        }),
+      ),
+      note:
+        list.length === 0
+          ? "No on-chain deposits are waiting. Lightning and Spark payments land directly in the balance."
+          : "Deposits whose network fee is above the automatic limit wait here. Claim one with claim_deposit (the human approves the fee).",
+    };
+  }
+
+  async claimDeposit(txid: string, vout: number, ctx: RequestContext = {}) {
+    const wallet = await this.deps.wallet();
+    const q = await wallet.quoteDepositClaim(txid, vout);
+    if (q.confirmations < q.confirmationsRequired) {
+      throw new UserError(`This deposit has ${q.confirmations} of ${q.confirmationsRequired} confirmations. Try again after it confirms.`);
+    }
+    if (q.creditSats <= 0) throw new UserError(`Claiming costs ${fmtSats(q.feeSats)}, more than the deposit (${fmtSats(q.amountSats)}).`);
+    return this.approveThen(
+      ctx,
+      {
+        title: "Claim on-chain deposit?",
+        detail: [`Deposit: ${fmtSats(q.amountSats)}`, `Network fee: ${fmtSats(q.feeSats)}`, `Added to your balance: ${fmtSats(q.creditSats)}`],
+        action: "Approve with passkey",
+      },
+      "check list_deposits and get_balance",
+      async (approvedBy) => {
+        const outcome = await wallet.claimDeposit(txid, vout, q.feeSats);
+        return {
+          status: outcome === "settled" ? "claimed" : outcome,
+          approved_by: approvedBy,
+          credited_sats: q.creditSats,
+          fee_sats: q.feeSats,
+          note: outcome === "settled" ? "The deposit is in the balance." : "The claim was submitted; it lands in the balance shortly.",
+        };
+      },
+    );
   }
 
   // ---- quotes & payments ----
@@ -487,49 +566,71 @@ export class PaymentService {
       return { status: "applied", limits: this.limitsView(next) };
     }
 
-    const summary = `Change spending limits\n${limitsDiff(current, next).join("\n")}`;
+    return this.approveThen(
+      ctx,
+      { title: "Raise spending limits?", detail: limitsDiff(current, next), action: "Approve with passkey" },
+      "check get_limits",
+      (approvedBy) => {
+        this.deps.store.setLimits(next);
+        return { status: "applied", approved_by: approvedBy, limits: this.limitsView(next) };
+      },
+    );
+  }
+
+  /** Kept for clients that learned the old tool; same as confirm_action. */
+  confirmLimits(changeId: string, code: string) {
+    return this.confirmAction(changeId, code);
+  }
+
+  /** Runs a pending action once the human's confirmation code checks out. */
+  async confirmAction(actionId: string, code: string) {
+    const run = this.pendingActions.get(actionId);
+    if (!run) throw new UserError(`No pending action ${actionId}. It may have expired; ask again.`);
+    try {
+      this.deps.codes.verify(actionId, code);
+    } finally {
+      if (!this.deps.codes.has(actionId)) this.pendingActions.delete(actionId);
+    }
+    return run("code");
+  }
+
+  /**
+   * Runs `apply` only after the human approves: passkey (waits briefly, then
+   * finishes in the background), an MCP approval dialog, or a one-time code
+   * confirmed with confirm_action.
+   */
+  private async approveThen(
+    ctx: RequestContext,
+    prompt: Prompt,
+    followUp: string,
+    apply: (approvedBy: string) => Promise<Record<string, unknown>> | Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
     const method = await this.pickMethod(ctx);
     if (method === "passkey") {
-      const approval = this.deps
-        .passkey!.approve({ title: "Raise spending limits?", detail: limitsDiff(current, next), action: "Approve with passkey" })
-        .then(() => {
-          this.deps.store.setLimits(next);
-          return { status: "applied", approved_by: "passkey", limits: this.limitsView(next) };
-        });
+      const approval = this.deps.passkey!.approve(prompt).then(() => apply("passkey"));
       const inline = await raceTimeout(approval, this.deps.passkeyInlineWaitMs ?? PASSKEY_INLINE_WAIT_MS);
       if (inline.done) return inline.value;
-      approval.catch((err) => this.deps.log?.(`limit change not applied: ${errorMessage(err)}`));
+      approval.catch((err) => this.deps.log?.(`"${prompt.title}" not applied: ${errorMessage(err)}`));
       return {
         status: "awaiting_confirmation",
-        message: `Raising limits needs the human's passkey. Give them this link: ${this.deps.passkey!.url}. The change applies once they approve; check get_limits.`,
+        message: `This needs the human's passkey. Give them this link to approve with Face ID / Touch ID: ${this.deps.passkey!.url} It takes effect once they approve; then ${followUp}.`,
       };
     }
+    const summary = [prompt.title, ...(prompt.detail ?? [])].join("\n");
     if (method === "elicitation") {
-      if ((await ctx.elicit!(`Approve this change?\n\n${summary}`)) !== "accept") throw new UserError("The human declined the limit change.");
-      this.deps.store.setLimits(next);
-      return { status: "applied", approved_by: "elicitation", limits: this.limitsView(next) };
+      if ((await ctx.elicit!(`Approve this?\n\n${summary}`)) !== "accept") throw new UserError("The human declined. Nothing changed.");
+      return apply("elicitation");
     }
-    const changeId = `lc_${shortId()}`;
-    this.pendingLimits.set(changeId, next);
-    const code = this.deps.codes.issue(changeId);
+    const actionId = `act_${shortId()}`;
+    this.pendingActions.set(actionId, apply);
+    const code = this.deps.codes.issue(actionId);
     const delivered = await deliverCode(this.deps.channels, `Bitdrum code: ${code}`, `${summary}\n\nConfirmation code: ${code}`);
     return {
       status: "awaiting_confirmation",
-      change_id: changeId,
-      message: `Raising limits needs the human's approval. A code was sent via ${delivered.join(", ") || "the server log"}; call confirm_limits with it.`,
+      action_id: actionId,
+      change_id: actionId,
+      message: `This needs the human's approval. A code was sent via ${delivered.join(", ") || "the server log"}; call confirm_action with it.`,
     };
-  }
-
-  confirmLimits(changeId: string, code: string) {
-    const next = this.pendingLimits.get(changeId);
-    if (!next) throw new UserError(`No pending limit change ${changeId}.`);
-    try {
-      this.deps.codes.verify(changeId, code);
-    } finally {
-      if (!this.deps.codes.has(changeId)) this.pendingLimits.delete(changeId);
-    }
-    this.deps.store.setLimits(next);
-    return { status: "applied", approved_by: "code", limits: this.limitsView(next) };
   }
 
   // ---- internals ----

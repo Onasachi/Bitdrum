@@ -95,6 +95,26 @@ export interface WalletPaymentUpdate {
 
 export type FundingMethod = "lightning" | "onchain" | "spark";
 
+/** An on-chain deposit the wallet hasn't claimed into its balance yet. */
+export interface PendingDeposit {
+  txid: string;
+  vout: number;
+  amountSats: number;
+  /** Enough confirmations to claim. */
+  mature: boolean;
+  /** Why automatic claiming didn't happen, in plain words. */
+  problem?: string;
+}
+
+export interface DepositClaimQuote {
+  amountSats: number;
+  feeSats: number;
+  /** What lands in the balance after the fee. */
+  creditSats: number;
+  confirmations: number;
+  confirmationsRequired: number;
+}
+
 export interface FundingRequest {
   method: FundingMethod;
   /** Invoice, address or Spark address the payer should send to. */
@@ -121,6 +141,10 @@ export interface WalletProvider {
   send(prepared: PreparedSend, idempotencyKey: string): Promise<SentPayment>;
   receive(method: FundingMethod, amountSats?: number, description?: string): Promise<FundingRequest>;
   setStableBalance(enabled: boolean): Promise<void>;
+  listDeposits(): Promise<PendingDeposit[]>;
+  quoteDepositClaim(txid: string, vout: number): Promise<DepositClaimQuote>;
+  /** Claims paying at most `maxFeeSats`. Returns whether it settled or was only submitted. */
+  claimDeposit(txid: string, vout: number, maxFeeSats: number): Promise<"settled" | "submitted" | "deferred">;
   onPaymentUpdate(listener: (update: WalletPaymentUpdate) => void): void;
   close(): Promise<void>;
 }

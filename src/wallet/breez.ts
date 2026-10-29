@@ -17,7 +17,9 @@ import { classifyDestination } from "../destinations.js";
 import { UserError } from "../errors.js";
 import type {
   Balance,
+  DepositClaimQuote,
   FundingMethod,
+  PendingDeposit,
   FundingRequest,
   ParsedDestination,
   PayoutRoute,
@@ -290,6 +292,33 @@ export class BreezWallet implements WalletProvider {
     });
   }
 
+  async listDeposits(): Promise<PendingDeposit[]> {
+    const { deposits } = await this.sdk.listUnclaimedDeposits({});
+    return deposits.map((d) => ({
+      txid: d.txid,
+      vout: d.vout,
+      amountSats: d.amountSats,
+      mature: d.isMature,
+      problem: describeClaimError(d.claimError),
+    }));
+  }
+
+  async quoteDepositClaim(txid: string, vout: number): Promise<DepositClaimQuote> {
+    const q = await this.sdk.fetchClaimDepositQuote({ txid, vout });
+    return {
+      amountSats: q.amountSats,
+      feeSats: q.mature.feeSats,
+      creditSats: q.mature.creditAmountSats,
+      confirmations: q.confirmations,
+      confirmationsRequired: q.mature.confirmationsRequired,
+    };
+  }
+
+  async claimDeposit(txid: string, vout: number, maxFeeSats: number): Promise<"settled" | "submitted" | "deferred"> {
+    const { outcome } = await this.sdk.claimDeposit({ txid, vout, maxFee: { onchain: { type: "fixed", amount: maxFeeSats } } });
+    return outcome.type;
+  }
+
   async close(): Promise<void> {
     await this.sdk.disconnect();
   }
@@ -327,6 +356,22 @@ function preimageOf(payment: Payment): string | undefined {
   if (d?.type === "spark") return d.htlcDetails?.preimage;
   return undefined;
 }
+
+function describeClaimError(e: PendingDepositError): string | undefined {
+  if (!e) return undefined;
+  switch (e.type) {
+    case "maxDepositClaimFeeExceeded":
+      return `claiming needs a ${e.requiredFeeSats}-sat fee, above the automatic limit${e.maxFeeSats !== undefined ? ` of ${e.maxFeeSats} sats` : ""}`;
+    case "depositTooSmall":
+      return "the deposit is too small to claim (fees would exceed it)";
+    case "missingUtxo":
+      return "the deposit transaction can't be found on-chain yet";
+    case "generic":
+      return e.message;
+  }
+}
+
+type PendingDepositError = Awaited<ReturnType<BreezSdk["listUnclaimedDeposits"]>>["deposits"][number]["claimError"];
 
 function sameRoute(r: CrossChainRoutePair, t: PayoutTarget): boolean {
   const chain = t.chain.trim().toLowerCase();

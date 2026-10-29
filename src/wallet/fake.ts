@@ -6,8 +6,10 @@ import type {
   Balance,
   FundingMethod,
   FundingRequest,
+  DepositClaimQuote,
   ParsedDestination,
   PayoutRoute,
+  PendingDeposit,
   PayoutTarget,
   PreparedSend,
   SentPayment,
@@ -50,6 +52,9 @@ export class FakeWallet implements WalletProvider {
   rate: number;
   feeSats: number;
   readonly sent: Array<{ destination: string; amountSats: number; idempotencyKey: string }> = [];
+  /** On-chain deposits waiting to be claimed; tests add to this. */
+  deposits: PendingDeposit[] = [];
+  depositClaimFee = 500;
   private readonly byKey = new Map<string, SentPayment>();
   private listeners: Array<(u: WalletPaymentUpdate) => void> = [];
 
@@ -154,6 +159,25 @@ export class FakeWallet implements WalletProvider {
       this.stableUsd = 0;
     }
     this.stableActive = enabled;
+  }
+
+  async listDeposits(): Promise<PendingDeposit[]> {
+    return [...this.deposits];
+  }
+
+  async quoteDepositClaim(txid: string, vout: number): Promise<DepositClaimQuote> {
+    const d = this.deposits.find((x) => x.txid === txid && x.vout === vout);
+    if (!d) throw new UserError(`No unclaimed deposit ${txid}:${vout}.`);
+    return { amountSats: d.amountSats, feeSats: this.depositClaimFee, creditSats: d.amountSats - this.depositClaimFee, confirmations: 3, confirmationsRequired: 3 };
+  }
+
+  async claimDeposit(txid: string, vout: number, maxFeeSats: number): Promise<"settled" | "submitted" | "deferred"> {
+    const d = this.deposits.find((x) => x.txid === txid && x.vout === vout);
+    if (!d) throw new UserError(`No unclaimed deposit ${txid}:${vout}.`);
+    if (this.depositClaimFee > maxFeeSats) throw new UserError(`claim fee ${this.depositClaimFee} exceeds ${maxFeeSats}`);
+    this.deposits = this.deposits.filter((x) => x !== d);
+    this.sats += d.amountSats - this.depositClaimFee;
+    return "settled";
   }
 
   onPaymentUpdate(listener: (u: WalletPaymentUpdate) => void): void {

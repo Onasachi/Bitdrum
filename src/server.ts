@@ -115,13 +115,28 @@ export function createServer(rt: Runtime): McpServer {
 
   tool(
     "set_stable_balance",
-    "Hold the balance in dollars (USD Stable Balance, USDB on Spark) or switch back to sats. Payments still settle over Lightning. Mainnet only.",
+    "Hold the balance in dollars (USD Stable Balance, USDB on Spark) or switch back to sats. The human approves the conversion. Payments still settle over Lightning. Mainnet only.",
     { enabled: z.boolean() },
-    (a) => s.setStableBalance(a.enabled),
+    (a) => s.setStableBalance(a.enabled, ctx()),
   );
 
   const chain = z.string().optional().describe("Stablecoin addresses only: destination chain, e.g. base, ethereum, solana, tron");
   const asset = z.string().optional().describe("Stablecoin addresses only: USDC or USDT");
+
+  tool(
+    "list_deposits",
+    "On-chain deposits waiting to be claimed into the balance (e.g. when the network fee was above the automatic limit), with the claim fee.",
+    {},
+    () => s.deposits(),
+    { readOnlyHint: true },
+  );
+
+  tool(
+    "claim_deposit",
+    "Claim a waiting on-chain deposit into the balance, paying the quoted network fee. The human approves the fee.",
+    { txid: z.string().regex(/^[0-9a-f]{64}$/i, "a transaction id"), vout: z.number().int().nonnegative() },
+    (a) => s.claimDeposit(a.txid, a.vout, ctx()),
+  );
 
   tool(
     "add_payee",
@@ -206,8 +221,15 @@ export function createServer(rt: Runtime): McpServer {
   );
 
   tool(
+    "confirm_action",
+    `Code approval mode only: apply a pending action (limit increase, Stable Balance switch, deposit claim) with the code the human gave you. ${SAFETY}`,
+    { action_id: z.string(), confirmation_code: z.string().regex(/^\s*\d{6}\s*$/, "a 6-digit code") },
+    (a) => s.confirmAction(a.action_id, a.confirmation_code),
+  );
+
+  tool(
     "confirm_limits",
-    `Apply a pending limit increase with the code the human gave you. ${SAFETY}`,
+    `Same as confirm_action, for a pending limit increase. ${SAFETY}`,
     { change_id: z.string(), confirmation_code: z.string().regex(/^\s*\d{6}\s*$/, "a 6-digit code") },
     (a) => s.confirmLimits(a.change_id, a.confirmation_code),
   );

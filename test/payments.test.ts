@@ -145,7 +145,10 @@ describe("payments with confirmation codes", () => {
   });
 
   it("pays from the USD Stable Balance by converting back to sats", async () => {
-    await t.service.setStableBalance(true);
+    const pending = await t.service.setStableBalance(true);
+    expect(pending).toMatchObject({ status: "awaiting_confirmation" });
+    expect((await t.service.balance()).stable_balance_active).toBe(false);
+    await t.service.confirmAction(pending.action_id as string, t.channel.last!);
     expect((await t.service.balance()).stable_balance_usd).toBe(300);
     const q = await t.service.quote({ destination: AMAKA, amount: 3, currency: "usd" });
     const p = await t.service.pay(q.quote_id);
@@ -160,7 +163,7 @@ describe("policy and limits", () => {
     // Raising the threshold is a loosening, so it needs the human's code first.
     const change = await t.service.setLimits({ require_confirm_above: 2_000, currency: "sats" });
     expect(change).toMatchObject({ status: "awaiting_confirmation" });
-    t.service.confirmLimits((change as { change_id: string }).change_id, t.channel.last!);
+    await t.service.confirmLimits((change as { change_id: string }).change_id, t.channel.last!);
 
     await t.service.addPayee("Amaka", AMAKA);
     const small = await t.service.pay((await t.service.quote({ payee: "Amaka", amount: 1_500, currency: "sats" })).quote_id);
@@ -179,7 +182,7 @@ describe("policy and limits", () => {
     const pending = await t.service.setLimits({ per_tx: 100_000, currency: "sats" });
     expect(pending).toMatchObject({ status: "awaiting_confirmation" });
     expect(t.service.getLimits().per_tx_sats).toBe(10_000);
-    expect(() => t.service.confirmLimits((pending as { change_id: string }).change_id, "999999x")).toThrow(UserError);
+    await expect(t.service.confirmLimits((pending as { change_id: string }).change_id, "999999x")).rejects.toThrow(UserError);
   });
 });
 
@@ -276,5 +279,28 @@ describe("config", () => {
     expect(config.network).toBe("mainnet");
     expect(config.dataDir).toBe("/var/data/mainnet");
     expect(config.approvalMode).toBe("passkey");
+  });
+});
+
+describe("on-chain deposits", () => {
+  it("lists a stuck deposit and claims it only after approval", async () => {
+    const t = setup({ balance: 0 });
+    const txid = "ab".repeat(32);
+    t.wallet.deposits.push({ txid, vout: 0, amountSats: 20_000, mature: true, problem: "claiming needs a 500-sat fee, above the automatic limit" });
+    const listed = await t.service.deposits();
+    expect(listed.deposits[0]).toMatchObject({ amount_sats: 20_000, claim_fee_sats: 500, you_receive_sats: 19_500, ready_to_claim: true });
+
+    const pending = await t.service.claimDeposit(txid, 0);
+    expect(pending).toMatchObject({ status: "awaiting_confirmation" });
+    expect(t.wallet.sats).toBe(0);
+    expect(await t.service.confirmAction(pending.action_id as string, t.channel.last!)).toMatchObject({ status: "claimed", credited_sats: 19_500 });
+    expect(t.wallet.sats).toBe(19_500);
+    expect((await t.service.deposits()).deposits).toHaveLength(0);
+  });
+
+  it("refuses a claim whose fee is larger than the deposit", async () => {
+    const t = setup();
+    t.wallet.deposits.push({ txid: "cd".repeat(32), vout: 1, amountSats: 300, mature: true });
+    await expect(t.service.claimDeposit("cd".repeat(32), 1)).rejects.toThrow(/more than the deposit/);
   });
 });
