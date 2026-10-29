@@ -57,6 +57,8 @@ async function serveRemote(config: AppConfig): Promise<void> {
     ownerSecret: secret,
     maxActive: Number(process.env.BITDRUM_MAX_ACTIVE_WALLETS ?? 20),
     idleMs: Number(process.env.BITDRUM_IDLE_MINUTES ?? 20) * 60_000,
+    // An explicit public URL (a custom domain) is canonical; send the platform address there.
+    canonicalRedirect: Boolean(process.env.BITDRUM_PUBLIC_URL),
   });
   log(`hosted mode ready (${config.network}, passkey domain: ${new URL(origin).hostname}, ${hub.stats.users} users)`);
   const shutdown = async () => {

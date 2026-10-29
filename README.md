@@ -73,7 +73,7 @@ The OAuth server follows the MCP authorization spec: protected resource metadata
 | Disk | mount path `/var/data`, 1 GB |
 | Env | `BITDRUM_HOME=/var/data`, `BITDRUM_NETWORK`, `BREEZ_API_KEY`; optional `BITDRUM_SECRET` for a single owner wallet |
 
-Render provides `RENDER_EXTERNAL_URL` and `PORT`; elsewhere set `BITDRUM_PUBLIC_URL` (must be https). Memory is about 90 MB plus 5–10 MB per open wallet; `BITDRUM_MAX_ACTIVE_WALLETS` (default 20) and `BITDRUM_IDLE_MINUTES` (default 20) bound it.
+Render provides `RENDER_EXTERNAL_URL` and `PORT`; elsewhere set `BITDRUM_PUBLIC_URL` (must be https). With a custom domain, set `BITDRUM_PUBLIC_URL=https://your.domain`: requests to any other host (like the `*.onrender.com` address) are then redirected there, so every passkey uses one domain. Memory is about 90 MB plus 5–10 MB per open wallet; `BITDRUM_MAX_ACTIVE_WALLETS` (default 20) and `BITDRUM_IDLE_MINUTES` (default 20) bound it.
 
 **Personal links** (`/mcp/<token>`, for clients without OAuth) contain a secret token that identifies the user. Treat them like a password; signing in again replaces them. The global `/mcp` URL is safe to share publicly.
 

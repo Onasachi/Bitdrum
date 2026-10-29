@@ -23,6 +23,11 @@ export interface HttpOptions {
   ownerSecret?: string;
   maxActive: number;
   idleMs: number;
+  /**
+   * Redirect requests for any other host (e.g. the *.onrender.com address)
+   * to `origin`, so every passkey and link uses one domain.
+   */
+  canonicalRedirect?: boolean;
 }
 
 /**
@@ -35,6 +40,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
   const hub = new Hub(config, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs });
   const sessions = new Map<string, { transport: StreamableHTTPServerTransport; userId: string }>();
   const mcpUrl = (token: string) => `${opts.origin}/mcp/${token}`;
+  const canonicalHost = new URL(opts.origin).host;
   const hits = new Map<string, number[]>();
 
   const userFor = (token: string): string | undefined => {
@@ -92,6 +98,11 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
 
     if (p === "/healthz") {
       res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
+      return;
+    }
+    if (opts.canonicalRedirect && req.headers.host && req.headers.host !== canonicalHost) {
+      // 308 keeps the method and body, so MCP and OAuth POSTs follow it too.
+      res.writeHead(308, { Location: `${opts.origin}${req.url ?? "/"}` }).end();
       return;
     }
     if (await oauth.handle(req, res)) return;
