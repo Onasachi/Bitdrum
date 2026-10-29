@@ -54,6 +54,31 @@ export function loadEnvFiles(): void {
   applyLegacyEnv();
 }
 
+const KNOWN_SETTINGS = [
+  "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
+  "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES",
+];
+
+/**
+ * Refuses to start on a misspelled setting (e.g. BITDRUM__HOME). Ignoring it
+ * would silently fall back to defaults: the test network and an unpersisted
+ * data directory.
+ */
+export function checkEnvNames(env: NodeJS.ProcessEnv = process.env): void {
+  const unknown = Object.keys(env).filter(
+    (k) => /^(BITDRUM|LIGHTPAY)_/.test(k) && !KNOWN_SETTINGS.includes(k.replace(/^(BITDRUM|LIGHTPAY)_/, "")),
+  );
+  if (unknown.length === 0) return;
+  const hint = (k: string) => {
+    const guess = `BITDRUM_${k.replace(/^(BITDRUM|LIGHTPAY)_+/, "").replace(/_+/g, "_")}`;
+    return KNOWN_SETTINGS.includes(guess.slice("BITDRUM_".length)) ? `${k} (did you mean ${guess}?)` : k;
+  };
+  throw new Error(
+    `Unknown setting${unknown.length > 1 ? "s" : ""}: ${unknown.map(hint).join(", ")}. ` +
+      `Valid names: ${KNOWN_SETTINGS.map((n) => `BITDRUM_${n}`).join(", ")}.`,
+  );
+}
+
 /** Bitdrum was called LightPay: LIGHTPAY_* variables still work when the BITDRUM_* one isn't set. */
 export function applyLegacyEnv(env: NodeJS.ProcessEnv = process.env): void {
   for (const [key, value] of Object.entries(env)) {

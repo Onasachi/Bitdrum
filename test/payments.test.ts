@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { ApprovalCodes, type CodeChannel } from "../src/approvals.js";
-import { applyLegacyEnv, loadConfig, type ApprovalMode } from "../src/config.js";
+import { applyLegacyEnv, checkEnvNames, loadConfig, type ApprovalMode } from "../src/config.js";
 import { Store } from "../src/db/index.js";
 import { classifyDestination, bolt11AmountSats } from "../src/destinations.js";
 import { UserError } from "../src/errors.js";
@@ -272,6 +272,12 @@ describe("encrypted seed", () => {
 });
 
 describe("config", () => {
+  it("refuses misspelled settings instead of silently using defaults", () => {
+    expect(() => checkEnvNames({ BITDRUM__HOME: "/var/data", BITDRUM_NETWORK: "mainnet" })).toThrow(/BITDRUM__HOME \(did you mean BITDRUM_HOME\?\)/);
+    expect(() => checkEnvNames({ BITDRUM_NETWRK: "mainnet" })).toThrow(/Unknown setting: BITDRUM_NETWRK/);
+    expect(() => checkEnvNames({ BITDRUM_HOME: "/var/data", LIGHTPAY_SECRET: "x", BREEZ_API_KEY: "k", PORT: "1" })).not.toThrow();
+  });
+
   it("still reads the pre-rename LIGHTPAY_* variables, with BITDRUM_* taking precedence", () => {
     const env: NodeJS.ProcessEnv = { LIGHTPAY_NETWORK: "mainnet", LIGHTPAY_HOME: "/var/data", LIGHTPAY_APPROVAL: "code", BITDRUM_APPROVAL: "passkey" };
     applyLegacyEnv(env);

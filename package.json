@@ -12,7 +12,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+ssh://git@bitbucket.org/crackedstudios/rapido.git"
+    "url": "git+ssh://git@bitbucket.org/crackedstudios/bitdrum.git"
   },
   "keywords": [
     "mcp",
@@ -25,9 +25,9 @@
   ],
   "license": "MIT",
   "bugs": {
-    "url": "https://bitbucket.org/crackedstudios/rapido/issues"
+    "url": "https://bitbucket.org/crackedstudios/bitdrum/issues"
   },
-  "homepage": "https://bitbucket.org/crackedstudios/rapido#readme",
+  "homepage": "https://bitbucket.org/crackedstudios/bitdrum#readme",
   "dependencies": {
     "@breeztech/breez-sdk-spark": "^0.27.2",
     "@modelcontextprotocol/sdk": "^1.32.2",

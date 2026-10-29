@@ -3,7 +3,7 @@ import "./stdio-guard.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { loadConfig, loadEnvFiles, type AppConfig } from "./config.js";
+import { checkEnvNames, loadConfig, loadEnvFiles, type AppConfig } from "./config.js";
 import { PasskeyKeys } from "./passkey/index.js";
 import { serveHttp } from "./http.js";
 import { createRuntime, log } from "./runtime.js";
@@ -191,6 +191,7 @@ async function main(): Promise<void> {
   loadEnvFiles();
   const [cmd, ...rest] = process.argv.slice(2);
   if (cmd === "--help" || cmd === "-h" || cmd === "help") return void process.stdout.write(HELP);
+  checkEnvNames();
   const config = loadConfig();
   switch (cmd) {
     case undefined:

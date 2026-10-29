@@ -32,7 +32,7 @@ Claude ──MCP (stdio)──▶ Bitdrum server ──▶ Breez SDK Spark ─�
 Requires Node.js 22+ and a browser with passkey PRF support (Chrome, Safari, Edge; iCloud Keychain, Google Password Manager, 1Password or a FIDO2 key).
 
 ```sh
-git clone git@bitbucket.org:crackedstudios/rapido.git bitdrum && cd bitdrum
+git clone git@bitbucket.org:crackedstudios/bitdrum.git bitdrum && cd bitdrum
 npm install && npm run build
 cp .env.example .env          # add BREEZ_API_KEY for mainnet
 node dist/cli.js setup        # creates your passkey wallet (regtest by default)
