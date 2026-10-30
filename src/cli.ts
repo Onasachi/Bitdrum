@@ -17,14 +17,15 @@ Usage:
   bitdrum-mcp                 Run the MCP server on stdio (what MCP clients launch)
   bitdrum-mcp serve --http    Run as a remote MCP server (claude.ai connectors, Claude mobile)
   bitdrum-mcp setup           Create the wallet with a passkey (opens your browser)
-  bitdrum-mcp setup --mnemonic          Create an encrypted seed-phrase wallet instead (headless)
-  bitdrum-mcp setup --import "<words>"  Import an existing seed phrase (mnemonic mode)
+  bitdrum-mcp setup --mnemonic   Create an encrypted seed-phrase wallet instead (headless)
+  bitdrum-mcp setup --import     Import an existing seed phrase (mnemonic mode; paste it when asked)
   bitdrum-mcp status          Show configuration and wallet location
 
 Environment:
   BITDRUM_NETWORK     regtest (default) | mainnet
   BREEZ_API_KEY        Breez API key (required on mainnet; also read from Breez_SDK)
-  BITDRUM_KEYS        passkey (default) | mnemonic
+  BITDRUM_KEYS        passkey (default) | mnemonic (only where no AI agent can read this
+                      machine's files or this server's environment)
   BITDRUM_PASSPHRASE  Encrypts the seed file (mnemonic mode only)
   BITDRUM_APPROVAL    auto (default) | passkey | elicit | code
   BITDRUM_WALLET      breez (default) | fake (offline demo, no real money)
@@ -70,7 +71,17 @@ async function serveRemote(config: AppConfig): Promise<void> {
   process.on("SIGTERM", shutdown);
 }
 
+/**
+ * The seed file and BITDRUM_PASSPHRASE sit where the server can read them, so
+ * anything that can read this machine's files and the server's environment
+ * (an agent like Claude Code on the same machine) can decrypt the wallet.
+ */
+const MNEMONIC_WARNING =
+  "Mnemonic mode: anything that can read the data directory and this server's environment (BITDRUM_PASSPHRASE) can take this wallet. " +
+  "Don't use it where your AI agent can read files or run commands on this machine; use passkey mode there.";
+
 async function serve(config: AppConfig): Promise<void> {
+  if (config.walletBackend === "breez" && config.keyMode === "mnemonic") log(MNEMONIC_WARNING);
   const rt = await createRuntime(config);
   const server = createServer(rt);
   await server.connect(new StdioServerTransport());
@@ -100,13 +111,22 @@ async function setup(config: AppConfig, args: string[]): Promise<void> {
 
   let seed;
   if (mnemonicMode) {
+    out(MNEMONIC_WARNING);
+    out();
     if (importIdx >= 0) {
-      const words = args[importIdx + 1];
-      if (!words) throw new Error('--import needs the seed phrase in quotes: --import "word1 word2 ..."');
+      let words = args[importIdx + 1];
+      if (words && !words.startsWith("--")) {
+        out("Note: a seed phrase typed on the command line can end up in your shell history. Next time, run --import and paste it when asked.");
+      } else {
+        words = await readHidden("Seed phrase (hidden): ");
+      }
+      if (!words) throw new Error("No seed phrase given.");
       importSeed(config.dataDir, config.passphrase, words);
       out("Imported your seed phrase (encrypted with BITDRUM_PASSPHRASE).");
       seed = { type: "mnemonic" as const, mnemonic: words.trim().toLowerCase().split(/\s+/).join(" ") };
     } else {
+      // The words are shown once; keep them out of logs and out of an agent's tool output.
+      if (!process.stdout.isTTY) throw new Error("Run `setup --mnemonic` in a terminal: it shows your 12 words once, and they shouldn't land in a log or an agent's output.");
       const mnemonic = createSeed(config.dataDir, config.passphrase);
       out("Wallet created. Write down these 12 words: they are the only backup of your funds.");
       out();
@@ -149,6 +169,39 @@ async function setup(config: AppConfig, args: string[]): Promise<void> {
   }
   out();
   printClientConfig(config, out);
+}
+
+/** Reads a line without echoing it (or all of stdin, when it's piped). */
+async function readHidden(prompt: string): Promise<string> {
+  const stdin = process.stdin;
+  if (!stdin.isTTY) {
+    let data = "";
+    for await (const chunk of stdin) data += String(chunk);
+    return data.trim();
+  }
+  process.stdout.write(prompt);
+  stdin.setRawMode(true);
+  stdin.setEncoding("utf8");
+  stdin.resume();
+  return new Promise((resolve, reject) => {
+    let value = "";
+    const finish = (err?: Error) => {
+      stdin.off("data", onData);
+      stdin.setRawMode(false);
+      stdin.pause();
+      process.stdout.write("\n");
+      if (err) reject(err);
+      else resolve(value.trim());
+    };
+    const onData = (chunk: string) => {
+      for (const c of chunk) {
+        if (c === "\r" || c === "\n") return finish();
+        if (c === "\u0003") return finish(new Error("Cancelled."));
+        value = c === "\u007f" ? value.slice(0, -1) : value + c;
+      }
+    };
+    stdin.on("data", onData);
+  });
 }
 
 function printClientConfig(config: AppConfig, out: (m?: string) => void): void {

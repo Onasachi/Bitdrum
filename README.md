@@ -115,7 +115,7 @@ Passkey page on bitdrum.xyz ◀── you approve with Face ID ─────�
 
 **Sign-in.** One connector URL for everyone, with OAuth following the MCP authorization spec: protected resource metadata (RFC 9728), server metadata (RFC 8414), dynamic client registration (RFC 7591), PKCE S256 only, single-use codes, 24 h access tokens and rotating 90-day refresh tokens, all stored hashed. Signing in from another Claude account reaches the same wallet.
 
-**Custody, honestly.** Keys come from your passkey and are never stored, but on the hosted service the server holds your wallet's keys in memory while it is unlocked, to sign payments. Idle wallets close after 20 minutes. For full self-custody, run Bitdrum yourself (below).
+**Custody, honestly.** Keys come from your passkey and are never stored, but on the hosted service the server holds your wallet's keys in memory while it is unlocked, to sign payments. Idle wallets close after 20 minutes. For full self-custody, run Bitdrum yourself (below), keeping in mind that a local server is only as safe as the machine it shares with your agent.
 
 ## Tools
 
@@ -157,6 +157,8 @@ claude mcp add bitdrum -e BITDRUM_NETWORK=regtest -- node "$PWD/dist/cli.js"
 
 Approvals open in your browser on `http://localhost`. `BITDRUM_WALLET=fake` runs an offline demo wallet with 100,000 fake sats.
 
+**Your agent shares this machine.** An agent that can read files and run commands (Claude Code, or any client with a filesystem tool) can read and change the local database, so on the same machine the spending limits, payee book and audit log are only as strong as your agent's restraint. Passkey mode still keeps the key off disk, and every payment still needs your passkey. **Mnemonic mode doesn't hold up there at all**: the encrypted seed file and `BITDRUM_PASSPHRASE` (in `.env` or the client config) are both readable, so the agent can decrypt the wallet. Use mnemonic mode only on a server your agent can't read, ideally as a separate OS user, and use passkey mode (or the hosted service) next to an agent.
+
 **Networks.** `regtest` is free and needs no API key but supports only Spark and on-chain payments (test coins from the [Lightspark faucet](https://app.lightspark.com/regtest-faucet)). Lightning, Bitcoin USD (Stable Balance) and stablecoin payouts are mainnet only.
 
 ### Hosted (like bitdrum.xyz)
@@ -184,7 +186,7 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `BITDRUM_SECRET` | — | Hosted mode: optional connector secret for a single owner wallet |
 | `BITDRUM_MAX_ACTIVE_WALLETS` | `20` | Hosted mode: wallets open at once |
 | `BITDRUM_IDLE_MINUTES` | `20` | Hosted mode: close a wallet after this long unused |
-| `BITDRUM_KEYS` | `passkey` | `mnemonic` for headless servers: encrypted 12-word seed (AES-256-GCM, scrypt) |
+| `BITDRUM_KEYS` | `passkey` | `mnemonic` for headless servers your agent can't read: encrypted 12-word seed (AES-256-GCM, scrypt) |
 | `BITDRUM_PASSPHRASE` | — | Encrypts the seed in mnemonic mode |
 | `BITDRUM_APPROVAL` | `auto` | `auto` = passkey, else elicitation, else code. Or force `passkey`, `elicit`, `code` |
 | `BITDRUM_PARTNER_FEE_PCT` | `0.5` | Label for the cross-chain fee (see Fees) |
