@@ -199,6 +199,8 @@ A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a
 
 ## Security notes
 
+See [SECURITY.md](SECURITY.md) for the threat model, the October 2026 audit findings and how each was handled, and the known limits.
+
 - A passkey that syncs (iCloud Keychain, Google Password Manager) is also your wallet backup. A hardware key isn't: register a second one, or self-host in mnemonic mode, if you can't risk losing it.
 - Confirmation codes are kept in server memory and sent by macOS notification or ntfy. Only when neither delivers do they fall back to the server log, which an agent on the same machine may be able to read.
 - An approval covers the payment the human saw: if the stored quote changes before sending, the payment fails instead of going out.
