@@ -170,6 +170,7 @@
     try {
       const res = await fetch("/api/next", { headers });
       if (res.status === 403) { render({ title: "Session ended", status: "Open the latest link from Bitdrum.", tone: "err" }); break; }
+      if (!res.ok) { await new Promise((r) => setTimeout(r, 3000)); continue; }
       const job = await res.json();
       if (job.id) { await handle(job); idleShown = false; document.title = "Bitdrum Passkey"; continue; }
       if (!idleShown && !view.querySelector("button") && !view.querySelector(".code-box")) {

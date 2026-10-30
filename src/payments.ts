@@ -694,6 +694,8 @@ export class PaymentService {
       return apply("elicitation");
     }
     const actionId = `act_${shortId()}`;
+    // Actions whose code expired can never run: drop them (audit M7).
+    for (const id of this.pendingActions.keys()) if (!this.deps.codes.has(id)) this.pendingActions.delete(id);
     this.pendingActions.set(actionId, apply);
     const code = this.deps.codes.issue(actionId);
     const delivered = await deliverCode(this.deps.channels, `Bitdrum code: ${code}`, `${summary}\n\nConfirmation code: ${code}`);

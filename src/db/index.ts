@@ -152,6 +152,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 export const now = (): number => Math.floor(Date.now() / 1000);
 
+/** Audit rows kept per wallet. */
+const AUDIT_ROWS = 20_000;
+
 /** Thin repository over SQLite. All timestamps are unix seconds. */
 export class Store {
   readonly db: Database.Database;
@@ -167,6 +170,16 @@ export class Store {
     this.db
       .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
       .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);
+    this.prune();
+  }
+
+  /**
+   * Keeps the database bounded (audit M7): quotes nobody paid go after a
+   * week, and the audit log keeps its newest rows.
+   */
+  prune(): void {
+    this.db.prepare("DELETE FROM quotes WHERE status != 'used' AND created_at < ? AND id NOT IN (SELECT quote_id FROM payments)").run(now() - 7 * 86_400);
+    this.db.prepare("DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?").run(AUDIT_ROWS);
   }
 
   close(): void {
@@ -309,9 +322,10 @@ export class Store {
   // audit
 
   audit(tool: string, args: unknown, ok: boolean, result: string): void {
-    this.db
+    const row = this.db
       .prepare("INSERT INTO audit_log (tool, args_json, ok, result, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run(tool, JSON.stringify(args ?? {}), ok ? 1 : 0, result.slice(0, 2000), now());
+      .run(tool, JSON.stringify(args ?? {}).slice(0, 2000), ok ? 1 : 0, result.slice(0, 2000), now());
+    if (Number(row.lastInsertRowid) % 1_000 === 0) this.prune();
   }
 
   recentAudit(limit: number): Array<{ tool: string; args_json: string; ok: number; result: string; created_at: number }> {

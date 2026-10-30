@@ -81,6 +81,10 @@ const SDK_WEB_DIR = path.join(path.dirname(createRequire(import.meta.url).resolv
 const PAGE_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "page.html");
 const POLL_HOLD_MS = 20_000;
 const CONNECTED_GRACE_MS = POLL_HOLD_MS + 5_000;
+/** Open long polls at once: enough for a few tabs, too few to crowd the human's page out (audit M8). */
+const MAX_WAITERS = 8;
+/** Opening the browser for every queued ceremony would let a busy agent spam tabs (audit L9). */
+const OPEN_BROWSER_EVERY_MS = 15_000;
 
 export class PasskeyBridge {
   private server?: http.Server;
@@ -92,6 +96,7 @@ export class PasskeyBridge {
   /** Group -> the page that claimed its first job. */
   private pins = new Map<string, string>();
   private lastSeen = 0;
+  private lastOpened = 0;
 
   constructor(private readonly opts: BridgeOptions) {}
 
@@ -185,7 +190,10 @@ export class PasskeyBridge {
         this.queue.push(job);
       }
     });
-    if (!this.remote && !this.pageConnected && this.opts.openBrowser !== false) openInBrowser(this.url);
+    if (!this.remote && !this.pageConnected && this.opts.openBrowser !== false && Date.now() - this.lastOpened > OPEN_BROWSER_EVERY_MS) {
+      this.lastOpened = Date.now();
+      openInBrowser(this.url);
+    }
     return result;
   }
 
@@ -270,6 +278,10 @@ export class PasskeyBridge {
     }
 
     if (url.pathname === "/api/next" && req.method === "GET") {
+      if (this.waiters.length >= MAX_WAITERS) {
+        sendJson(res, { ok: false, error: "too many open polls" }, 429);
+        return true;
+      }
       this.lastSeen = Date.now();
       // Random per page load; ties grouped ceremonies to one page.
       const page = req.headers["x-bitdrum-page"];

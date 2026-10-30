@@ -22,13 +22,16 @@ export class ApprovalCodes {
   constructor(private readonly ttlSecs: number) {}
 
   issue(ref: string): string {
+    for (const [k, v] of this.pending) if (Date.now() > v.expiresAt) this.pending.delete(k);
     const code = crypto.randomInt(0, 1_000_000).toString().padStart(6, "0");
     this.pending.set(ref, { codeHash: hash(ref, code), attempts: 0, expiresAt: Date.now() + this.ttlSecs * 1000 });
     return code;
   }
 
+  /** A code is pending for `ref` and hasn't expired. */
   has(ref: string): boolean {
-    return this.pending.has(ref);
+    const entry = this.pending.get(ref);
+    return entry !== undefined && Date.now() <= entry.expiresAt;
   }
 
   /** Throws a UserError describing why the code was rejected. Consumes the code on success. */

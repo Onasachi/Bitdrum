@@ -202,6 +202,7 @@ A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a
 - A passkey that syncs (iCloud Keychain, Google Password Manager) is also your wallet backup. A hardware key isn't: register a second one, or self-host in mnemonic mode, if you can't risk losing it.
 - Confirmation codes are kept in server memory and sent by macOS notification or ntfy. Only when neither delivers do they fall back to the server log, which an agent on the same machine may be able to read.
 - An approval covers the payment the human saw: if the stored quote changes before sending, the payment fails instead of going out.
+- Each wallet takes at most 120 tool calls a minute (30 for calls that reach the network, create invoices or prompt you). Sign-ups are limited per address and overall, OAuth registrations per address, and open passkey polls, MCP sessions, unpaid quotes and audit rows are all bounded.
 - Every tool call is written to an audit log (codes and page tokens redacted).
 - Paying a Lightning address or LNURL makes the server fetch a URL the agent chose. Those fetches (and every redirect hop, and the LNURL callback) only go over https to hosts whose addresses are all public: never loopback, the private network or cloud metadata. A DNS name that rebinds between the check and the connection is the remaining gap; an egress proxy closes it.
 - This is hackathon software on Bitcoin mainnet. Start with small amounts.

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -16,8 +17,45 @@ import { sendNotice, serveAsset } from "./web/static.js";
 
 const LANDING_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "landing.html");
 const SIGNUPS_PER_IP_PER_HOUR = 10;
+/** Whatever addresses claim, sign-ups overall stay bounded. */
+const SIGNUPS_PER_HOUR = 300;
+/** MCP sessions kept per user; opening another closes the oldest. */
+const SESSIONS_PER_USER = 10;
 /** Claude registers from shared servers, but identical registrations are deduplicated, so this only bites on junk. */
 const REGISTRATIONS_PER_IP_PER_HOUR = 60;
+
+/**
+ * The caller's address, for rate limits. On Render the first X-Forwarded-For
+ * entry is whatever the client sent (audit M3); Cloudflare, in front of
+ * Render, sets CF-Connecting-IP and overwrites a client's own. The global
+ * caps hold either way.
+ */
+export function clientAddress(req: http.IncomingMessage): string {
+  const cf = req.headers["cf-connecting-ip"];
+  if (typeof cf === "string" && net.isIP(cf.trim())) return cf.trim();
+  const fwd = req.headers["x-forwarded-for"];
+  const first = typeof fwd === "string" ? fwd.split(",")[0]!.trim() : "";
+  return first || req.socket.remoteAddress || "?";
+}
+
+/** Allows `perAddress` requests per address an hour, and `total` from everyone. */
+export function hourlyLimiter(perAddress: number, total = Infinity): (req: http.IncomingMessage) => boolean {
+  const hits = new Map<string, number[]>();
+  let all: number[] = [];
+  return (req) => {
+    const t = Date.now();
+    const since = t - 3_600_000;
+    if (hits.size > 5_000) for (const [k, v] of hits) if (v.at(-1)! <= since) hits.delete(k);
+    all = all.filter((x) => x > since);
+    const ip = clientAddress(req);
+    const recent = (hits.get(ip) ?? []).filter((x) => x > since);
+    if (recent.length >= perAddress || all.length >= total) return false;
+    recent.push(t);
+    all.push(t);
+    hits.set(ip, recent);
+    return true;
+  };
+}
 
 export interface HttpOptions {
   port: number;
@@ -50,22 +88,9 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     return hub.registry.findByToken(token)?.id;
   };
 
-  /** Allows `perHour` requests per client address; each limiter keeps its own counts. */
-  const limiter = (perHour: number) => {
-    const hits = new Map<string, number[]>();
-    return (req: http.IncomingMessage): boolean => {
-      const fwd = req.headers["x-forwarded-for"];
-      const ip = (typeof fwd === "string" ? fwd.split(",")[0]!.trim() : undefined) ?? req.socket.remoteAddress ?? "?";
-      const since = Date.now() - 3_600_000;
-      const recent = (hits.get(ip) ?? []).filter((t) => t > since);
-      recent.push(Date.now());
-      hits.set(ip, recent);
-      return recent.length <= perHour;
-    };
-  };
-  const allow = limiter(SIGNUPS_PER_IP_PER_HOUR);
+  const allow = hourlyLimiter(SIGNUPS_PER_IP_PER_HOUR, SIGNUPS_PER_HOUR);
 
-  const oauth = new OAuthServer({ origin: opts.origin, dataDir: config.dataDir, hub, allow, allowRegister: limiter(REGISTRATIONS_PER_IP_PER_HOUR) });
+  const oauth = new OAuthServer({ origin: opts.origin, dataDir: config.dataDir, hub, allow, allowRegister: hourlyLimiter(REGISTRATIONS_PER_IP_PER_HOUR) });
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     const sessionId = req.headers["mcp-session-id"];
@@ -78,6 +103,9 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     }
 
     if (req.method === "POST" && !sessionId && isInitializeRequest(body)) {
+      // Each session holds a transport and a server: keep a bounded number per user (audit M7).
+      const mine = [...sessions.values()].filter((x) => x.userId === userId);
+      if (mine.length >= SESSIONS_PER_USER) await mine[0]!.transport.close();
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => crypto.randomUUID(),
         onsessioninitialized: (id) => {
