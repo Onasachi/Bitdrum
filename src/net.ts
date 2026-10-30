@@ -38,14 +38,13 @@ for (const [addr, prefix] of [
 for (const [addr, prefix] of [
   ["::", 128],
   ["::1", 128],
-  // No ::ffff:0:0/96 rule: BlockList also matches plain IPv4 against it, which
-  // would block everything. isPublicAddress unwraps mapped addresses itself.
-  ["64:ff9b::", 96], // NAT64
+  // No ::ffff:0:0/96, 64:ff9b::/96 or 2002::/16 rules: BlockList also matches
+  // plain IPv4 against IPv4-mapped rules, and NAT64/6to4 addresses are judged
+  // by the IPv4 address inside them (see isPublicAddress).
   ["64:ff9b:1::", 48],
   ["100::", 64],
   ["2001::", 23], // IETF assignments, Teredo
   ["2001:db8::", 32],
-  ["2002::", 16], // 6to4
   ["fc00::", 7], // unique local
   ["fe80::", 10], // link-local
   ["fec0::", 10],
@@ -54,13 +53,39 @@ for (const [addr, prefix] of [
   BLOCKED.addSubnet(addr, prefix, "ipv6");
 }
 
+/** The 16 bytes of an IPv6 address. */
+function ipv6Bytes(ip: string): number[] {
+  let text = ip;
+  const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (dotted) {
+    const [a, b, c, d] = dotted[1]!.split(".").map(Number) as [number, number, number, number];
+    text = `${text.slice(0, -dotted[1]!.length)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const [head, tail] = text.split("::") as [string, string | undefined];
+  const groups = (part: string | undefined) => (part ? part.split(":").map((g) => parseInt(g, 16)) : []);
+  const left = groups(head);
+  const right = groups(tail);
+  const all = tail === undefined ? left : [...left, ...Array(8 - left.length - right.length).fill(0), ...right];
+  return all.flatMap((g) => [g >> 8, g & 0xff]);
+}
+
+/** IPv4 carried inside an IPv6 address: IPv4-mapped (::ffff:0:0/96), NAT64 (64:ff9b::/96) or 6to4 (2002::/16). */
+function embeddedIpv4(ip: string): string | undefined {
+  const b = ipv6Bytes(ip);
+  const zeros = (from: number, to: number) => b.slice(from, to).every((x) => x === 0);
+  if (zeros(0, 10) && b[10] === 0xff && b[11] === 0xff) return b.slice(12).join(".");
+  if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && zeros(4, 12)) return b.slice(12).join(".");
+  if (b[0] === 0x20 && b[1] === 0x02) return b.slice(2, 6).join(".");
+  return undefined;
+}
+
 /** True for an address on the public internet. */
 export function isPublicAddress(ip: string): boolean {
   const family = net.isIP(ip);
   if (family === 0) return false;
   if (family === 6) {
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
-    if (mapped) return isPublicAddress(mapped[1]!);
+    const v4 = embeddedIpv4(ip);
+    if (v4 !== undefined) return isPublicAddress(v4);
   }
   return !BLOCKED.check(ip, family === 4 ? "ipv4" : "ipv6");
 }
@@ -87,9 +112,9 @@ export async function assertPublicHost(hostname: string): Promise<void> {
   let addresses: Array<{ address: string }>;
   try {
     addresses = await dns.lookup(host, { all: true, verbatim: true });
-  } catch {
-    // Unresolvable: let the request fail on its own, with its own error.
-    return;
+  } catch (err) {
+    // Fail closed: a name that won't resolve now could resolve somewhere private a moment later.
+    throw new Error(`Couldn't resolve ${host}.`, { cause: err });
   }
   if (addresses.length === 0 || addresses.some((a) => !isPublicAddress(a.address))) throw new BlockedHostError(host);
   if (verdicts.size > 1_000) verdicts.clear();
@@ -105,8 +130,7 @@ export async function assertPaymentServer(url: URL): Promise<void> {
   try {
     await assertPublicHost(url.hostname);
   } catch (err) {
-    if (err instanceof BlockedHostError) throw new UserError(`Can't pay this destination: ${err.message}`);
-    throw err;
+    throw new UserError(`Can't pay this destination: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 

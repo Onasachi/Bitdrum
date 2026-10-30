@@ -37,12 +37,17 @@ function toLnurl(url: string): string {
 
 describe("addresses", () => {
   it("knows private and local addresses from public ones", () => {
-    for (const ip of ["127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "::", "fe80::1", "fd12::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1"]) {
-      expect(isPublicAddress(ip), ip).toBe(false);
-    }
-    for (const ip of ["8.8.8.8", "1.1.1.1", "104.18.0.1", "2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8"]) {
+    const private_ = ["127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "::", "fe80::1", "fd12::1"];
+    // IPv4 inside IPv6: mapped, NAT64 and 6to4 are judged by the IPv4 address they carry.
+    const wrapped = ["::ffff:10.0.0.1", "::ffff:127.0.0.1", "::ffff:7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b::127.0.0.1", "2002:7f00:1::1", "2002:c0a8:101::"];
+    for (const ip of [...private_, ...wrapped]) expect(isPublicAddress(ip), ip).toBe(false);
+    for (const ip of ["8.8.8.8", "1.1.1.1", "104.18.0.1", "2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1"]) {
       expect(isPublicAddress(ip), ip).toBe(true);
     }
+  });
+
+  it("fails closed when a name won't resolve", async () => {
+    await expect(assertPublicHost("no-such-host.invalid")).rejects.toThrow(/Couldn't resolve/);
   });
 
   it("refuses local names and literals without asking DNS", async () => {
