@@ -109,6 +109,8 @@ Passkey page on bitdrum.xyz ◀── you approve with Face ID ─────�
 
 **Approvals.** `pay` never moves money by itself. You approve each payment on the Bitdrum page with your passkey ("Pay 5,000 sats (≈ $4.98) · To: Amaka · Network fee: ~3 sats"). The server checks the approval against a key only your authenticator can produce, so an agent that read a malicious web page can't approve for you, even if it sees the link. Raising limits, switching between sats and Bitcoin USD, and claiming on-chain deposits need the same approval.
 
+**The link.** Claude passes you the page link, so assume the agent knows it too. Holding it lets a client see a prompt, or claim and decline it (which an agent could do anyway by not passing the link on), but not fake anything: approvals must reproduce your enrolled approval key, an unlock must derive the wallet your passkey created (checked against a commitment stored at sign-up), and a prompt can only be answered by the page that claimed it. Wallets are only created through sign-up, never through a link from the agent.
+
 **Limits.** A per-payment limit (default 50,000 sats) and a rolling 24-hour limit (default 200,000 sats) are checked at quote time and again right before sending. Tightening applies at once; raising needs your passkey. Dollar limits are converted to sats at the live rate.
 
 **Sign-in.** One connector URL for everyone, with OAuth following the MCP authorization spec: protected resource metadata (RFC 9728), server metadata (RFC 8414), dynamic client registration (RFC 7591), PKCE S256 only, single-use codes, 24 h access tokens and rotating 90-day refresh tokens, all stored hashed. Signing in from another Claude account reaches the same wallet.

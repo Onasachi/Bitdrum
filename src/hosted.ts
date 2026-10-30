@@ -132,8 +132,11 @@ export class Hub {
     return { users: this.registry.count(), active_wallets: this.active.size, pending_signups: this.pendingSignups };
   }
 
-  /** The user's runtime, opening it if needed. `onEvict` runs if it's closed later. */
-  async runtime(id: string, onEvict?: () => void): Promise<Runtime> {
+  /**
+   * The user's runtime, opening it if needed. `onEvict` runs if it's closed
+   * later. Only sign-up opens one that may create a wallet.
+   */
+  async runtime(id: string, onEvict?: () => void, opts: { register?: boolean } = {}): Promise<Runtime> {
     const entry = this.active.get(id);
     if (entry) {
       entry.lastUsed = Date.now();
@@ -142,7 +145,7 @@ export class Hub {
     }
     let opening = this.opening.get(id);
     if (!opening) {
-      opening = this.open(id).finally(() => this.opening.delete(id));
+      opening = this.open(id, opts.register ?? false).finally(() => this.opening.delete(id));
       this.opening.set(id, opening);
     }
     const rt = await opening;
@@ -150,9 +153,9 @@ export class Hub {
     return rt;
   }
 
-  private async open(id: string): Promise<Runtime> {
+  private async open(id: string, register: boolean): Promise<Runtime> {
     if (this.active.size >= this.opts.maxActive) await this.evictOne();
-    const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id) }, { origin: this.opts.origin });
+    const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id) }, { origin: this.opts.origin, register });
     if (rt.passkeys) this.bridges.set(rt.passkeys.bridge.sessionToken, rt.passkeys.bridge);
     this.active.set(id, { rt, lastUsed: Date.now(), onEvict: new Set() });
     return rt;
@@ -198,7 +201,7 @@ export class Hub {
   async signup(finish: (userId: string, connectorToken: string) => Finish | Promise<Finish>): Promise<string> {
     if (this.pendingSignups >= 20) throw new Error("Too many sign-ups in progress. Try again in a minute.");
     const id = `u_${crypto.randomBytes(9).toString("base64url")}`;
-    const rt = await this.runtime(id);
+    const rt = await this.runtime(id, undefined, { register: true });
     const bridge = rt.passkeys!.bridge;
     this.pendingSignups += 1;
 

@@ -7,6 +7,8 @@ import type { ElicitResult, RequestContext } from "./payments.js";
 import { log, type Runtime } from "./runtime.js";
 
 const REDACT = new Set(["confirmation_code", "code"]);
+/** Passkey page tokens (`?t=`) stay out of the audit log. */
+const redactTokens = (text: string) => text.replace(/([?&]t=)[\w-]+/g, "$1<redacted>");
 
 const currency = z.enum(["sats", "usd"]).default("sats").describe("Unit of `amount`: sats (default) or usd");
 
@@ -64,12 +66,12 @@ export function createServer(rt: Runtime): McpServer {
         try {
           const result = await handler(args);
           const text = JSON.stringify(result, null, 2);
-          rt.store.audit(name, safeArgs, true, text);
+          rt.store.audit(name, safeArgs, true, redactTokens(text));
           return { content: [{ type: "text", text }] };
         } catch (err) {
           const message = err instanceof UserError ? err.message : `Internal error: ${errorMessage(err)}`;
           if (!(err instanceof UserError)) log(`${name} failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
-          rt.store.audit(name, safeArgs, false, message);
+          rt.store.audit(name, safeArgs, false, redactTokens(message));
           return { content: [{ type: "text", text: message }], isError: true };
         }
       }) as never,
@@ -131,7 +133,8 @@ export function createServer(rt: Runtime): McpServer {
         network: rt.config.network,
         keys: rt.config.walletBackend === "fake" ? "fake (demo, no real money)" : rt.config.keyMode,
         approval_mode: rt.config.approvalMode,
-        passkey_page: rt.passkeys?.bridge.url ?? null,
+        // Only while the human has something to do there, and only when the agent must relay it.
+        passkey_page: rt.remote && !rt.session.unlocked ? (rt.passkeys?.bridge.url ?? null) : null,
         ...rt.session.status(),
         ...(pending ? { message: pending } : {}),
       };

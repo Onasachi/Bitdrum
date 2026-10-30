@@ -25,7 +25,8 @@ export interface RequestContext {
 
 export interface PasskeyApprover {
   approve(prompt: Prompt): Promise<void>;
-  readonly url: string;
+  /** Page link the agent relays to the human (hosted). Unset locally, where the server opens the page itself. */
+  readonly url?: string;
 }
 
 export interface ServiceDeps {
@@ -440,8 +441,7 @@ export class PaymentService {
       approval.catch(() => {}); // settles later; the outcome lands in the DB
       return this.view(
         store.getPayment(id)!,
-        `Waiting for the human's approval. Give them this link to approve with their passkey (Face ID / Touch ID): ${this.deps.passkey!.url} ` +
-          "The payment sends as soon as they approve; then check payment_status.",
+        `Waiting for the human's approval. ${this.passkeyHint()} The payment sends as soon as they approve; then check payment_status.`,
       );
     }
 
@@ -465,7 +465,7 @@ export class PaymentService {
     const payment = this.getPaymentOrThrow(paymentId);
     if (payment.status !== "awaiting_confirmation") return this.view(payment, `Payment is already ${payment.status}.`);
     if (!this.deps.codes.has(paymentId)) {
-      if (this.deps.passkey) throw new UserError(`This payment is approved with a passkey, not a code. Ask the human to approve it at ${this.deps.passkey.url}.`);
+      if (this.deps.passkey) throw new UserError(`This payment is approved with a passkey, not a code. ${this.passkeyHint()}`);
     }
     try {
       this.deps.codes.verify(paymentId, code);
@@ -613,7 +613,7 @@ export class PaymentService {
       approval.catch((err) => this.deps.log?.(`"${prompt.title}" not applied: ${errorMessage(err)}`));
       return {
         status: "awaiting_confirmation",
-        message: `This needs the human's passkey. Give them this link to approve with Face ID / Touch ID: ${this.deps.passkey!.url} It takes effect once they approve; then ${followUp}.`,
+        message: `This needs the human's passkey. ${this.passkeyHint()} It takes effect once they approve; then ${followUp}.`,
       };
     }
     const summary = [prompt.title, ...(prompt.detail ?? [])].join("\n");
@@ -634,6 +634,14 @@ export class PaymentService {
   }
 
   // ---- internals ----
+
+  /** Where the human approves with their passkey. */
+  private passkeyHint(): string {
+    const url = this.deps.passkey?.url;
+    return url
+      ? `Give them this link to approve with their passkey (Face ID / Touch ID): ${url}`
+      : "They approve it with their passkey in the Bitdrum tab in their browser, which opens by itself.";
+  }
 
   private async pickMethod(ctx: RequestContext): Promise<Method> {
     const mode = this.deps.approvalMode;

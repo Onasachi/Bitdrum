@@ -44,7 +44,7 @@
 <script type="module">
   const CONFIG = __CONFIG__;
   const view = document.getElementById("view");
-  const headers = { "x-bitdrum-token": CONFIG.token };
+  const headers = { "x-bitdrum-token": CONFIG.token, "x-bitdrum-page": crypto.randomUUID() };
 
   let provider;
   try {
@@ -97,8 +97,13 @@
     if (status) view.append(el("p", { className: `status ${tone ?? ""}` }, status));
   }
 
-  async function post(body) {
-    await fetch("/api/result", { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  // Each answer carries the claim the server handed this page with the job.
+  async function post(job, body) {
+    await fetch("/api/result", {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ id: job.id, claim: job.claim, ...body }),
+    });
   }
 
   async function run(job) {
@@ -112,17 +117,17 @@
   async function handle(job) {
     if (job.method === "redirect") {
       render({ title: job.prompt.title, detail: job.prompt.detail, tone: "ok" });
-      await post({ id: job.id, ok: true, value: null });
+      await post(job, { ok: true, value: null });
       window.location.assign(job.args[0]);
       return new Promise(() => {}); // stop polling; the page is navigating away
     }
     if (job.method === "show") {
       render({ title: job.prompt.title, detail: job.prompt.detail, copy: job.prompt.copy, tone: "ok" });
-      return post({ id: job.id, ok: true, value: null });
+      return post(job, { ok: true, value: null });
     }
     // isSupported needs no user gesture.
     if (job.method === "isSupported") {
-      return run(job).then((value) => post({ id: job.id, ok: true, value }), (e) => post({ id: job.id, ok: false, error: { name: e.name, message: e.message } }));
+      return run(job).then((value) => post(job, { ok: true, value }), (e) => post(job, { ok: false, error: { name: e.name, message: e.message } }));
     }
     return new Promise((resolve) => {
       const button = el("button", { className: `btn btn-block ${job.prompt.tone === "pay" ? "btn-primary" : "btn-ink"}` }, job.prompt.action);
@@ -132,16 +137,16 @@
         button.textContent = "Waiting for your passkey…";
         try {
           const value = await run(job);
-          await post({ id: job.id, ok: true, value: enc(value) });
+          await post(job, { ok: true, value: enc(value) });
           render({ title: "Done", status: "You can return to your agent.", tone: "ok" });
         } catch (e) {
-          await post({ id: job.id, ok: false, error: { name: e.name, message: e.message } });
+          await post(job, { ok: false, error: { name: e.name, message: e.message } });
           render({ title: "Not completed", status: `${e.name}: ${e.message}`, tone: "err" });
         }
         resolve();
       };
       secondary.onclick = async () => {
-        await post({ id: job.id, ok: false, error: { name: "PasskeyUserCancelledError", message: "Declined by the user" } });
+        await post(job, { ok: false, error: { name: "PasskeyUserCancelledError", message: "Declined by the user" } });
         render({ title: "Declined", status: "Nothing was approved.", tone: "err" });
         resolve();
       };

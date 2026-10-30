@@ -15,9 +15,12 @@ import { sendNotice, serveAsset } from "../web/static.js";
  * Breez's own browser `PasskeyProvider` and executes whatever ceremony Node
  * queues. Results come back over the same loopback connection.
  *
- * Every API call needs the per-session token from the page URL. Knowing the
- * token is not enough to fake a result that matters: wallet seeds and
- * approvals come from PRF outputs only the user's authenticator can produce.
+ * Every API call needs the per-session token from the page URL. The agent
+ * relays that URL to the human, so treat the token as known to the agent: it
+ * lets a client see prompts and claim or decline a ceremony, never fake one
+ * that matters. Approvals are checked against the enrolled approval key,
+ * unlocks against the wallet's commitment (see PasskeyKeys), and a job can
+ * only be answered by the page that claimed it.
  */
 
 export interface Prompt {
@@ -39,6 +42,10 @@ export type BridgeMethod = "deriveSeeds" | "createPasskey" | "isSupported" | "sh
 
 interface Job {
   id: string;
+  /** Secret handed to the page that claims the job: only that page can answer it. */
+  claim?: string;
+  /** Jobs in one group go to whichever page claimed the group's first job. */
+  group?: string;
   method: BridgeMethod;
   args: unknown[];
   prompt: Prompt;
@@ -73,7 +80,9 @@ export class PasskeyBridge {
   private readonly token = crypto.randomBytes(24).toString("base64url");
   private queue: Job[] = [];
   private active = new Map<string, Job>();
-  private waiters: Array<(job: Job | null) => void> = [];
+  private waiters: Array<{ page: string; alive: () => boolean; give: (job: Job | null) => void }> = [];
+  /** Group -> the page that claimed its first job. */
+  private pins = new Map<string, string>();
   private lastSeen = 0;
 
   constructor(private readonly opts: BridgeOptions) {}
@@ -121,8 +130,9 @@ export class PasskeyBridge {
     for (const job of [...this.queue, ...this.active.values()]) job.reject(new Error("passkey bridge stopped"));
     this.queue = [];
     this.active.clear();
-    for (const w of this.waiters) w(null);
+    for (const w of this.waiters) w.give(null);
     this.waiters = [];
+    this.pins.clear();
     await new Promise<void>((resolve) => (this.server ? this.server.close(() => resolve()) : resolve()));
     this.server = undefined;
   }
@@ -137,13 +147,18 @@ export class PasskeyBridge {
     return Date.now() - this.lastSeen < CONNECTED_GRACE_MS;
   }
 
-  /** Queues a ceremony for the browser page and waits for the human to complete it. */
-  async call<T>(method: BridgeMethod, args: unknown[], prompt: Prompt): Promise<T> {
+  /**
+   * Queues a ceremony for the browser page and waits for the human to
+   * complete it. Pass `group` to keep several ceremonies on one page: once a
+   * page claims the first, the others go only to that page.
+   */
+  async call<T>(method: BridgeMethod, args: unknown[], prompt: Prompt, opts: { group?: string } = {}): Promise<T> {
     await this.start();
     const timeoutMs = this.opts.jobTimeoutMs ?? 5 * 60_000;
     const result = new Promise<T>((resolve, reject) => {
       const job: Job = {
         id: crypto.randomUUID(),
+        group: opts.group,
         method,
         args,
         prompt,
@@ -152,13 +167,12 @@ export class PasskeyBridge {
         timer: setTimeout(() => {
           this.queue = this.queue.filter((j) => j !== job);
           this.active.delete(job.id);
-          reject(new Error(`Timed out waiting for the passkey prompt at ${this.url}`));
+          reject(new Error("Timed out waiting for the passkey prompt."));
         }, timeoutMs),
       };
-      const waiter = this.waiters.shift();
+      const waiter = this.waiters.find((w) => w.alive() && this.mayTake(job, w.page));
       if (waiter) {
-        this.active.set(job.id, job);
-        waiter(job);
+        waiter.give(this.claim(job, waiter.page));
       } else {
         this.queue.push(job);
       }
@@ -167,21 +181,41 @@ export class PasskeyBridge {
     return result;
   }
 
-  private nextJob(): Promise<Job | null> {
-    const job = this.queue.shift();
-    if (job) {
-      this.active.set(job.id, job);
-      return Promise.resolve(job);
-    }
+  /** Ends a group started with `call(..., { group })`. */
+  release(group: string): void {
+    this.pins.delete(group);
+  }
+
+  private mayTake(job: Job, page: string): boolean {
+    const pin = job.group === undefined ? undefined : this.pins.get(job.group);
+    return pin === undefined || pin === page;
+  }
+
+  private claim(job: Job, page: string): Job {
+    job.claim = crypto.randomBytes(18).toString("base64url");
+    if (job.group !== undefined && !this.pins.has(job.group)) this.pins.set(job.group, page);
+    this.active.set(job.id, job);
+    return job;
+  }
+
+  /**
+   * Long-polls for the next job `page` may take. A poll whose connection
+   * closes (tab closed, page reloaded) stops waiting, so it can't swallow a job.
+   */
+  private nextJob(page: string, res: http.ServerResponse): Promise<Job | null> {
+    const i = this.queue.findIndex((j) => this.mayTake(j, page));
+    if (i >= 0) return Promise.resolve(this.claim(this.queue.splice(i, 1)[0]!, page));
     return new Promise((resolve) => {
-      const waiter = (j: Job | null) => {
+      const done = (j: Job | null) => {
         clearTimeout(timer);
+        res.off("close", gone);
+        this.waiters = this.waiters.filter((w) => w !== waiter);
         resolve(j);
       };
-      const timer = setTimeout(() => {
-        this.waiters = this.waiters.filter((w) => w !== waiter);
-        resolve(null);
-      }, POLL_HOLD_MS);
+      const gone = () => done(null);
+      const waiter = { page, alive: () => !res.destroyed && !res.writableEnded && !(res.socket?.destroyed ?? true), give: done };
+      const timer = setTimeout(gone, POLL_HOLD_MS);
+      res.once("close", gone);
       this.waiters.push(waiter);
     });
   }
@@ -229,25 +263,34 @@ export class PasskeyBridge {
 
     if (url.pathname === "/api/next" && req.method === "GET") {
       this.lastSeen = Date.now();
-      const job = await this.nextJob();
+      // Random per page load; ties grouped ceremonies to one page.
+      const page = req.headers["x-bitdrum-page"];
+      const job = await this.nextJob(typeof page === "string" ? page.slice(0, 64) : "", res);
       this.lastSeen = Date.now();
-      sendJson(res, job ? { id: job.id, method: job.method, args: job.args, prompt: job.prompt } : { id: null });
+      if (res.destroyed) return true;
+      sendJson(res, job ? { id: job.id, claim: job.claim, method: job.method, args: job.args, prompt: job.prompt } : { id: null });
       return true;
     }
 
     if (url.pathname === "/api/result" && req.method === "POST") {
-      const body = JSON.parse(await readBody(req)) as { id: string; ok: boolean; value?: unknown; error?: { name: string; message: string } };
-      const job = this.active.get(body.id);
-      if (!job) {
+      let body: { id?: unknown; claim?: unknown; ok?: unknown; value?: unknown; error?: { name?: string; message?: string } };
+      try {
+        body = JSON.parse(await readBody(req));
+      } catch {
+        sendJson(res, { ok: false, error: "body must be JSON" }, 400);
+        return true;
+      }
+      const job = typeof body?.id === "string" ? this.active.get(body.id) : undefined;
+      if (!job || typeof body.claim !== "string" || !safeEqual(body.claim, job.claim ?? "")) {
         sendJson(res, { ok: false, error: "unknown or expired job" }, 404);
         return true;
       }
-      this.active.delete(body.id);
+      this.active.delete(job.id);
       clearTimeout(job.timer);
-      if (body.ok) job.resolve(body.value);
+      if (body.ok === true) job.resolve(body.value);
       else {
-        const err = new Error(body.error?.message ?? "passkey ceremony failed");
-        err.name = body.error?.name ?? "Error";
+        const err = new Error(String(body.error?.message ?? "passkey ceremony failed"));
+        err.name = String(body.error?.name ?? "Error");
         job.reject(err);
       }
       sendJson(res, { ok: true });
@@ -276,6 +319,12 @@ export function requestToken(req: http.IncomingMessage): string | undefined {
   const url = new URL(req.url ?? "/", "http://localhost");
   const header = req.headers["x-bitdrum-token"];
   return url.searchParams.get("t") ?? (typeof header === "string" ? header : undefined);
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
 function sendJson(res: http.ServerResponse, value: unknown, status = 200): void {

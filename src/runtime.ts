@@ -79,6 +79,8 @@ export class WalletSession {
 
 export interface Runtime {
   config: AppConfig;
+  /** Served over HTTP: the human reaches the passkey page through a link the agent relays. */
+  remote: boolean;
   store: Store;
   session: WalletSession;
   service: PaymentService;
@@ -93,6 +95,12 @@ export interface RuntimeOptions {
    * wallet is created on first use from the user's phone.
    */
   origin?: string;
+  /**
+   * Remote mode: this runtime may create the wallet (hosted sign-up). Without
+   * it an unregistered wallet stays closed, so nobody can create a wallet
+   * through a link the agent passes on and own it from the start.
+   */
+  register?: boolean;
 }
 
 export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}): Promise<Runtime> {
@@ -119,8 +127,10 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
       } else {
         let seed: Seed;
         if (passkeys) {
-          // Remote mode: the first wallet use creates the wallet from the user's phone.
-          seed = passkeys.registered ? await passkeys.unlock() : await passkeys.register();
+          // Hosted sign-up: the first wallet use creates the wallet from the user's phone.
+          if (passkeys.registered) seed = await passkeys.unlock();
+          else if (opts.register) seed = await passkeys.register();
+          else throw new UserError(`There's no Bitdrum wallet here yet. Create one at ${opts.origin ?? "the Bitdrum home page"}.`);
         } else {
           if (!hasSeed(config.dataDir)) throw new Error(`No wallet in ${config.dataDir}. Run \`bitdrum-mcp setup\` first.`);
           seed = { type: "mnemonic", mnemonic: loadSeed(config.dataDir, config.passphrase) };
@@ -133,10 +143,11 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     },
     () => {
       if (!passkeys) return "Check the server log.";
-      if (!remote) return `The human needs to unlock it with their passkey at ${passkeys.bridge.url} (a browser tab should have opened).`;
+      // Locally the server opens the page itself, so the agent never needs the link.
+      if (!remote) return "The human needs to unlock it with their passkey in the Bitdrum tab that opened in their browser (the link is also in the Bitdrum server log).";
       return passkeys.registered
         ? `Give the human this link to unlock it with their passkey (Face ID / Touch ID): ${passkeys.bridge.url}`
-        : `No wallet exists yet. Give the human this link to create one with a passkey (Face ID / Touch ID): ${passkeys.bridge.url}`;
+        : `There's no wallet here yet. The human creates one at ${opts.origin}.`;
     },
     // Remote: the human can't act until they see the link, so answer quickly.
     remote ? 3_000 : undefined,
@@ -159,7 +170,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
       ? {
           approve: (prompt) => passkeys.approve(prompt),
           get url() {
-            return passkeys.bridge.url;
+            return remote ? passkeys.bridge.url : undefined;
           },
         }
       : undefined,
@@ -168,6 +179,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
 
   return {
     config,
+    remote,
     store,
     session,
     service,

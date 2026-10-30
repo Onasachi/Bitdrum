@@ -11,6 +11,7 @@ const META_FILE = "passkey.json";
 // Predates the Bitdrum rename. Never change it: enrolled approval keys are derived from it.
 const APPROVAL_SALT = "lightpay/payment-approval/v1";
 export const DEFAULT_LABEL = "Bitdrum";
+const DEFAULT_PROMPT: Prompt = { title: "Unlock your Bitdrum wallet", action: "Continue with passkey" };
 
 interface PasskeyMeta {
   version: 1;
@@ -20,6 +21,12 @@ interface PasskeyMeta {
   credentialId: string;
   /** sha256 of the approval PRF output. Lets us check approvals without storing anything secret. */
   approvalKeyHash: string;
+  /**
+   * Commitment to the wallet seed the passkey derived at registration
+   * (`walletCheck`). An unlock answer that derives any other wallet is
+   * rejected. Missing on wallets created before it existed; set on their next unlock.
+   */
+  walletCheck?: string;
   createdAt: string;
 }
 
@@ -47,26 +54,43 @@ const decode = (v: unknown): unknown =>
  * prompt the human will see with `withPrompt`.
  */
 class BridgePrfProvider implements PrfProvider {
-  private prompt: Prompt = { title: "Unlock your Bitdrum wallet", action: "Continue with passkey" };
+  private prompt: Prompt = DEFAULT_PROMPT;
+  private group?: string;
+  private turn: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly bridge: PasskeyBridge) {}
 
-  async withPrompt<T>(prompt: Prompt, fn: () => Promise<T>): Promise<T> {
-    const previous = this.prompt;
-    this.prompt = prompt;
-    try {
-      return await fn();
-    } finally {
-      this.prompt = previous;
-    }
+  /**
+   * Runs `fn` with `prompt` shown for its ceremonies. One at a time: the SDK
+   * calls back without context, so overlapping runs would mix up prompts.
+   * `group` keeps the ceremonies on the page that claims the group's first one.
+   */
+  withPrompt<T>(prompt: Prompt, fn: () => Promise<T>, group?: string): Promise<T> {
+    const run = this.turn.then(async () => {
+      this.prompt = prompt;
+      this.group = group;
+      try {
+        return await fn();
+      } finally {
+        this.prompt = DEFAULT_PROMPT;
+        this.group = undefined;
+      }
+    });
+    this.turn = run.catch(() => {});
+    return run;
   }
 
   // Arrow properties: the WASM side invokes these detached from the instance.
-  deriveSeeds = async (salts: string[], options?: DeriveSeedOptions): Promise<DeriveSeedsResult> =>
-    decode(await this.bridge.call("deriveSeeds", [salts, encode(options ?? {})], this.prompt)) as DeriveSeedsResult;
+  deriveSeeds = async (salts: string[], options?: DeriveSeedOptions): Promise<DeriveSeedsResult> => {
+    const res = decode(await this.bridge.call("deriveSeeds", [salts, encode(options ?? {})], this.prompt, { group: this.group })) as DeriveSeedsResult;
+    if (!Array.isArray(res?.seeds) || res.seeds.length !== salts.length || !res.seeds.every((x) => x instanceof Uint8Array && x.length === 32)) {
+      throw new UserError("The passkey page sent back a malformed answer. Nothing was unlocked.");
+    }
+    return res;
+  };
 
   createPasskey = async (excludeCredentials: Uint8Array[], salts: string[]): Promise<CreatePasskeyOutput> =>
-    decode(await this.bridge.call("createPasskey", [encode(excludeCredentials), salts], this.prompt)) as CreatePasskeyOutput;
+    decode(await this.bridge.call("createPasskey", [encode(excludeCredentials), salts], this.prompt, { group: this.group })) as CreatePasskeyOutput;
 
   // The page checks real PRF support during the ceremony; asking up front would need a browser round trip.
   isSupported = async (): Promise<boolean> => true;
@@ -154,20 +178,55 @@ export class PasskeyKeys {
       label,
       credentialId: Buffer.from(credentialId).toString("base64url"),
       approvalKeyHash: sha256(approvalKey).toString("hex"),
+      walletCheck: walletCheck(res.wallet.seed),
       createdAt: new Date().toISOString(),
     };
     fs.writeFileSync(this.metaPath, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
     return res.wallet.seed;
   }
 
-  /** Re-derives the wallet seed from the registered passkey. */
+  /**
+   * Re-derives the wallet seed from the registered passkey. Anyone holding
+   * the page link can answer the ceremony, so the derived wallet must match
+   * the commitment made at registration.
+   */
   async unlock(): Promise<Seed> {
     const meta = this.readMeta();
-    const res = await this.provider.withPrompt(
-      { title: "Unlock your Bitdrum wallet", detail: ["Your agent asked to use your payments wallet."], action: "Unlock with passkey" },
-      () => this.client.signIn({ label: meta.label, allowCredentials: [credentialBytes(meta)] }),
-    );
-    return res.wallet.seed;
+    const prompt = { title: "Unlock your Bitdrum wallet", detail: ["Your agent asked to use your payments wallet."], action: "Unlock with passkey" };
+    const signIn = () => this.client.signIn({ label: meta.label, allowCredentials: [credentialBytes(meta)] });
+    if (meta.walletCheck) {
+      const res = await this.provider.withPrompt(prompt, signIn);
+      if (!sameHex(walletCheck(res.wallet.seed), meta.walletCheck)) {
+        throw new UserError("Passkey unlock failed: the answer derived a different wallet than this one. Nothing was unlocked.");
+      }
+      return res.wallet.seed;
+    }
+    // Older wallets have no commitment yet. This once, the page that answered
+    // the unlock must also produce the approval key (a second prompt, which
+    // goes only to that page), proving it holds the enrolled passkey. Then
+    // the commitment is recorded.
+    const group = crypto.randomUUID();
+    try {
+      const res = await this.provider.withPrompt(prompt, signIn, group);
+      const key = await this.deriveApprovalKey(
+        credentialBytes(meta),
+        { title: "Confirm it's your wallet", detail: ["A one-time check after a Bitdrum update. Use the same passkey."], action: "Continue with passkey" },
+        group,
+      );
+      if (!crypto.timingSafeEqual(sha256(key), Buffer.from(meta.approvalKeyHash, "hex"))) {
+        throw new UserError("Passkey unlock failed: the answer didn't come from this wallet's passkey. Nothing was unlocked.");
+      }
+      this.writeMeta({ ...meta, walletCheck: walletCheck(res.wallet.seed) });
+      return res.wallet.seed;
+    } finally {
+      this.bridge.release(group);
+    }
+  }
+
+  private writeMeta(meta: PasskeyMeta): void {
+    const tmp = `${this.metaPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, this.metaPath);
   }
 
   /**
@@ -190,9 +249,11 @@ export class PasskeyKeys {
     }
   }
 
-  private async deriveApprovalKey(credentialId: Uint8Array, prompt: Prompt): Promise<Uint8Array> {
-    const { seeds } = await this.provider.withPrompt(prompt, () =>
-      this.provider.deriveSeeds([APPROVAL_SALT], { allowCredentials: [credentialId] }),
+  private async deriveApprovalKey(credentialId: Uint8Array, prompt: Prompt, group?: string): Promise<Uint8Array> {
+    const { seeds } = await this.provider.withPrompt(
+      prompt,
+      () => this.provider.deriveSeeds([APPROVAL_SALT], { allowCredentials: [credentialId] }),
+      group,
     );
     const key = seeds[0];
     if (!key || key.length !== 32) throw new Error("The passkey didn't return a PRF output. Does this authenticator support PRF?");
@@ -210,6 +271,19 @@ function credentialBytes(meta: PasskeyMeta): Uint8Array {
 
 function sha256(data: Uint8Array): Buffer {
   return crypto.createHash("sha256").update(data).digest();
+}
+
+/** Commitment to a derived wallet seed. The 12 words carry 128 bits of entropy, so the hash reveals nothing usable. */
+function walletCheck(seed: Seed): string {
+  const material =
+    seed.type === "mnemonic" ? `mnemonic\n${seed.mnemonic}\n${seed.passphrase ?? ""}` : `entropy\n${Buffer.from(Array.from(seed as unknown as number[])).toString("hex")}`;
+  return crypto.createHash("sha256").update(`bitdrum/wallet-check/v1\n${material}`).digest("hex");
+}
+
+function sameHex(a: string, b: string): boolean {
+  const x = Buffer.from(a, "hex");
+  const y = Buffer.from(b, "hex");
+  return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
 }
 
 /** What a passkey sign-in proves: which credential answered, and the hash of its approval key. */
