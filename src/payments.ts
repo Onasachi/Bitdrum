@@ -3,7 +3,7 @@ import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
 import type { ApprovalMode } from "./config.js";
 import { LIMIT_CAPS, now, type Currency, type LimitsRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
-import type { Prompt } from "./passkey/bridge.js";
+import type { Prompt, PromptRow } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
 import { fmtSats, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import type { PayoutQuote, PayoutTarget, PayoutUpdate, SentPayment, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
@@ -111,8 +111,9 @@ export class PaymentService {
    */
   async addPayee(name: string, destination: string, note?: string, payout?: Partial<PayoutTarget>, ctx: RequestContext = {}) {
     const { store } = this.deps;
-    const cleanName = name.trim();
+    const cleanName = singleLine(name, "The payee name");
     if (!cleanName) throw new UserError("Payee name can't be empty.");
+    const cleanNote = note === undefined ? undefined : singleLine(note, "The note");
     if (store.findPayeeByName(cleanName)) throw new UserError(`A payee named "${cleanName}" already exists.`);
     const wallet = await this.deps.wallet();
     const dest = await wallet.parseDestination(destination);
@@ -137,7 +138,7 @@ export class PaymentService {
       name: cleanName,
       destination: dest.value,
       dest_type: dest.type,
-      note: note ?? null,
+      note: cleanNote || null,
       payout_chain: target?.chain ?? null,
       payout_asset: target?.asset ?? null,
       approved_at: null,
@@ -162,12 +163,12 @@ export class PaymentService {
       ctx,
       {
         title: "Save a payee?",
-        detail: [
-          `Name: ${row.name}`,
-          `Address: ${row.destination}`,
-          ...(target ? [`Pays out: ${target.asset} on ${target.chain}`] : []),
-          `Payments up to ${fmtSats(threshold)} to this payee will go out without asking you.`,
+        rows: [
+          { label: "Name", value: row.name },
+          { label: "Address", value: row.destination },
+          ...(target ? [{ label: "Pays out", value: `${target.asset} on ${target.chain}` }] : []),
         ],
+        detail: [`Payments up to ${fmtSats(threshold)} to this payee will go out without asking you.`],
         action: "Approve with passkey",
       },
       "check list_payees",
@@ -353,6 +354,8 @@ export class PaymentService {
   async quote(input: QuoteInput) {
     const { store } = this.deps;
     if (!input.payee === !input.destination) throw new UserError("Provide exactly one of `payee` (id or name) or `destination`.");
+    // Shown to the human in the approval and sent to the recipient: one plain line.
+    const memo = input.memo === undefined ? undefined : singleLine(input.memo, "The memo") || undefined;
     const payee = input.payee ? this.resolvePayee(input.payee) : undefined;
     const wallet = await this.deps.wallet();
     const dest = await wallet.parseDestination(payee ? payee.destination : input.destination!);
@@ -394,7 +397,7 @@ export class PaymentService {
       if (!chain || !asset) throw new UserError("Paying a stablecoin address needs `chain` and `asset` (e.g. base + USDC). See list_payout_routes.");
       target = { chain, asset };
     }
-    const prepared = await wallet.prepareSend(dest, amountSats, input.memo, target);
+    const prepared = await wallet.prepareSend(dest, amountSats, memo, target);
     const decision = evaluatePayment({
       amountSats,
       feeSats: prepared.feeSats,
@@ -414,7 +417,7 @@ export class PaymentService {
       currency: input.currency,
       fee_sats: prepared.feeSats,
       btc_usd_rate: rate,
-      memo: input.memo ?? null,
+      memo: memo ?? null,
       ...payoutColumns(prepared.payout),
       created_at: now(),
       expires_at: now() + this.deps.quoteTtlSecs,
@@ -621,10 +624,7 @@ export class PaymentService {
       ctx,
       {
         title: "Raise spending limits?",
-        detail: [
-          ...limitsDiff(current, next, rate),
-          ...covered.map((p) => `Paid without asking: ${p.name} · ${p.destination}`),
-        ],
+        rows: [...limitsDiff(current, next, rate), ...covered.map((p) => ({ label: "Paid without asking", value: `${p.name} · ${p.destination}` }))],
         action: "Approve with passkey",
       },
       "check get_limits",
@@ -678,7 +678,7 @@ export class PaymentService {
         message: `This needs the human's passkey. ${this.passkeyHint()} It takes effect once they approve; then ${followUp}.`,
       };
     }
-    const summary = [prompt.title, ...(prompt.detail ?? [])].join("\n");
+    const summary = promptText(prompt);
     if (method === "elicitation") {
       if ((await ctx.elicit!(`Approve this?\n\n${summary}`)) !== "accept") throw new UserError("The human declined. Nothing changed.");
       return apply("elicitation");
@@ -796,24 +796,32 @@ export class PaymentService {
     return q.payee_id ? this.deps.store.getPayee(q.payee_id)?.name : undefined;
   }
 
-  private describe(q: QuoteRow, payeeName?: string): string {
+  /** A payment's fields, each in its own row. Agent-written values (payee name, memo) only ever fill a value. */
+  private paymentRows(q: QuoteRow, payeeName?: string): PromptRow[] {
     const usd = q.amount_usd !== null ? ` (≈ ${fmtUsd(q.amount_usd)})` : "";
     return [
-      `Pay ${fmtSats(q.amount_sats)}${usd}`,
-      `To: ${payeeName ? `${payeeName} · ${q.destination}` : `${q.destination} (not a saved payee)`}`,
+      { label: "Amount", value: `${fmtSats(q.amount_sats)}${usd}` },
+      { label: "To", value: payeeName ? `${payeeName} (saved payee)` : "Not a saved payee" },
+      { label: "Address", value: q.destination },
       ...(q.payout_chain
         ? [
-            `Recipient gets ≈ ${q.payout_estimated_out} ${q.payout_asset} on ${q.payout_chain}`,
-            `Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (incl. Bitdrum ${this.deps.partnerFeePct ?? 0.5}%)`,
+            { label: "Recipient gets", value: `≈ ${q.payout_estimated_out} ${q.payout_asset} on ${q.payout_chain}` },
+            { label: "Service fee", value: `${q.payout_service_fee} ${q.payout_fee_asset} (incl. Bitdrum ${this.deps.partnerFeePct ?? 0.5}%)` },
           ]
         : []),
-      `Network fee: ~${fmtSats(q.fee_sats)}`,
-      ...(q.memo ? [`Memo: ${q.memo}`] : []),
-    ].join("\n");
+      { label: "Network fee", value: `~${fmtSats(q.fee_sats)}` },
+      ...(q.memo ? [{ label: "Memo", value: q.memo }] : []),
+    ];
+  }
+
+  private describe(q: QuoteRow, payeeName?: string): string {
+    return this.paymentRows(q, payeeName)
+      .map((r) => `${r.label}: ${r.value}`)
+      .join("\n");
   }
 
   private approvalPrompt(q: QuoteRow): Prompt {
-    return { title: "Approve payment", detail: this.describe(q, this.payeeName(q)).split("\n"), action: "Approve with passkey", tone: "pay" };
+    return { title: "Approve payment", rows: this.paymentRows(q, this.payeeName(q)), action: "Approve with passkey", tone: "pay" };
   }
 
   private view(p: PaymentRow, message?: string) {
@@ -865,14 +873,29 @@ export class PaymentService {
   }
 }
 
-function limitsDiff(a: LimitsRow, b: LimitsRow, rate: number | null): string[] {
+function limitsDiff(a: LimitsRow, b: LimitsRow, rate: number | null): PromptRow[] {
   const amount = (sats: number) => (rate ? `${fmtSats(sats)} (≈ ${fmtUsd(satsToUsd(sats, rate))})` : fmtSats(sats));
-  const row = (label: string, x: number, y: number) => `${label}: ${fmtSats(x)}${x === y ? "" : ` → ${amount(y)}`}`;
+  const row = (label: string, x: number, y: number) => ({ label, value: `${fmtSats(x)}${x === y ? "" : ` → ${amount(y)}`}` });
   return [
     row("Per payment", a.per_tx_sats, b.per_tx_sats),
     row("Per day", a.daily_sats, b.daily_sats),
     row("Auto-approve up to", a.require_confirm_above_sats, b.require_confirm_above_sats),
   ];
+}
+
+/** A prompt as plain text, for approval dialogs and code notifications. */
+function promptText(p: Prompt): string {
+  return [p.title, ...(p.rows ?? []).map((r) => `${r.label}: ${r.value}`), ...(p.detail ?? [])].join("\n");
+}
+
+/**
+ * Agent-written text the human will read in an approval: one line, without
+ * control, invisible or direction-changing characters that could fake or hide rows.
+ */
+export function singleLine(value: string, field: string): string {
+  const v = value.normalize("NFKC").trim();
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(v)) throw new UserError(`${field} must be one line of plain text, without control or invisible characters.`);
+  return v;
 }
 
 async function raceTimeout<T>(p: Promise<T>, ms: number): Promise<{ done: true; value: T } | { done: false }> {

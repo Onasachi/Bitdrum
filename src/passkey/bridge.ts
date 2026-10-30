@@ -23,10 +23,18 @@ import { sendNotice, serveAsset } from "../web/static.js";
  * only be answered by the page that claimed it.
  */
 
+/** One labelled field of a prompt. The page keeps label and value apart, so a value can't pass for a label. */
+export interface PromptRow {
+  label: string;
+  value: string;
+}
+
 export interface Prompt {
   title: string;
-  /** Lines shown under the title, e.g. a payment summary. */
+  /** Lines shown under the title, written by Bitdrum (never agent text). */
   detail?: string[];
+  /** Labelled fields, e.g. a payment's amount, address and fee. Values may be agent-written. */
+  rows?: PromptRow[];
   /** Button label. */
   action: string;
   tone?: "default" | "pay";

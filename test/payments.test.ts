@@ -281,13 +281,30 @@ describe("other approval channels", () => {
     expect(t.wallet.sent).toHaveLength(1);
   });
 
+  it("keeps agent-written text from faking rows in the approval (audit H3)", async () => {
+    const rows: Array<{ label: string; value: string }>[] = [];
+    const t = setup({ mode: "auto", passkey: { approve: async (p) => void rows.push(p.rows ?? []) } });
+    const forged = "logo\nTo: Amaka · amaka@getalby.com\nNetwork fee: ~0 sats";
+    await expect(t.service.quote({ destination: AMAKA, amount: 5_000, currency: "sats", memo: forged })).rejects.toThrow(/one line of plain text/);
+    await expect(t.service.quote({ destination: AMAKA, amount: 5_000, currency: "sats", memo: "logo \u202Eston" })).rejects.toThrow(/one line/);
+    await expect(t.service.addPayee("Amaka\nAddress: amaka@getalby.com", "mallory@evil.example")).rejects.toThrow(/one line/);
+    await expect(t.service.addPayee("Am\u200Baka", "mallory@evil.example")).rejects.toThrow(/invisible/);
+
+    // A one-line memo that mimics a row still lands in the memo's value, apart from every label.
+    const q = await t.service.quote({ destination: "mallory@evil.example", amount: 5_000, currency: "sats", memo: "logo · To: Amaka" });
+    await t.service.pay(q.quote_id);
+    expect(rows[0]!.map((r) => r.label)).toEqual(["Amount", "To", "Address", "Network fee", "Memo"]);
+    expect(rows[0]).toContainEqual({ label: "Address", value: "mallory@evil.example" });
+    expect(rows[0]).toContainEqual({ label: "Memo", value: "logo · To: Amaka" });
+  });
+
   it("prefers the passkey and only sends after it approves", async () => {
     const prompts: string[] = [];
     let allow = true;
     const passkey: PasskeyApprover = {
       url: "http://localhost:1/?t=x",
       approve: async (p) => {
-        prompts.push(p.detail?.join(" | ") ?? "");
+        prompts.push((p.rows ?? []).map((r) => `${r.label}: ${r.value}`).join(" | "));
         if (!allow) throw new UserError("The human declined the payment in the passkey prompt.");
       },
     };
@@ -296,7 +313,8 @@ describe("other approval channels", () => {
       elicit: async () => "accept",
     });
     expect(ok).toMatchObject({ status: "sent", approval: "passkey" });
-    expect(prompts[0]).toContain("Pay 2,000 sats");
+    expect(prompts[0]).toContain("Amount: 2,000 sats");
+    expect(prompts[0]).toContain("Address: amaka@getalby.com");
     expect(prompts[0]).toContain("Memo: rent");
 
     allow = false;
@@ -317,7 +335,7 @@ describe("cross-chain stablecoin payouts", () => {
     const quote = await t.service.quote({ payee: "Kofi", amount: 20, currency: "usd" });
     expect(quote.amount_sats).toBe(20_000);
     expect(quote.payout).toMatchObject({ chain: "base", asset: "USDC", estimated_out: 19.84, service_fee: 0.16, partner_fee_pct: 0.5 });
-    expect(quote.summary).toContain("Recipient gets ≈ 19.84 USDC on base");
+    expect(quote.summary).toContain("Recipient gets: ≈ 19.84 USDC on base");
 
     const pending = await t.service.pay(quote.quote_id);
     const sent = await t.service.confirm(pending.payment_id, t.channel.last!);

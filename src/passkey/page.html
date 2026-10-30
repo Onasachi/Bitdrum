@@ -17,6 +17,10 @@
   /* Amounts, addresses and fees: mono, so they can be read back and checked. */
   ul { list-style: none; padding: 0; margin: 0 0 24px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 14px; }
   li { padding: 11px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  /* Labelled rows: the label comes from Bitdrum, the value may not, so they never share a line of text. */
+  li.row { display: grid; grid-template-columns: 7.5em 1fr; gap: 12px; }
+  li.row .k { font-family: var(--sans); font-size: 13px; color: var(--muted); padding-top: 1px; }
+  li.row .v { white-space: pre-wrap; }
 
   .btn { margin-top: 10px; }
   .btn-ink { background: var(--ink); color: var(--bg); }
@@ -76,7 +80,7 @@
     return n;
   }
 
-  function render({ title, detail = [], status, tone, button, secondary, copy }) {
+  function render({ title, detail = [], rows = [], status, tone, button, secondary, copy }) {
     view.replaceChildren();
     view.append(el("h1", {}, title));
     if (copy) {
@@ -87,8 +91,13 @@
       };
       view.append(b);
     }
-    if (detail.length) {
+    if (detail.length || rows.length) {
       const ul = el("ul");
+      for (const { label, value } of rows) {
+        const li = el("li", { className: "row" });
+        li.append(el("span", { className: "k" }, label), el("span", { className: "v" }, value));
+        ul.append(li);
+      }
       for (const line of detail) ul.append(el("li", {}, line));
       view.append(ul);
     }
@@ -150,7 +159,7 @@
         render({ title: "Declined", status: "Nothing was approved.", tone: "err" });
         resolve();
       };
-      render({ title: job.prompt.title, detail: job.prompt.detail, button, secondary });
+      render({ title: job.prompt.title, detail: job.prompt.detail, rows: job.prompt.rows, button, secondary });
       document.title = `• ${job.prompt.title}`;
       window.focus();
     });
