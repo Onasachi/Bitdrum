@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
 import type { ApprovalMode } from "./config.js";
-import { LIMIT_CAPS, now, type Currency, type LimitsRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store } from "./db/index.js";
+import { LIMIT_CAPS, now, type Currency, type LimitsRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import type { Prompt } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
@@ -105,7 +105,11 @@ export class PaymentService {
 
   // ---- payees ----
 
-  async addPayee(name: string, destination: string, note?: string, payout?: Partial<PayoutTarget>) {
+  /**
+   * Saves a payee. While auto-approve is on, a saved payee can be paid
+   * without asking, so saving one then needs the human's approval.
+   */
+  async addPayee(name: string, destination: string, note?: string, payout?: Partial<PayoutTarget>, ctx: RequestContext = {}) {
     const { store } = this.deps;
     const cleanName = name.trim();
     if (!cleanName) throw new UserError("Payee name can't be empty.");
@@ -128,7 +132,7 @@ export class PaymentService {
     } else if (payout?.chain || payout?.asset) {
       throw new UserError("`chain` and `asset` only apply to stablecoin (cross-chain) addresses.");
     }
-    const row = {
+    const row: PayeeRow = {
       id: `pe_${shortId()}`,
       name: cleanName,
       destination: dest.value,
@@ -136,13 +140,47 @@ export class PaymentService {
       note: note ?? null,
       payout_chain: target?.chain ?? null,
       payout_asset: target?.asset ?? null,
+      approved_at: null,
       created_at: now(),
     };
-    store.insertPayee(row);
-    return { payee_id: row.id, name: row.name, destination: row.destination, type: row.dest_type, payout: target };
+    const saved = (approvedBy?: string) => ({
+      payee_id: row.id,
+      name: row.name,
+      destination: row.destination,
+      type: row.dest_type,
+      payout: target,
+      pays_without_asking: row.approved_at !== null,
+      ...(approvedBy ? { approved_by: approvedBy } : {}),
+    });
+
+    const threshold = store.getLimits().require_confirm_above_sats;
+    if (threshold === 0) {
+      store.insertPayee(row);
+      return { ...saved(), note: "Saved. Every payment to this payee still needs the human's approval." };
+    }
+    return this.approveThen(
+      ctx,
+      {
+        title: "Save a payee?",
+        detail: [
+          `Name: ${row.name}`,
+          `Address: ${row.destination}`,
+          ...(target ? [`Pays out: ${target.asset} on ${target.chain}`] : []),
+          `Payments up to ${fmtSats(threshold)} to this payee will go out without asking you.`,
+        ],
+        action: "Approve with passkey",
+      },
+      "check list_payees",
+      (approvedBy) => {
+        row.approved_at = now();
+        store.insertPayee(row);
+        return saved(approvedBy);
+      },
+    );
   }
 
   listPayees() {
+    const threshold = this.deps.store.getLimits().require_confirm_above_sats;
     return this.deps.store.listPayees().map((p) => ({
       payee_id: p.id,
       name: p.name,
@@ -150,6 +188,7 @@ export class PaymentService {
       type: p.dest_type,
       payout: p.payout_chain ? { chain: p.payout_chain, asset: p.payout_asset } : null,
       note: p.note,
+      pays_without_asking: threshold > 0 && p.approved_at !== null,
     }));
   }
 
@@ -360,7 +399,7 @@ export class PaymentService {
       amountSats,
       feeSats: prepared.feeSats,
       spentLast24h: store.spentSince(now() - 86_400),
-      isSavedPayee: !!savedPayee,
+      isApprovedPayee: savedPayee?.approved_at != null,
       limits: store.getLimits(),
     });
     if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent. Only the human can raise limits (set_limits needs their approval).`);
@@ -414,7 +453,7 @@ export class PaymentService {
       amountSats: quote.amount_sats,
       feeSats: quote.fee_sats,
       spentLast24h: store.spentSince(now() - 86_400),
-      isSavedPayee: quote.payee_id !== null,
+      isApprovedPayee: this.isApprovedPayee(quote),
       limits: store.getLimits(),
     });
     if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent.`);
@@ -575,12 +614,26 @@ export class PaymentService {
       return { status: "applied", limits: this.limitsView(next) };
     }
 
+    // Raising the auto-approve threshold lets saved payees be paid without
+    // asking, so the human sees exactly which ones, and approves them with it.
+    const covered = next.require_confirm_above_sats > current.require_confirm_above_sats ? this.deps.store.listPayees() : [];
     return this.approveThen(
       ctx,
-      { title: "Raise spending limits?", detail: limitsDiff(current, next, rate), action: "Approve with passkey" },
+      {
+        title: "Raise spending limits?",
+        detail: [
+          ...limitsDiff(current, next, rate),
+          ...covered.map((p) => `Paid without asking: ${p.name} · ${p.destination}`),
+        ],
+        action: "Approve with passkey",
+      },
       "check get_limits",
       (approvedBy) => {
         this.deps.store.setLimits(next);
+        this.deps.store.approvePayees(
+          covered.map((p) => p.id),
+          now(),
+        );
         return { status: "applied", approved_by: approvedBy, limits: this.limitsView(next) };
       },
     );
@@ -685,7 +738,7 @@ export class PaymentService {
       feeSats: quote.fee_sats,
       // Exclude this payment, which already counts as `sending`.
       spentLast24h: store.spentSince(now() - 86_400) - (quote.amount_sats + quote.fee_sats),
-      isSavedPayee: quote.payee_id !== null,
+      isApprovedPayee: this.isApprovedPayee(quote),
       limits: store.getLimits(),
     });
     if (!decision.allowed) return fail(decision.reason);
@@ -731,6 +784,12 @@ export class PaymentService {
     const p = this.deps.store.getPayment(id);
     if (!p) throw new UserError(`No payment ${id}.`);
     return p;
+  }
+
+  /** Only a payee the human approved can be paid without asking, and only to the address they approved. */
+  private isApprovedPayee(q: QuoteRow): boolean {
+    const payee = q.payee_id ? this.deps.store.getPayee(q.payee_id) : undefined;
+    return payee?.approved_at != null && payee.destination === q.destination;
   }
 
   private payeeName(q: QuoteRow): string | undefined {
@@ -800,7 +859,7 @@ export class PaymentService {
       spent_last_24h_sats: this.deps.store.spentSince(now() - 86_400),
       note:
         l.require_confirm_above_sats > 0
-          ? `Payments up to ${fmtSats(l.require_confirm_above_sats)} to saved payees go out without asking; everything else needs the human's approval.`
+          ? `Payments up to ${fmtSats(l.require_confirm_above_sats)} to payees the human approved go out without asking (see pays_without_asking in list_payees); everything else needs their approval.`
           : "Every payment needs the human's approval.",
     };
   }

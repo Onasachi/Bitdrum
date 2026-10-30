@@ -185,9 +185,9 @@ export function createServer(rt: Runtime): McpServer {
 
   tool(
     "add_payee",
-    "Save a person to pay later: a Lightning address (name@domain), LNURL, Spark address, or a USDC/USDT address with its chain and asset.",
+    "Save a person to pay later: a Lightning address (name@domain), LNURL, Spark address, or a USDC/USDT address with its chain and asset. While auto-approve is on, the human approves the new payee.",
     { name: z.string().min(1).max(80), destination: z.string().min(3), chain, asset, note: z.string().max(280).optional() },
-    (a) => s.addPayee(a.name, a.destination, a.note, { chain: a.chain, asset: a.asset }),
+    (a) => s.addPayee(a.name, a.destination, a.note, { chain: a.chain, asset: a.asset }, ctx()),
   );
 
   tool(

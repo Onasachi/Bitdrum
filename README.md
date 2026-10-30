@@ -113,6 +113,8 @@ Passkey page on bitdrum.xyz ◀── you approve with Face ID ─────�
 
 **Limits.** A per-payment limit (default 50,000 sats) and a rolling 24-hour limit (default 200,000 sats) are checked at quote time and again right before sending. Tightening applies at once; raising needs your passkey. Dollar limits are converted to sats at the live rate. No approval can lift them past hard ceilings: 10,000,000 sats (0.1 BTC) per payment and per day, and at most 100,000 sats per payment without asking.
 
+**Auto-approve.** Off by default. If you turn it on, small payments go out without asking only to payees *you* approved: the approval that turns it on lists the payees it covers, and while it's on, saving a new payee needs your passkey. Your agent can still save payees, but saving one earns it no trust.
+
 **Sign-in.** One connector URL for everyone, with OAuth following the MCP authorization spec: protected resource metadata (RFC 9728), server metadata (RFC 8414), dynamic client registration (RFC 7591), PKCE S256 only, single-use codes, 24 h access tokens and rotating 90-day refresh tokens, all stored hashed. Signing in from another Claude account reaches the same wallet.
 
 **Custody, honestly.** Keys come from your passkey and are never stored, but on the hosted service the server holds your wallet's keys in memory while it is unlocked, to sign payments. Idle wallets close after 20 minutes. For full self-custody, run Bitdrum yourself (below), keeping in mind that a local server is only as safe as the machine it shares with your agent.
@@ -127,7 +129,7 @@ Passkey page on bitdrum.xyz ◀── you approve with Face ID ─────�
 | `fund_wallet` | Lightning invoice (in sats or dollars), Bitcoin address or Spark address to top up |
 | `set_bitcoin_usd` | Hold the balance in Bitcoin USD (USDB) or back in sats; needs approval |
 | `list_deposits` / `claim_deposit` | On-chain deposits waiting to be claimed (e.g. when fees were high), and claiming one; needs approval |
-| `add_payee` / `list_payees` / `remove_payee` | Payee book: Lightning address, LNURL, Spark address, or stablecoin address + chain + asset |
+| `add_payee` / `list_payees` / `remove_payee` | Payee book: Lightning address, LNURL, Spark address, or stablecoin address + chain + asset. While auto-approve is on, saving a payee needs approval |
 | `list_payout_routes` | Chains and assets a stablecoin address can be paid on |
 | `quote_payment` | Amount in sats or USD, converted at the live rate; fees, payout estimate and limit check. Moves no money |
 | `pay` | Start a payment; the human approves it |

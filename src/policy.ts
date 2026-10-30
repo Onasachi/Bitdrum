@@ -6,8 +6,8 @@ export interface PolicyInput {
   feeSats: number;
   /** Sats already spent in the rolling 24h window. */
   spentLast24h: number;
-  /** Destination is in the user's saved payee book. */
-  isSavedPayee: boolean;
+  /** Destination is a saved payee the human approved to be paid without asking. */
+  isApprovedPayee: boolean;
   limits: LimitsRow;
 }
 
@@ -17,10 +17,11 @@ export type PolicyDecision =
 
 /**
  * Hard limits always apply. Human confirmation can only be skipped for
- * small payments (<= require_confirm_above) to saved payees.
+ * small payments (<= require_confirm_above) to payees the human approved:
+ * the agent can save payees, so being saved alone earns no trust.
  */
 export function evaluatePayment(input: PolicyInput): PolicyDecision {
-  const { amountSats, feeSats, spentLast24h, isSavedPayee, limits } = input;
+  const { amountSats, feeSats, spentLast24h, isApprovedPayee, limits } = input;
   const total = amountSats + feeSats;
   if (amountSats > limits.per_tx_sats) {
     return {
@@ -35,15 +36,15 @@ export function evaluatePayment(input: PolicyInput): PolicyDecision {
       reason: `blocked by policy: daily limit is ${fmtSats(limits.daily_sats)}, ${fmtSats(left)} left today, this payment needs ${fmtSats(total)} including fees`,
     };
   }
-  if (isSavedPayee && amountSats <= limits.require_confirm_above_sats) {
-    return { allowed: true, needsConfirmation: false, reason: "saved payee under the confirmation threshold" };
+  if (isApprovedPayee && amountSats <= limits.require_confirm_above_sats) {
+    return { allowed: true, needsConfirmation: false, reason: "approved payee under the confirmation threshold" };
   }
   return {
     allowed: true,
     needsConfirmation: true,
-    reason: isSavedPayee
+    reason: isApprovedPayee
       ? `amount is above the auto-approve threshold of ${fmtSats(limits.require_confirm_above_sats)}`
-      : "destination is not a saved payee",
+      : "destination is not a payee the human approved for payments without asking",
   };
 }
 

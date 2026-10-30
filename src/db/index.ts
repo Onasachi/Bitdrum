@@ -20,6 +20,11 @@ export interface PayeeRow {
   /** Cross-chain payees: where the stablecoin lands. */
   payout_chain: string | null;
   payout_asset: string | null;
+  /**
+   * When the human approved this payee to be paid without asking (up to the
+   * auto-approve threshold). Null: every payment to it needs their approval.
+   */
+  approved_at: number | null;
   created_at: number;
 }
 
@@ -89,6 +94,7 @@ CREATE TABLE IF NOT EXISTS payees (
   note        TEXT,
   payout_chain TEXT,
   payout_asset TEXT,
+  approved_at INTEGER,
   created_at  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS quotes (
@@ -155,6 +161,9 @@ export class Store {
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SCHEMA);
+    // Payees saved before approvals existed start unapproved.
+    const payeeColumns = this.db.prepare("PRAGMA table_info(payees)").all() as Array<{ name: string }>;
+    if (!payeeColumns.some((c) => c.name === "approved_at")) this.db.exec("ALTER TABLE payees ADD COLUMN approved_at INTEGER");
     this.db
       .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
       .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);
@@ -168,8 +177,15 @@ export class Store {
 
   insertPayee(p: PayeeRow): void {
     this.db
-      .prepare("INSERT INTO payees (id, name, destination, dest_type, note, payout_chain, payout_asset, created_at) VALUES (@id, @name, @destination, @dest_type, @note, @payout_chain, @payout_asset, @created_at)")
+      .prepare(
+        "INSERT INTO payees (id, name, destination, dest_type, note, payout_chain, payout_asset, approved_at, created_at) VALUES (@id, @name, @destination, @dest_type, @note, @payout_chain, @payout_asset, @approved_at, @created_at)",
+      )
       .run(p);
+  }
+
+  approvePayees(ids: string[], at: number): void {
+    const stmt = this.db.prepare("UPDATE payees SET approved_at = ? WHERE id = ? AND approved_at IS NULL");
+    this.db.transaction(() => ids.forEach((id) => stmt.run(at, id)))();
   }
 
   getPayee(id: string): PayeeRow | undefined {

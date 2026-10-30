@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { beforeEach, describe, expect, it } from "vitest";
 import { ApprovalCodes, type CodeChannel } from "../src/approvals.js";
 import { applyLegacyEnv, checkEnvNames, loadConfig, type ApprovalMode } from "../src/config.js";
@@ -160,14 +161,19 @@ describe("payments with confirmation codes", () => {
 });
 
 describe("policy and limits", () => {
-  it("auto-approves small payments to saved payees only", async () => {
+  it("auto-approves small payments to approved payees only", async () => {
     const t = setup();
     // Raising the threshold is a loosening, so it needs the human's code first.
     const change = await t.service.setLimits({ require_confirm_above: 2_000, currency: "sats" });
     expect(change).toMatchObject({ status: "awaiting_confirmation" });
     await t.service.confirmLimits((change as { change_id: string }).change_id, t.channel.last!);
 
-    await t.service.addPayee("Amaka", AMAKA);
+    // With auto-approve on, saving a payee needs the human too.
+    const saving = await t.service.addPayee("Amaka", AMAKA);
+    expect(saving).toMatchObject({ status: "awaiting_confirmation" });
+    expect(t.channel.body).toContain("Payments up to 2,000 sats to this payee will go out without asking you.");
+    expect(await t.service.confirmAction(saving.action_id as string, t.channel.last!)).toMatchObject({ name: "Amaka", pays_without_asking: true });
+
     const small = await t.service.pay((await t.service.quote({ payee: "Amaka", amount: 1_500, currency: "sats" })).quote_id);
     expect(small).toMatchObject({ status: "sent", approval: "auto" });
 
@@ -176,6 +182,53 @@ describe("policy and limits", () => {
 
     const big = await t.service.pay((await t.service.quote({ payee: "Amaka", amount: 2_500, currency: "sats" })).quote_id);
     expect(big.status).toBe("awaiting_confirmation");
+  });
+
+  it("won't let the agent create a payee it can pay without asking (audit H2)", async () => {
+    const t = setup();
+    // Payees saved while auto-approve is off are just an address book.
+    await t.service.addPayee("Amaka", AMAKA);
+    expect(t.service.listPayees()[0]).toMatchObject({ name: "Amaka", pays_without_asking: false });
+
+    // Turning auto-approve on shows the human exactly who it covers.
+    const change = await t.service.setLimits({ require_confirm_above: 2_000, currency: "sats" });
+    expect(t.channel.body).toContain("Paid without asking: Amaka · amaka@getalby.com");
+    await t.service.confirmAction(change.action_id as string, t.channel.last!);
+    expect(t.service.listPayees()[0]).toMatchObject({ pays_without_asking: true });
+
+    // The audit's attack: save an attacker payee, then pay it under the threshold.
+    const saving = await t.service.addPayee("Amaka 2", "attacker@evil.example");
+    expect(saving).toMatchObject({ status: "awaiting_confirmation" });
+    expect(t.service.listPayees()).toHaveLength(1); // nothing saved until the human approves
+    const q = await t.service.quote({ destination: "attacker@evil.example", amount: 1_500, currency: "sats" });
+    expect(q.needs_human_approval).toBe(true);
+    expect((await t.service.pay(q.quote_id)).status).toBe("awaiting_confirmation");
+    expect(t.wallet.sent).toHaveLength(0);
+  });
+
+  it("adds the approval column to an existing database", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-db-"));
+    const file = path.join(dir, "lightpay.db");
+    try {
+      const old = new Database(file);
+      old.exec(`CREATE TABLE payees (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, destination TEXT NOT NULL,
+        dest_type TEXT NOT NULL, note TEXT, payout_chain TEXT, payout_asset TEXT, created_at INTEGER NOT NULL)`);
+      old.prepare("INSERT INTO payees VALUES ('pe_1', 'Amaka', ?, 'lightning_address', NULL, NULL, NULL, 1)").run(AMAKA);
+      old.close();
+      const store = new Store(file);
+      expect(store.listPayees()[0]).toMatchObject({ name: "Amaka", approved_at: null });
+      store.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats payees saved before approvals existed as unapproved", async () => {
+    const t = setup();
+    await t.service.addPayee("Amaka", AMAKA);
+    t.store.setLimits({ per_tx_sats: 50_000, daily_sats: 200_000, require_confirm_above_sats: 2_000 });
+    const p = await t.service.pay((await t.service.quote({ payee: "Amaka", amount: 1_000, currency: "sats" })).quote_id);
+    expect(p.status).toBe("awaiting_confirmation");
   });
 
   it("refuses unbounded limits, so one approval can't remove them (audit H1)", async () => {
