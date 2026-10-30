@@ -13,7 +13,7 @@ import { readBody, requestToken, serveSdkFile } from "./passkey/bridge.js";
 import { OAuthServer } from "./oauth.js";
 import { log } from "./runtime.js";
 import { createServer } from "./server.js";
-import { sendNotice, serveAsset } from "./web/static.js";
+import { pageHeaders, sendNotice, serveAsset } from "./web/static.js";
 
 const LANDING_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "landing.html");
 const SIGNUPS_PER_IP_PER_HOUR = 10;
@@ -77,6 +77,18 @@ export interface HttpOptions {
  * works in the Claude mobile apps. Each user's passkey page is served on the
  * same origin, so approvals happen with their Face ID.
  */
+const escAttr = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+/** The landing page with the origin filled in, and the hashes its CSP allows for its inline scripts. */
+function landingPage(origin: string): { html: string; hashes: string[] } {
+  const html = fs.readFileSync(LANDING_FILE, "utf8").replaceAll("__ORIGIN__", escAttr(origin));
+  const hashes = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => crypto.createHash("sha256").update(m[1]!).digest("base64"));
+  return { html, hashes };
+}
+
+/** A request path fit for logs: personal connector tokens removed (audit L10). */
+const logPath = (url: string | undefined) => (url ?? "").split("?")[0]!.replace(/^\/mcp\/[^/]+/, "/mcp/<token>");
+
 export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{ server: http.Server; hub: Hub }> {
   const hub = new Hub(config, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs });
   const sessions = new Map<string, { transport: StreamableHTTPServerTransport; userId: string }>();
@@ -92,9 +104,17 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
 
   const oauth = new OAuthServer({ origin: opts.origin, dataDir: config.dataDir, hub, allow, allowRegister: hourlyLimiter(REGISTRATIONS_PER_IP_PER_HOUR) });
 
+  const landing = landingPage(opts.origin);
+
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     const sessionId = req.headers["mcp-session-id"];
-    const body = req.method === "POST" ? JSON.parse((await readBody(req)) || "null") : undefined;
+    let body: unknown;
+    try {
+      body = req.method === "POST" ? JSON.parse((await readBody(req)) || "null") : undefined;
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" }, id: null }));
+      return;
+    }
 
     const existing = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
     if (existing && existing.userId === userId) {
@@ -179,9 +199,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
 
     const token = requestToken(req);
     if (p === "/" && !token && req.method === "GET") {
-      res
-        .writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache", "X-Frame-Options": "DENY" })
-        .end(fs.readFileSync(LANDING_FILE, "utf8").replaceAll("__ORIGIN__", opts.origin));
+      res.writeHead(200, { ...pageHeaders(landing.hashes), "Cache-Control": "no-cache" }).end(landing.html);
       return;
     }
     if (p === "/" || p.startsWith("/api/")) {
@@ -195,8 +213,10 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
 
   const server = http.createServer((req, res) => {
     route(req, res).catch((err) => {
-      log(`http ${req.method} ${req.url?.split("?")[0]} failed: ${errorMessage(err)}`);
-      if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" }).end(`Error: ${errorMessage(err)}`);
+      // Details stay in the log; the caller, maybe unauthenticated, gets a reference (audit M14).
+      const ref = crypto.randomBytes(4).toString("hex");
+      log(`http ${req.method} ${logPath(req.url)} failed [${ref}]: ${errorMessage(err)}`);
+      if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain", "X-Content-Type-Options": "nosniff" }).end(`Something went wrong (ref ${ref}).`);
     });
   });
 

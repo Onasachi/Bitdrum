@@ -91,7 +91,8 @@ export function createServer(rt: Runtime): McpServer {
           rt.store.audit(name, safeArgs, true, redactTokens(text));
           return { content: [{ type: "text", text }] };
         } catch (err) {
-          const message = err instanceof UserError ? err.message : `Internal error: ${errorMessage(err)}`;
+          // File paths say nothing useful to the agent and something to an attacker (audit M14).
+          const message = err instanceof UserError ? err.message : `Internal error: ${errorMessage(err).replace(/(?:\/[\w.@-]+){2,}/g, "<path>")}`;
           if (!(err instanceof UserError)) log(`${name} failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
           rt.store.audit(name, safeArgs, false, redactTokens(message));
           return { content: [{ type: "text", text: message }], isError: true };

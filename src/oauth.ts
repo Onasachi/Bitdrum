@@ -432,7 +432,7 @@ async function formOrJson(req: http.IncomingMessage): Promise<URLSearchParams> {
 }
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", ...CORS }).end(JSON.stringify(body));
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...CORS }).end(JSON.stringify(body));
 }
 
 function validRedirect(uri: string): boolean {
@@ -458,6 +458,7 @@ function page(res: http.ServerResponse, status: number, html: string): true {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy":
         "default-src 'none'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'",
     })

@@ -37,7 +37,7 @@ function oneOf<T extends string>(name: string, value: string | undefined, allowe
   throw new Error(`${name} must be one of ${allowed.join(", ")} (got "${value}")`);
 }
 
-function positiveInt(name: string, value: string | undefined, fallback: number): number {
+export function positiveInt(name: string, value: string | undefined, fallback: number): number {
   if (value === undefined || value === "") return fallback;
   const n = Number(value);
   if (!Number.isInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer (got "${value}")`);
@@ -107,6 +107,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     desktopNotify: env.BITDRUM_DESKTOP_NOTIFY !== "0" && process.platform === "darwin",
     quoteTtlSecs: positiveInt("BITDRUM_QUOTE_TTL_SECS", env.BITDRUM_QUOTE_TTL_SECS, 300),
     approvalTtlSecs: positiveInt("BITDRUM_APPROVAL_TTL_SECS", env.BITDRUM_APPROVAL_TTL_SECS, 600),
-    partnerFeePct: env.BITDRUM_PARTNER_FEE_PCT ? Number(env.BITDRUM_PARTNER_FEE_PCT) : 0.5,
+    partnerFeePct: percent("BITDRUM_PARTNER_FEE_PCT", env.BITDRUM_PARTNER_FEE_PCT, 0.5),
   };
+}
+
+/** A fee percentage within what the Breez partner portal allows (audit L12: NaN used to slip through). */
+function percent(name: string, value: string | undefined, fallback: number): number {
+  if (value === undefined || value === "") return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error(`${name} must be a percentage from 0 to 10 (got "${value}")`);
+  return n;
 }

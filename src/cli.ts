@@ -3,7 +3,7 @@ import "./stdio-guard.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { checkEnvNames, loadConfig, loadEnvFiles, type AppConfig } from "./config.js";
+import { checkEnvNames, loadConfig, loadEnvFiles, positiveInt, type AppConfig } from "./config.js";
 import { PasskeyKeys } from "./passkey/index.js";
 import { serveHttp } from "./http.js";
 import { installEgressGuard } from "./net.js";
@@ -52,17 +52,21 @@ async function serveRemote(config: AppConfig): Promise<void> {
   if (secret !== undefined && (secret.length < 24 || !/^[A-Za-z0-9_-]+$/.test(secret))) {
     throw new Error("BITDRUM_SECRET must be at least 24 characters of letters, digits, - or _. It guards the owner's connector URL.");
   }
-  const port = Number(process.env.PORT ?? 8787);
+  const port = positiveInt("PORT", process.env.PORT, 8787);
   const origin = (process.env.BITDRUM_PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${port}`).replace(/\/+$/, "");
   if (!origin.startsWith("https://") && !origin.startsWith("http://localhost")) {
     throw new Error(`The public URL must be https (got ${origin}). Passkeys only work on secure origins.`);
+  }
+  // Just scheme, host and port: it is written into pages and compared with Origin headers (audit L5).
+  if (URL.canParse(origin) === false || new URL(origin).origin !== origin) {
+    throw new Error(`The public URL must be an origin like https://bitdrum.xyz, with no path (got ${origin}).`);
   }
   const { server, hub } = await serveHttp(config, {
     port,
     origin,
     ownerSecret: secret,
-    maxActive: Number(process.env.BITDRUM_MAX_ACTIVE_WALLETS ?? 20),
-    idleMs: Number(process.env.BITDRUM_IDLE_MINUTES ?? 20) * 60_000,
+    maxActive: positiveInt("BITDRUM_MAX_ACTIVE_WALLETS", process.env.BITDRUM_MAX_ACTIVE_WALLETS, 20),
+    idleMs: positiveInt("BITDRUM_IDLE_MINUTES", process.env.BITDRUM_IDLE_MINUTES, 20) * 60_000,
     // An explicit public URL (a custom domain) is canonical; send the platform address there.
     canonicalRedirect: Boolean(process.env.BITDRUM_PUBLIC_URL),
   });

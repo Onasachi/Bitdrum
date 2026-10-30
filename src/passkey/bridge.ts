@@ -126,7 +126,8 @@ export class PasskeyBridge {
           if (!handled) res.writeHead(404).end();
         })
         .catch((err) => {
-          res.writeHead(500).end(String(err));
+          this.opts.log?.(`passkey page request failed: ${err instanceof Error ? err.message : String(err)}`);
+          if (!res.headersSent) res.writeHead(500).end("Something went wrong.");
         });
     });
     await new Promise<void>((resolve, reject) => {
@@ -265,13 +266,18 @@ export class PasskeyBridge {
     if (url.pathname === "/" && req.method === "GET") {
       const html = fs
         .readFileSync(PAGE_FILE, "utf8")
-        .replace("__CONFIG__", JSON.stringify({ token: this.token, rpId: this.rpId, rpName: this.opts.rpName, userName: this.opts.userName }));
+        // JSON inside a <script>: escape "<" so no value can close the tag (audit L4).
+        .replace("__CONFIG__", () =>
+          JSON.stringify({ token: this.token, rpId: this.rpId, rpName: this.opts.rpName, userName: this.opts.userName }).replace(/</g, "\\u003c"),
+        );
       res
         .writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
-          "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+          "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
           "Referrer-Policy": "no-referrer",
+          "X-Frame-Options": "DENY",
+          "X-Content-Type-Options": "nosniff",
         })
         .end(html);
       return true;
@@ -330,7 +336,7 @@ export function serveSdkFile(rel: string, res: http.ServerResponse): void {
     return;
   }
   const type = file.endsWith(".wasm") ? "application/wasm" : file.endsWith(".js") ? "text/javascript" : "application/octet-stream";
-  res.writeHead(200, { "Content-Type": type, "Cache-Control": "max-age=3600" });
+  res.writeHead(200, { "Content-Type": type, "Cache-Control": "max-age=3600", "X-Content-Type-Options": "nosniff" });
   fs.createReadStream(file).pipe(res);
 }
 

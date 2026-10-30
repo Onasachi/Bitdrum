@@ -26,8 +26,20 @@ export function serveAsset(rel: string, res: http.ServerResponse): void {
     res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
     return;
   }
-  res.writeHead(200, { "Content-Type": type, "Cache-Control": "public, max-age=3600" });
+  res.writeHead(200, { "Content-Type": type, "Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff" });
   fs.createReadStream(file).pipe(res);
+}
+
+/** Headers for Bitdrum's own HTML pages: no framing, no sniffing, no third-party anything. */
+export function pageHeaders(scriptHashes: string[] = []): Record<string, string> {
+  const scripts = scriptHashes.length ? scriptHashes.map((h) => `'sha256-${h}'`).join(" ") : "'none'";
+  return {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Security-Policy": `default-src 'none'; script-src ${scripts}; style-src 'self' 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  };
 }
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -58,5 +70,5 @@ export function noticePage(title: string, message: string): string {
 
 /** Sends `noticePage` with the right headers. */
 export function sendNotice(res: http.ServerResponse, status: number, title: string, message: string): void {
-  res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }).end(noticePage(title, message));
+  res.writeHead(status, { ...pageHeaders(), "Cache-Control": "no-store" }).end(noticePage(title, message));
 }

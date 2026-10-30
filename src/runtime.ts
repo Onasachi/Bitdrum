@@ -27,6 +27,7 @@ export class WalletSession {
   private wallet?: WalletProvider;
   private opening?: Promise<WalletProvider>;
   private lastError?: string;
+  private closed = false;
 
   constructor(
     private readonly open: () => Promise<WalletProvider>,
@@ -39,10 +40,16 @@ export class WalletSession {
   }
 
   async get(waitMs = this.defaultWaitMs): Promise<WalletProvider> {
+    if (this.closed) throw new UserError("This wallet session was closed. Call the tool again.");
     if (this.wallet) return this.wallet;
     if (!this.opening) {
       this.opening = this.open().then(
-        (w) => {
+        async (w) => {
+          // Closed while unlocking (idle eviction, shutdown): don't leave a connection behind (audit L1).
+          if (this.closed) {
+            await w.close().catch(() => {});
+            throw new Error("the wallet session closed while unlocking");
+          }
           this.wallet = w;
           this.lastError = undefined;
           return w;
@@ -73,6 +80,7 @@ export class WalletSession {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     await this.wallet?.close();
   }
 }
