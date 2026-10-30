@@ -1,7 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Finish, Hub } from "../src/hosted.js";
 import { OAuthServer } from "../src/oauth.js";
@@ -100,6 +102,61 @@ describe("OAuth consent (audit H5, M13)", () => {
     expect(ok.headers.get("location")).toBe(`${ORIGIN}/?t=signup`);
     expect(started[0]).toMatchObject({ kind: "signup", client: "Claude (claude.ai)", finish: { to: "Claude (claude.ai)" } });
     expect((started[0]!.finish as { redirect: string }).redirect).toMatch(/^https:\/\/claude\.ai\/api\/mcp\/auth_callback\?code=/);
+  });
+
+  it("rotates refresh tokens, ends a family on reuse, and revokes (audit M1, M2)", async () => {
+    const { client_id } = (await (await register({ client_name: "Claude", redirect_uris: [CLAUDE] })).json()) as { client_id: string };
+    const token = async (body: Record<string, string>) => {
+      const res = await fetch(`${base}/token`, { method: "POST", body: new URLSearchParams({ client_id, ...body }) });
+      return { status: res.status, body: (await res.json()) as { access_token: string; refresh_token: string; error?: string } };
+    };
+    /** The whole browser flow: consent page, passkey sign-in (stubbed), code for tokens with PKCE. */
+    const signIn = async () => {
+      const verifier = crypto.randomBytes(32).toString("base64url");
+      const params = authorizeParams(client_id, CLAUDE, { code_challenge: crypto.createHash("sha256").update(verifier).digest("base64url") });
+      const page = await consent(params);
+      started.length = 0;
+      await fetch(`${base}/authorize`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: `bd_csrf=${page.cookie}`, Origin: ORIGIN },
+        body: new URLSearchParams({ ...Object.fromEntries(params), csrf: page.csrf!, choice: "signin" }),
+      });
+      const code = new URL((started[0]!.finish as { redirect: string }).redirect).searchParams.get("code")!;
+      const res = await token({ grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CLAUDE });
+      expect(res.status).toBe(200);
+      return res.body;
+    };
+    const userFor = (access: string) => oauth.userFor({ headers: { authorization: `Bearer ${access}` } } as unknown as http.IncomingMessage);
+
+    const first = await signIn();
+    expect(userFor(first.access_token)).toBe("u_old");
+    const second = await token({ grant_type: "refresh_token", refresh_token: first.refresh_token });
+    expect(second.status).toBe(200);
+    // An immediate replay of the old token is treated as a retry: refused, but nobody is signed out.
+    expect((await token({ grant_type: "refresh_token", refresh_token: first.refresh_token })).body.error).toBe("invalid_grant");
+    expect(userFor(second.body.access_token)).toBe("u_old");
+
+    // A replay later means someone else holds the chain: the whole family ends.
+    const db = new Database(path.join(dir, "oauth.db"));
+    db.prepare("UPDATE tokens SET used_at = used_at - 3600 WHERE used_at IS NOT NULL").run();
+    db.close();
+    expect((await token({ grant_type: "refresh_token", refresh_token: first.refresh_token })).body.error).toBe("invalid_grant");
+    expect(userFor(second.body.access_token)).toBeUndefined();
+    expect((await token({ grant_type: "refresh_token", refresh_token: second.body.refresh_token })).body.error).toBe("invalid_grant");
+
+    // RFC 7009: revoking a refresh token ends its access tokens too; unknown tokens get the same 200.
+    const third = await signIn();
+    expect((await fetch(`${base}/revoke`, { method: "POST", body: new URLSearchParams({ token: third.refresh_token }) })).status).toBe(200);
+    expect(userFor(third.access_token)).toBeUndefined();
+    expect((await fetch(`${base}/revoke`, { method: "POST", body: new URLSearchParams({ token: "not-a-token" }) })).status).toBe(200);
+
+    // Signing out everywhere, as recovering the connector link does.
+    const fourth = await signIn();
+    const fifth = await signIn();
+    expect(oauth.revokeUser("u_old")).toBe(4);
+    expect(userFor(fourth.access_token)).toBeUndefined();
+    expect(userFor(fifth.access_token)).toBeUndefined();
   });
 
   it("refuses tokens for another resource (audit L15)", async () => {

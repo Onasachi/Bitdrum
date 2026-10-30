@@ -280,12 +280,13 @@ function present(bridge: PasskeyBridge, f: Finish): Promise<unknown> {
   return bridge.call("show", [], f.show);
 }
 
-export function connectorPrompt(title: string, url: string): Prompt {
+export function connectorPrompt(title: string, url: string, signedOut = false): Prompt {
   return {
     title,
     copy: url,
     detail: [
       "This is your personal connector URL. Keep it private, like a password.",
+      ...(signedOut ? ["Your old connector URL stopped working, and every app connected to your wallet was signed out. Connect again where you use Bitdrum."] : []),
       "On claude.ai (web or desktop): Settings → Connectors → Add custom connector → paste it.",
       "Then ask Claude in any chat, including the iPhone app: \"What's my Bitdrum balance?\"",
       "Payments always need your Face ID / passkey.",

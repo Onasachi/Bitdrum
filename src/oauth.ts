@@ -16,7 +16,9 @@ import { readBody } from "./passkey/bridge.js";
 
 const CODE_TTL = 10 * 60;
 const ACCESS_TTL = 24 * 3600;
-const REFRESH_TTL = 90 * 24 * 3600;
+const REFRESH_TTL = 30 * 24 * 3600;
+/** A rotated refresh token presented again within this window is a client retry, not theft. */
+const REUSE_GRACE = 60;
 
 const hash = (v: string) => crypto.createHash("sha256").update(v).digest("hex");
 const randomToken = () => crypto.randomBytes(32).toString("base64url");
@@ -47,6 +49,10 @@ class OAuthStore {
         code_challenge TEXT NOT NULL, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
     `);
+    // Token families (one per sign-in) and rotation marks, for revocation and reuse detection.
+    const columns = (this.db.prepare("PRAGMA table_info(tokens)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!columns.includes("family")) this.db.exec("ALTER TABLE tokens ADD COLUMN family TEXT");
+    if (!columns.includes("used_at")) this.db.exec("ALTER TABLE tokens ADD COLUMN used_at INTEGER");
   }
 
   /** Registers a client. Identical metadata gets the same (public) client id back, so repeat registrations don't pile up. */
@@ -85,12 +91,15 @@ class OAuthStore {
     return row;
   }
 
-  issue(clientId: string, userId: string) {
+  /** Issues an access and refresh token pair. A sign-in starts a family; refreshing continues it. */
+  issue(clientId: string, userId: string, family = randomToken()) {
     const access = randomToken();
     const refresh = randomToken();
-    const insert = this.db.prepare("INSERT INTO tokens VALUES (?, ?, ?, ?, ?)");
-    insert.run(hash(access), "access", clientId, userId, now() + ACCESS_TTL);
-    insert.run(hash(refresh), "refresh", clientId, userId, now() + REFRESH_TTL);
+    const insert = this.db.prepare(
+      "INSERT INTO tokens (token_hash, kind, client_id, user_id, expires_at, family, used_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+    );
+    insert.run(hash(access), "access", clientId, userId, now() + ACCESS_TTL, family);
+    insert.run(hash(refresh), "refresh", clientId, userId, now() + REFRESH_TTL, family);
     this.db.prepare("DELETE FROM tokens WHERE expires_at < ?").run(now());
     return { access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL, refresh_token: refresh, scope: "bitdrum" };
   }
@@ -102,14 +111,41 @@ class OAuthStore {
     return row?.user_id;
   }
 
-  /** Refresh tokens rotate: the presented one is consumed. */
-  takeRefresh(token: string, clientId: string): string | undefined {
+  /**
+   * Refresh tokens rotate: the presented one is marked used and kept until
+   * it expires. Presenting a used one again means two parties hold the
+   * chain, so the whole family is revoked (audit M2), unless it's an
+   * immediate retry of the same rotation.
+   */
+  takeRefresh(token: string, clientId: string): { userId: string; family: string } | undefined {
     const row = this.db
-      .prepare("SELECT user_id, client_id FROM tokens WHERE token_hash = ? AND kind = 'refresh' AND expires_at > ?")
-      .get(hash(token), now()) as { user_id: string; client_id: string } | undefined;
+      .prepare("SELECT user_id, client_id, family, used_at FROM tokens WHERE token_hash = ? AND kind = 'refresh' AND expires_at > ?")
+      .get(hash(token), now()) as { user_id: string; client_id: string; family: string | null; used_at: number | null } | undefined;
     if (!row || row.client_id !== clientId) return undefined;
-    this.db.prepare("DELETE FROM tokens WHERE token_hash = ?").run(hash(token));
-    return row.user_id;
+    const family = row.family ?? hash(token);
+    if (row.used_at !== null) {
+      if (now() - row.used_at > REUSE_GRACE) this.revokeFamily(family);
+      return undefined;
+    }
+    const claimed = this.db.prepare("UPDATE tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL").run(now(), hash(token));
+    return claimed.changes === 1 ? { userId: row.user_id, family } : undefined;
+  }
+
+  /** Revokes the family a token belongs to (RFC 7009). Unknown tokens are ignored. */
+  revoke(token: string): void {
+    const row = this.db.prepare("SELECT family FROM tokens WHERE token_hash = ?").get(hash(token)) as { family: string | null } | undefined;
+    if (!row) return;
+    if (row.family) this.revokeFamily(row.family);
+    else this.db.prepare("DELETE FROM tokens WHERE token_hash = ?").run(hash(token));
+  }
+
+  private revokeFamily(family: string): void {
+    this.db.prepare("DELETE FROM tokens WHERE family = ?").run(family);
+  }
+
+  /** Signs a user out of every connected app. */
+  revokeUser(userId: string): number {
+    return this.db.prepare("DELETE FROM tokens WHERE user_id = ?").run(userId).changes;
   }
 
   close(): void {
@@ -176,7 +212,7 @@ export class OAuthServer {
   async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> {
     const url = new URL(req.url ?? "/", "http://localhost");
     const p = url.pathname;
-    if (req.method === "OPTIONS" && (p.startsWith("/.well-known/") || p === "/register" || p === "/token")) {
+    if (req.method === "OPTIONS" && (p.startsWith("/.well-known/") || p === "/register" || p === "/token" || p === "/revoke")) {
       res.writeHead(204, CORS).end();
       return true;
     }
@@ -197,6 +233,8 @@ export class OAuthServer {
         authorization_endpoint: `${o}/authorize`,
         token_endpoint: `${o}/token`,
         registration_endpoint: `${o}/register`,
+        revocation_endpoint: `${o}/revoke`,
+        revocation_endpoint_auth_methods_supported: ["none"],
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256"],
@@ -214,7 +252,20 @@ export class OAuthServer {
     }
     if (p === "/authorize") return this.authorize(req, res, url);
     if (p === "/token" && req.method === "POST") return this.token(req, res);
+    if (p === "/revoke" && req.method === "POST") {
+      // RFC 7009: holding a token is enough to revoke it, and the answer never says whether it existed.
+      const params = await formOrJson(req);
+      const token = params.get("token");
+      if (token) this.store.revoke(token);
+      res.writeHead(200, { "Cache-Control": "no-store", ...CORS }).end();
+      return true;
+    }
     return false;
+  }
+
+  /** Signs a user out of every app connected over OAuth. */
+  revokeUser(userId: string): number {
+    return this.store.revokeUser(userId);
   }
 
   private async register(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> {
@@ -320,10 +371,13 @@ export class OAuthServer {
   }
 
   private async token(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> {
-    const raw = await readBody(req);
-    const params = (req.headers["content-type"] ?? "").includes("application/json")
-      ? new URLSearchParams(Object.entries(JSON.parse(raw || "{}") as Record<string, string>))
-      : new URLSearchParams(raw);
+    let params: URLSearchParams;
+    try {
+      params = await formOrJson(req);
+    } catch {
+      json(res, 400, { error: "invalid_request", error_description: "Body must be a form or JSON." });
+      return true;
+    }
     const clientId = params.get("client_id") ?? "";
     if (!this.store.client(clientId)) {
       json(res, 401, { error: "invalid_client" });
@@ -347,12 +401,12 @@ export class OAuthServer {
       return true;
     }
     if (grant === "refresh_token") {
-      const userId = this.store.takeRefresh(params.get("refresh_token") ?? "", clientId);
-      if (!userId) {
-        json(res, 400, { error: "invalid_grant", error_description: "Refresh token is invalid or expired. Reconnect Bitdrum." });
+      const taken = this.store.takeRefresh(params.get("refresh_token") ?? "", clientId);
+      if (!taken) {
+        json(res, 400, { error: "invalid_grant", error_description: "Refresh token is invalid, expired or already used. Reconnect Bitdrum." });
         return true;
       }
-      json(res, 200, this.store.issue(clientId, userId));
+      json(res, 200, this.store.issue(clientId, taken.userId, taken.family));
       return true;
     }
     json(res, 400, { error: "unsupported_grant_type" });
@@ -369,6 +423,13 @@ const CORS = {
   "Access-Control-Allow-Headers": "Authorization, Content-Type, mcp-protocol-version",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 };
+
+async function formOrJson(req: http.IncomingMessage): Promise<URLSearchParams> {
+  const raw = await readBody(req);
+  if (!(req.headers["content-type"] ?? "").includes("application/json")) return new URLSearchParams(raw);
+  const body = JSON.parse(raw || "{}") as Record<string, unknown>;
+  return new URLSearchParams(Object.entries(body).filter((e): e is [string, string] => typeof e[1] === "string"));
+}
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", ...CORS }).end(JSON.stringify(body));

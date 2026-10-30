@@ -140,7 +140,11 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       const next =
         p === "/start"
           ? await hub.signup((_id, token) => ({ show: connectorPrompt("Your Bitdrum wallet is ready", mcpUrl(token)) }))
-          : await hub.signin((id) => ({ show: connectorPrompt("Welcome back", mcpUrl(hub.registry.rotateToken(id))) }));
+          : await hub.signin((id) => {
+              // Recovering the link also signs every connected app out: the way to cut off a leaked token (audit M1).
+              const apps = oauth.revokeUser(id);
+              return { show: connectorPrompt("Welcome back", mcpUrl(hub.registry.rotateToken(id)), apps > 0) };
+            });
       res.writeHead(303, { Location: next }).end();
       return;
     }
