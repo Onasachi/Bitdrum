@@ -13,8 +13,9 @@ import type {
   Seed,
 } from "breez-types";
 import type { Network } from "../config.js";
-import { classifyDestination } from "../destinations.js";
+import { classifyDestination, lnurlToUrl } from "../destinations.js";
 import { UserError } from "../errors.js";
+import { assertPaymentServer } from "../net.js";
 import type {
   Balance,
   DepositClaimQuote,
@@ -131,6 +132,9 @@ export class BreezWallet implements WalletProvider {
     if (type === "crosschain_address" && this.network !== "mainnet") {
       throw new UserError("Stablecoin payouts to other chains are only available on mainnet.");
     }
+    // Resolving these fetches a URL the agent chose: only over https, only to public hosts.
+    if (type === "lightning_address") await assertPaymentServer(new URL(`https://${value.split("@")[1]}`));
+    if (type === "lnurl") await assertPaymentServer(lnurlToUrl(value));
     const parsed = await this.resolve(value);
     switch (parsed.type) {
       case "crossChainAddress":
@@ -196,6 +200,8 @@ export class BreezWallet implements WalletProvider {
     if (dest.type === "lightning_address" || dest.type === "lnurl") {
       const parsed = await this.resolve(dest.value);
       const payRequest = toPayRequest(parsed);
+      // The callback comes from the recipient's server; it gets the same checks.
+      await assertPaymentServer(new URL(payRequest.callback));
       const comment = memo && payRequest.commentAllowed > 0 ? memo.slice(0, payRequest.commentAllowed) : undefined;
       const prepared = await this.sdk.prepareLnurlPay({ amount: BigInt(amountSats), payRequest, comment });
       const handle: Handle = { kind: "lnurl", prepared };

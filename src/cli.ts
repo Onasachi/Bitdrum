@@ -6,6 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { checkEnvNames, loadConfig, loadEnvFiles, type AppConfig } from "./config.js";
 import { PasskeyKeys } from "./passkey/index.js";
 import { serveHttp } from "./http.js";
+import { installEgressGuard } from "./net.js";
 import { createRuntime, log } from "./runtime.js";
 import { createServer } from "./server.js";
 import { BreezWallet } from "./wallet/breez.js";
@@ -241,6 +242,8 @@ function status(config: AppConfig): void {
 }
 
 async function main(): Promise<void> {
+  // Before anything can make a request: the SDK fetches agent-chosen URLs.
+  installEgressGuard();
   loadEnvFiles();
   const [cmd, ...rest] = process.argv.slice(2);
   if (cmd === "--help" || cmd === "-h" || cmd === "help") return void process.stdout.write(HELP);

@@ -201,7 +201,8 @@ A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a
 
 - A passkey that syncs (iCloud Keychain, Google Password Manager) is also your wallet backup. A hardware key isn't: register a second one, or self-host in mnemonic mode, if you can't risk losing it.
 - Confirmation codes live only in server memory, never on disk.
-- Every tool call is written to an audit log (codes redacted).
+- Every tool call is written to an audit log (codes and page tokens redacted).
+- Paying a Lightning address or LNURL makes the server fetch a URL the agent chose. Those fetches (and every redirect hop, and the LNURL callback) only go over https to hosts whose addresses are all public: never loopback, the private network or cloud metadata. A DNS name that rebinds between the check and the connection is the remaining gap; an egress proxy closes it.
 - This is hackathon software on Bitcoin mainnet. Start with small amounts.
 
 ## Roadmap
