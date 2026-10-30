@@ -10,8 +10,13 @@ import type { PayoutQuote, PayoutTarget, PayoutUpdate, SentPayment, WalletPaymen
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
-/** Allowed fee increase between quote and send before we refuse and ask for a new quote. */
-const FEE_TOLERANCE = (quoted: number) => Math.max(10, Math.ceil(quoted * 0.5));
+/**
+ * The most the network fee may reach between quote and send: a few sats or
+ * 10%. The approval shows this ceiling, so the human approves the worst case.
+ */
+export const maxFee = (quoted: number) => quoted + Math.max(5, Math.ceil(quoted * 0.1));
+/** An approved payment must go out within this long of its quote expiring (approvals can take minutes). */
+const APPROVAL_WINDOW_SECS = 600;
 /** Allowed drop in a cross-chain payout estimate between quote and send. */
 const PAYOUT_TOLERANCE = 0.01;
 
@@ -404,6 +409,10 @@ export class PaymentService {
       target = { chain, asset };
     }
     const prepared = await wallet.prepareSend(dest, amountSats, memo, target);
+    // Without an estimate there is no floor to hold the payout to at send time (audit M12).
+    if (prepared.payout && !(Number.isFinite(prepared.payout.estimatedOut) && prepared.payout.estimatedOut > 0)) {
+      throw new UserError("The payout provider didn't say what the recipient would get. Try the quote again.");
+    }
     const decision = evaluatePayment({
       amountSats,
       feeSats: prepared.feeSats,
@@ -438,6 +447,7 @@ export class PaymentService {
       amount_sats: amountSats,
       amount_usd: amountUsd,
       fee_sats: prepared.feeSats,
+      max_fee_sats: maxFee(prepared.feeSats),
       total_sats: amountSats + prepared.feeSats,
       btc_usd_rate: rate,
       payout: this.payoutView(row),
@@ -745,6 +755,7 @@ export class PaymentService {
     const shown = this.shown.get(paymentId);
     this.shown.delete(paymentId);
     if (shown === undefined || shown !== fingerprint(quote)) return fail("the stored quote no longer matches what was approved; quote again");
+    if (now() > quote.expires_at + APPROVAL_WINDOW_SECS) return fail("the quote expired while waiting for approval; quote again");
 
     // Re-check limits at send time: other payments may have gone out while this one waited.
     const decision = evaluatePayment({
@@ -762,15 +773,18 @@ export class PaymentService {
       const dest = await wallet.parseDestination(quote.destination);
       const target = quote.payout_chain && quote.payout_asset ? { chain: quote.payout_chain, asset: quote.payout_asset } : undefined;
       const prepared = await wallet.prepareSend(dest, quote.amount_sats, quote.memo ?? undefined, target);
-      if (prepared.payout && quote.payout_estimated_out !== null) {
+      if (!!prepared.payout !== !!quote.payout_chain) return fail("the payout route changed since the quote; quote again");
+      if (prepared.payout) {
+        // Fail closed: no estimate, no floor, no payout (audit M12).
+        if (quote.payout_estimated_out === null) return fail("the quote has no payout estimate to check against; quote again");
         const floor = quote.payout_estimated_out * (1 - PAYOUT_TOLERANCE);
-        if (prepared.payout.estimatedOut < floor) {
+        if (!(prepared.payout.estimatedOut >= floor)) {
           return fail(`the recipient would now get ${prepared.payout.estimatedOut} ${prepared.payout.asset} instead of ~${quote.payout_estimated_out}; quote again`);
         }
       }
       if (prepared.amountSats !== quote.amount_sats) return fail(`amount changed from ${fmtSats(quote.amount_sats)} to ${fmtSats(prepared.amountSats)}; quote again`);
-      if (prepared.feeSats > quote.fee_sats + FEE_TOLERANCE(quote.fee_sats)) {
-        return fail(`network fee rose from ${fmtSats(quote.fee_sats)} to ${fmtSats(prepared.feeSats)}; quote again`);
+      if (prepared.feeSats > maxFee(quote.fee_sats)) {
+        return fail(`network fee rose from ${fmtSats(quote.fee_sats)} to ${fmtSats(prepared.feeSats)}, above the approved ${fmtSats(maxFee(quote.fee_sats))}; quote again`);
       }
       const bal = await wallet.getBalance();
       const rate = bal.stableBalanceActive ? await wallet.btcUsdRate() : 0;
@@ -824,7 +838,7 @@ export class PaymentService {
             { label: "Service fee", value: `${q.payout_service_fee} ${q.payout_fee_asset} (incl. Bitdrum ${this.deps.partnerFeePct ?? 0.5}%)` },
           ]
         : []),
-      { label: "Network fee", value: `~${fmtSats(q.fee_sats)}` },
+      { label: "Network fee", value: `~${fmtSats(q.fee_sats)} (at most ${fmtSats(maxFee(q.fee_sats))})` },
       ...(q.memo ? [{ label: "Memo", value: q.memo }] : []),
     ];
   }

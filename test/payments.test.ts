@@ -395,6 +395,55 @@ describe("encrypted seed", () => {
   });
 });
 
+describe("send-time checks (audit M6, M11, M12)", () => {
+  it("shows the fee ceiling and refuses a fee that rose past it", async () => {
+    const t = setup();
+    const q = await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" });
+    expect(q).toMatchObject({ fee_sats: 3, max_fee_sats: 8 });
+    const p = await t.service.pay(q.quote_id);
+    expect(t.channel.body).toContain("Network fee: ~3 sats (at most 8 sats)");
+    t.wallet.feeSats = 9;
+    const r = await t.service.confirm(p.payment_id, t.channel.last!);
+    expect(r).toMatchObject({ status: "failed" });
+    expect(r.error).toMatch(/above the approved 8 sats/);
+
+    t.wallet.feeSats = 3;
+    const q2 = await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" });
+    const p2 = await t.service.pay(q2.quote_id);
+    t.wallet.feeSats = 8;
+    expect((await t.service.confirm(p2.payment_id, t.channel.last!)).status).toBe("sent");
+  });
+
+  it("won't send long after the quote expired", async () => {
+    const t = setup();
+    const q = await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" });
+    const p = await t.service.pay(q.quote_id);
+    // Move the quote into the past without changing what was approved.
+    const created = t.store.getQuote(q.quote_id)!;
+    t.store.db.prepare("UPDATE quotes SET expires_at = ? WHERE id = ?").run(created.expires_at - 1_000, q.quote_id);
+    const r = await t.service.confirm(p.payment_id, t.channel.last!);
+    expect(r.error).toMatch(/expired while waiting for approval/);
+    expect(t.wallet.sent).toHaveLength(0);
+  });
+
+  it("fails closed when a payout has no estimate or its route changed", async () => {
+    const t = setup();
+    const prepare = t.wallet.prepareSend.bind(t.wallet);
+    t.wallet.prepareSend = async (...args) => {
+      const prepared = await prepare(...args);
+      if (prepared.payout) prepared.payout.estimatedOut = NaN;
+      return prepared;
+    };
+    await expect(t.service.quote({ destination: EVM, chain: "base", asset: "USDC", amount: 20, currency: "usd" })).rejects.toThrow(/didn't say what the recipient would get/);
+
+    t.wallet.prepareSend = prepare;
+    const q = await t.service.quote({ destination: EVM, chain: "base", asset: "USDC", amount: 20, currency: "usd" });
+    const p = await t.service.pay(q.quote_id);
+    t.wallet.prepareSend = async (...args) => ({ ...(await prepare(...args)), payout: undefined });
+    expect((await t.service.confirm(p.payment_id, t.channel.last!)).error).toMatch(/payout route changed/);
+  });
+});
+
 describe("approval code delivery (audit M4)", () => {
   it("uses the server log only when no other channel delivered", async () => {
     const { deliverCode } = await import("../src/approvals.js");
