@@ -96,11 +96,12 @@ export interface RuntimeOptions {
    */
   origin?: string;
   /**
-   * Remote mode: this runtime may create the wallet (hosted sign-up). Without
+   * Remote mode: this runtime may create the wallet (hosted sign-up), for
+   * `client` (the app it's being connected to, shown in the prompt). Without
    * it an unregistered wallet stays closed, so nobody can create a wallet
    * through a link the agent passes on and own it from the start.
    */
-  register?: boolean;
+  signup?: { client?: string };
 }
 
 export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}): Promise<Runtime> {
@@ -129,7 +130,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
         if (passkeys) {
           // Hosted sign-up: the first wallet use creates the wallet from the user's phone.
           if (passkeys.registered) seed = await passkeys.unlock();
-          else if (opts.register) seed = await passkeys.register();
+          else if (opts.signup) seed = await passkeys.register(opts.signup.client);
           else throw new UserError(`There's no Bitdrum wallet here yet. Create one at ${opts.origin ?? "the Bitdrum home page"}.`);
         } else {
           if (!hasSeed(config.dataDir)) throw new Error(`No wallet in ${config.dataDir}. Run \`bitdrum-mcp setup\` first.`);

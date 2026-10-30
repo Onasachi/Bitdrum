@@ -49,10 +49,20 @@ class OAuthStore {
     `);
   }
 
-  addClient(name: string | null, redirectUris: string[]): string {
+  /** Registers a client. Identical metadata gets the same (public) client id back, so repeat registrations don't pile up. */
+  addClient(name: string | null, redirectUris: string[]): { id: string; created: boolean } {
+    const uris = JSON.stringify(redirectUris);
+    const existing = this.db.prepare("SELECT client_id FROM clients WHERE client_name IS ? AND redirect_uris = ?").get(name, uris) as
+      | { client_id: string }
+      | undefined;
+    if (existing) return { id: existing.client_id, created: false };
     const id = `bd_${crypto.randomBytes(12).toString("base64url")}`;
-    this.db.prepare("INSERT INTO clients VALUES (?, ?, ?, ?)").run(id, name, JSON.stringify(redirectUris), now());
-    return id;
+    this.db.prepare("INSERT INTO clients VALUES (?, ?, ?, ?)").run(id, name, uris, now());
+    return { id, created: true };
+  }
+
+  clientCount(): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM clients").get() as { n: number }).n;
   }
 
   client(id: string): (ClientRow & { uris: string[] }) | undefined {
@@ -113,6 +123,24 @@ export interface OAuthOptions {
   hub: Hub;
   /** Rate limit for starting sign-ups / sign-ins; false means refuse. */
   allow: (req: http.IncomingMessage) => boolean;
+  /** Rate limit for registering new clients. */
+  allowRegister: (req: http.IncomingMessage) => boolean;
+}
+
+/** Redirect hosts we know, and who they are. Anything else is shown by its host, as an unverified app. */
+const KNOWN_APPS: Record<string, string> = { "claude.ai": "Claude", "claude.com": "Claude" };
+const MAX_CLIENTS = 50_000;
+const CSRF_COOKIE = "bd_csrf";
+
+/**
+ * Who a consent screen is really for. The client picks its own name, but the
+ * code goes to the redirect URI's host, so that host is what the human is shown.
+ */
+function appFor(redirectUri: string): { name: string; host: string; known: boolean; local: boolean } {
+  const u = new URL(redirectUri);
+  const local = u.hostname === "localhost" || u.hostname === "127.0.0.1";
+  const known = KNOWN_APPS[u.hostname];
+  return { name: known ?? (local ? "an app on this device" : u.hostname), host: u.host, known: known !== undefined, local };
 }
 
 export class OAuthServer {
@@ -177,7 +205,13 @@ export class OAuthServer {
       });
       return true;
     }
-    if (p === "/register" && req.method === "POST") return this.register(req, res);
+    if (p === "/register" && req.method === "POST") {
+      if (!this.opts.allowRegister(req)) {
+        json(res, 429, { error: "slow_down", error_description: "Too many registrations from your network. Try again later." });
+        return true;
+      }
+      return this.register(req, res);
+    }
     if (p === "/authorize") return this.authorize(req, res, url);
     if (p === "/token" && req.method === "POST") return this.token(req, res);
     return false;
@@ -197,7 +231,11 @@ export class OAuthServer {
       return true;
     }
     const name = typeof body.client_name === "string" ? body.client_name.slice(0, 100) : null;
-    const clientId = this.store.addClient(name, uris);
+    if (this.store.clientCount() >= MAX_CLIENTS) {
+      json(res, 503, { error: "temporarily_unavailable", error_description: "Registration is closed right now." });
+      return true;
+    }
+    const { id: clientId } = this.store.addClient(name, uris);
     json(res, 201, {
       client_id: clientId,
       client_id_issued_at: now(),
@@ -233,7 +271,34 @@ export class OAuthServer {
       return true;
     }
 
-    if (req.method === "GET") return page(res, 200, consentPage(client.client_name ?? "Claude", params));
+    const resource = params.get("resource");
+    if (resource !== null && resource.replace(/\/+$/, "") !== this.resource && resource.replace(/\/+$/, "") !== this.opts.origin) {
+      res.writeHead(303, { Location: back({ error: "invalid_target", error_description: `This server only issues tokens for ${this.resource}` }) }).end();
+      return true;
+    }
+
+    const app = appFor(redirectUri);
+    if (req.method === "GET") {
+      // Double-submit token: a form posted from another site can't carry our cookie (SameSite) or read the token.
+      const csrf = randomToken();
+      const secure = this.opts.origin.startsWith("https://") ? "; Secure" : "";
+      res.setHeader("Set-Cookie", `${CSRF_COOKIE}=${csrf}; Path=/authorize; HttpOnly; SameSite=Lax; Max-Age=1800${secure}`);
+      return page(res, 200, consentPage(app, client.client_name, params, csrf));
+    }
+
+    // Only the consent page itself may submit the choice (audit M13).
+    const site = req.headers["sec-fetch-site"];
+    const from = req.headers.origin;
+    const cookie = /(?:^|;\s*)bd_csrf=([\w-]+)/.exec(req.headers.cookie ?? "")?.[1];
+    const token = params.get("csrf") ?? "";
+    if (
+      (typeof site === "string" && site !== "same-origin") ||
+      (typeof from === "string" && from !== this.opts.origin) ||
+      !cookie ||
+      !safeEqual(cookie, token)
+    ) {
+      return page(res, 403, errorPage("This sign-in didn't come from Bitdrum's own page. Go back to your app and connect again."));
+    }
 
     const choice = params.get("choice");
     if (choice === "cancel") {
@@ -242,12 +307,14 @@ export class OAuthServer {
     }
     if (!this.opts.allow(req)) return page(res, 429, errorPage("Too many attempts from your network. Try again in an hour."));
 
+    const label = app.known ? `${app.name} (${app.host})` : app.host;
     const finish = (userId: string) => ({
       redirect: back({
         code: this.store.addCode({ client_id: clientId, user_id: userId, redirect_uri: redirectUri, code_challenge: challenge, expires_at: now() + CODE_TTL }),
       }),
+      to: label,
     });
-    const next = choice === "signin" ? await this.opts.hub.signin(finish) : await this.opts.hub.signup((id) => finish(id));
+    const next = choice === "signin" ? await this.opts.hub.signin(finish, label) : await this.opts.hub.signup((id) => finish(id), label);
     res.writeHead(303, { Location: next }).end();
     return true;
   }
@@ -310,10 +377,18 @@ function json(res: http.ServerResponse, status: number, body: unknown): void {
 function validRedirect(uri: string): boolean {
   try {
     const u = new URL(uri);
+    // OAuth 2.1: no fragments. No user info either: it only serves to disguise the host.
+    if (u.hash || u.username || u.password) return false;
     return u.protocol === "https:" || (u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1"));
   } catch {
     return false;
   }
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
 function page(res: http.ServerResponse, status: number, html: string): true {
@@ -339,6 +414,9 @@ const STYLE = `
   p { color:var(--body); margin:0 0 22px; }
   .btn { margin-top:10px; }
   .btn-quiet { color:var(--muted); font-weight:500; }
+  .dest { margin:0 0 22px; padding:12px 14px; border:1px solid var(--line); border-radius:var(--radius); font-size:14px; }
+  .dest b { font-family:var(--mono); font-weight:500; color:var(--ink); overflow-wrap:anywhere; }
+  .warn { border-color:var(--danger); color:var(--ink); }
   small { display:block; margin-top:20px; padding-top:18px; border-top:1px solid var(--line); color:var(--muted); font-size:13px; }`;
 
 /** Shared <head> for the consent pages: brand stylesheet plus the page's own rules. */
@@ -348,15 +426,24 @@ const HEAD = `<meta charset="utf-8"><meta name="viewport" content="width=device-
 
 const BRAND = `<div class="lockup"><img class="mark" src="/assets/favicon.png" alt="" width="24" height="24"><span class="wordmark">bitdrum</span></div>`;
 
-function consentPage(clientName: string, params: URLSearchParams): string {
+/**
+ * The consent screen names the app by where the code will be sent, never by
+ * the name it registered with: any client can call itself "Claude" (audit H5).
+ */
+function consentPage(app: ReturnType<typeof appFor>, claimedName: string | null, params: URLSearchParams, csrf: string): string {
   const keep = ["client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "state", "scope", "resource"];
-  const hidden = keep
-    .map((k) => (params.get(k) !== null ? `<input type="hidden" name="${k}" value="${esc(params.get(k)!)}">` : ""))
-    .join("");
+  const hidden =
+    keep.map((k) => (params.get(k) !== null ? `<input type="hidden" name="${k}" value="${esc(params.get(k)!)}">` : "")).join("") +
+    `<input type="hidden" name="csrf" value="${esc(csrf)}">`;
+  const where = app.known || app.local
+    ? `<p class="dest">After you sign in, you go back to <b>${esc(app.host)}</b>.</p>`
+    : `<p class="dest warn">Bitdrum doesn't know this app${claimedName ? `, which calls itself “${esc(claimedName)}”` : ""}. ` +
+      `Signing in gives <b>${esc(app.host)}</b> access to your wallet. Only continue if you started this from ${esc(app.host)}.</p>`;
   return `<!doctype html><html lang="en"><head>${HEAD}
 <title>Connect Bitdrum</title></head><body><main>${BRAND}
-<h1>Connect Bitdrum to ${esc(clientName)}</h1>
-<p>${esc(clientName)} will be able to check your balance and prepare payments. Every payment still needs your Face ID.</p>
+<h1>Connect Bitdrum to ${esc(app.name)}</h1>
+<p>It will be able to check your balance and prepare payments. Every payment still needs your Face ID.</p>
+${where}
 <form method="post" action="/authorize">${hidden}
 <button class="btn btn-block btn-primary" name="choice" value="signup">Create my wallet</button>
 <button class="btn btn-block btn-secondary" name="choice" value="signin">I have a wallet: sign in</button>

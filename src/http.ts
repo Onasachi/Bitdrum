@@ -16,6 +16,8 @@ import { sendNotice, serveAsset } from "./web/static.js";
 
 const LANDING_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "landing.html");
 const SIGNUPS_PER_IP_PER_HOUR = 10;
+/** Claude registers from shared servers, but identical registrations are deduplicated, so this only bites on junk. */
+const REGISTRATIONS_PER_IP_PER_HOUR = 60;
 
 export interface HttpOptions {
   port: number;
@@ -42,24 +44,28 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
   const sessions = new Map<string, { transport: StreamableHTTPServerTransport; userId: string }>();
   const mcpUrl = (token: string) => `${opts.origin}/mcp/${token}`;
   const canonicalHost = new URL(opts.origin).host;
-  const hits = new Map<string, number[]>();
 
   const userFor = (token: string): string | undefined => {
     if (opts.ownerSecret && safeEqual(token, opts.ownerSecret)) return OWNER_ID;
     return hub.registry.findByToken(token)?.id;
   };
 
-  const allow = (req: http.IncomingMessage): boolean => {
-    const fwd = req.headers["x-forwarded-for"];
-    const ip = (typeof fwd === "string" ? fwd.split(",")[0]!.trim() : undefined) ?? req.socket.remoteAddress ?? "?";
-    const since = Date.now() - 3_600_000;
-    const recent = (hits.get(ip) ?? []).filter((t) => t > since);
-    recent.push(Date.now());
-    hits.set(ip, recent);
-    return recent.length <= SIGNUPS_PER_IP_PER_HOUR;
+  /** Allows `perHour` requests per client address; each limiter keeps its own counts. */
+  const limiter = (perHour: number) => {
+    const hits = new Map<string, number[]>();
+    return (req: http.IncomingMessage): boolean => {
+      const fwd = req.headers["x-forwarded-for"];
+      const ip = (typeof fwd === "string" ? fwd.split(",")[0]!.trim() : undefined) ?? req.socket.remoteAddress ?? "?";
+      const since = Date.now() - 3_600_000;
+      const recent = (hits.get(ip) ?? []).filter((t) => t > since);
+      recent.push(Date.now());
+      hits.set(ip, recent);
+      return recent.length <= perHour;
+    };
   };
+  const allow = limiter(SIGNUPS_PER_IP_PER_HOUR);
 
-  const oauth = new OAuthServer({ origin: opts.origin, dataDir: config.dataDir, hub, allow });
+  const oauth = new OAuthServer({ origin: opts.origin, dataDir: config.dataDir, hub, allow, allowRegister: limiter(REGISTRATIONS_PER_IP_PER_HOUR) });
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     const sessionId = req.headers["mcp-session-id"];

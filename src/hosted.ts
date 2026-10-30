@@ -80,8 +80,8 @@ export class UserRegistry {
   }
 }
 
-/** What the passkey page does once sign-up or sign-in succeeds. */
-export type Finish = { show: Prompt } | { redirect: string };
+/** What the passkey page does once sign-up or sign-in succeeds. `to` names where a redirect goes. */
+export type Finish = { show: Prompt } | { redirect: string; to: string };
 
 export interface HubOptions {
   origin: string;
@@ -136,7 +136,7 @@ export class Hub {
    * The user's runtime, opening it if needed. `onEvict` runs if it's closed
    * later. Only sign-up opens one that may create a wallet.
    */
-  async runtime(id: string, onEvict?: () => void, opts: { register?: boolean } = {}): Promise<Runtime> {
+  async runtime(id: string, onEvict?: () => void, opts: { signup?: { client?: string } } = {}): Promise<Runtime> {
     const entry = this.active.get(id);
     if (entry) {
       entry.lastUsed = Date.now();
@@ -145,7 +145,7 @@ export class Hub {
     }
     let opening = this.opening.get(id);
     if (!opening) {
-      opening = this.open(id, opts.register ?? false).finally(() => this.opening.delete(id));
+      opening = this.open(id, opts.signup).finally(() => this.opening.delete(id));
       this.opening.set(id, opening);
     }
     const rt = await opening;
@@ -153,9 +153,9 @@ export class Hub {
     return rt;
   }
 
-  private async open(id: string, register: boolean): Promise<Runtime> {
+  private async open(id: string, signup?: { client?: string }): Promise<Runtime> {
     if (this.active.size >= this.opts.maxActive) await this.evictOne();
-    const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id) }, { origin: this.opts.origin, register });
+    const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id) }, { origin: this.opts.origin, signup });
     if (rt.passkeys) this.bridges.set(rt.passkeys.bridge.sessionToken, rt.passkeys.bridge);
     this.active.set(id, { rt, lastUsed: Date.now(), onEvict: new Set() });
     return rt;
@@ -195,13 +195,14 @@ export class Hub {
 
   /**
    * Starts a sign-up: a fresh wallet directory whose passkey page creates the
-   * passkey and wallet, then shows the new user their connector URL.
+   * passkey and wallet, then shows the new user their connector URL (or
+   * returns them to `client`, the app being connected, named in the prompt).
    * Returns the page URL to send the browser to.
    */
-  async signup(finish: (userId: string, connectorToken: string) => Finish | Promise<Finish>): Promise<string> {
+  async signup(finish: (userId: string, connectorToken: string) => Finish | Promise<Finish>, client?: string): Promise<string> {
     if (this.pendingSignups >= 20) throw new Error("Too many sign-ups in progress. Try again in a minute.");
     const id = `u_${crypto.randomBytes(9).toString("base64url")}`;
-    const rt = await this.runtime(id, undefined, { register: true });
+    const rt = await this.runtime(id, undefined, { signup: { client } });
     const bridge = rt.passkeys!.bridge;
     this.pendingSignups += 1;
 
@@ -227,10 +228,11 @@ export class Hub {
   }
 
   /**
-   * Sign in with an existing passkey to get a fresh connector URL (the old one
-   * stops working). Returns the page URL to send the browser to.
+   * Sign in with an existing passkey, to get a fresh connector URL (the old
+   * one stops working) or to connect `client`, named in the prompt.
+   * Returns the page URL to send the browser to.
    */
-  async signin(finish: (userId: string) => Finish | Promise<Finish>): Promise<string> {
+  async signin(finish: (userId: string) => Finish | Promise<Finish>, client?: string): Promise<string> {
     const bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", origin: this.opts.origin });
     this.bridges.set(bridge.sessionToken, bridge);
     const done = () => setTimeout(() => this.bridges.delete(bridge.sessionToken), 5 * 60_000).unref();
@@ -239,7 +241,11 @@ export class Hub {
       try {
         const who = await identifyPasskey(bridge, {
           title: "Sign in to Bitdrum",
-          detail: ["Use the passkey you created for Bitdrum. You'll get a new connector URL; the old one stops working."],
+          detail: [
+            client
+              ? `Use the passkey you created for Bitdrum. Then you go back to ${client}, which can then use your wallet.`
+              : "Use the passkey you created for Bitdrum. You'll get a new connector URL; the old one stops working.",
+          ],
           action: "Sign in with passkey",
         });
         const user = this.registry.findByCredential(who.credentialId);
@@ -270,7 +276,7 @@ export class Hub {
 }
 
 function present(bridge: PasskeyBridge, f: Finish): Promise<unknown> {
-  if ("redirect" in f) return bridge.call("redirect", [f.redirect], { title: "Connected", detail: ["Returning you to Claude…"], action: "" });
+  if ("redirect" in f) return bridge.call("redirect", [f.redirect], { title: "Connected", detail: [`Returning you to ${f.to}…`], action: "" });
   return bridge.call("show", [], f.show);
 }
 

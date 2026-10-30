@@ -156,12 +156,22 @@ export class PasskeyKeys {
     return meta;
   }
 
-  /** Creates a new passkey, derives the wallet from it and enrolls the approval key. */
-  async register(): Promise<Seed> {
+  /**
+   * Creates a new passkey, derives the wallet from it and enrolls the
+   * approval key. `client` names the app the wallet is being connected to.
+   */
+  async register(client?: string): Promise<Seed> {
     if (fs.existsSync(this.metaPath)) throw new Error(`A passkey wallet already exists at ${this.metaPath}; refusing to overwrite it.`);
     const label = this.opts.label ?? DEFAULT_LABEL;
     const res = await this.provider.withPrompt(
-      { title: "Create your Bitdrum wallet", detail: ["Your passkey becomes your wallet key. There is no seed phrase to write down."], action: "Create passkey" },
+      {
+        title: "Create your Bitdrum wallet",
+        detail: [
+          "Your passkey becomes your wallet key. There is no seed phrase to write down.",
+          ...(client ? [`When it's ready, you go back to ${client}, which can then use this wallet.`] : []),
+        ],
+        action: "Create passkey",
+      },
       () => this.client.register({ label }),
     );
     if (!res.credential) throw new Error("The passkey provider returned no credential id.");
