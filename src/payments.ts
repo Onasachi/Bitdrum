@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
 import type { ApprovalMode } from "./config.js";
-import { now, type Currency, type LimitsRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store } from "./db/index.js";
+import { LIMIT_CAPS, now, type Currency, type LimitsRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import type { Prompt } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
@@ -201,9 +201,8 @@ export class PaymentService {
     const wallet = await this.deps.wallet();
     let sats = amountSats;
     if (amountUsd !== undefined) sats = usdToSats(amountUsd, await wallet.btcUsdRate());
-    if (method !== "lightning" && sats !== undefined) {
-      // Addresses don't carry an amount; it's only a hint for the human.
-    }
+    // An invoice for 0 sats would read as "any amount".
+    if (sats !== undefined && !(sats >= 1)) throw new UserError("That amount is under 1 sat. Ask for at least 1 sat ($0.01).");
     const req = await wallet.receive(method, sats);
     return {
       method,
@@ -329,6 +328,7 @@ export class PaymentService {
       rate = await wallet.btcUsdRate();
       amountUsd = round2(input.amount);
       amountSats = usdToSats(amountUsd, rate);
+      if (amountUsd < 0.01 || amountSats < 1) throw new UserError("Dollar amounts must be at least $0.01 (and at least 1 sat).");
     } else {
       rate = await wallet.btcUsdRate().catch(() => null);
       if (input.amount === undefined) {
@@ -547,19 +547,28 @@ export class PaymentService {
 
   async setLimits(input: LimitsInput, ctx: RequestContext = {}) {
     const current = this.deps.store.getLimits();
-    const toSats = async (v: number | undefined): Promise<number | undefined> => {
+    let rate: number | null = null;
+    const toSats = async (v: number | undefined, key: keyof LimitsRow, label: string): Promise<number | undefined> => {
       if (v === undefined) return undefined;
-      if (v < 0) throw new UserError("Limits can't be negative.");
-      if (input.currency === "usd") return usdToSats(v, await (await this.deps.wallet()).btcUsdRate());
-      if (!Number.isInteger(v)) throw new UserError("Limits in sats must be whole numbers.");
-      return v;
+      if (!Number.isFinite(v) || v < 0) throw new UserError(`${label} must be a number of zero or more.`);
+      let sats = v;
+      if (input.currency === "usd") {
+        rate ??= await (await this.deps.wallet()).btcUsdRate();
+        sats = usdToSats(v, rate);
+      } else if (!Number.isInteger(v)) {
+        throw new UserError("Limits in sats must be whole numbers.");
+      }
+      if (!Number.isSafeInteger(sats) || sats > LIMIT_CAPS[key]) throw new UserError(`${label} can be at most ${fmtSats(LIMIT_CAPS[key])}.`);
+      return sats;
     };
     const next: LimitsRow = {
-      per_tx_sats: (await toSats(input.per_tx)) ?? current.per_tx_sats,
-      daily_sats: (await toSats(input.daily)) ?? current.daily_sats,
-      require_confirm_above_sats: (await toSats(input.require_confirm_above)) ?? current.require_confirm_above_sats,
+      per_tx_sats: (await toSats(input.per_tx, "per_tx_sats", "The per-payment limit")) ?? current.per_tx_sats,
+      daily_sats: (await toSats(input.daily, "daily_sats", "The daily limit")) ?? current.daily_sats,
+      require_confirm_above_sats:
+        (await toSats(input.require_confirm_above, "require_confirm_above_sats", "The auto-approve threshold")) ?? current.require_confirm_above_sats,
     };
     if (next.per_tx_sats > next.daily_sats) throw new UserError("The per-payment limit can't exceed the daily limit.");
+    if (next.require_confirm_above_sats > next.per_tx_sats) throw new UserError("The auto-approve threshold can't exceed the per-payment limit.");
 
     if (!loosensLimits(current, next)) {
       this.deps.store.setLimits(next);
@@ -568,7 +577,7 @@ export class PaymentService {
 
     return this.approveThen(
       ctx,
-      { title: "Raise spending limits?", detail: limitsDiff(current, next), action: "Approve with passkey" },
+      { title: "Raise spending limits?", detail: limitsDiff(current, next, rate), action: "Approve with passkey" },
       "check get_limits",
       (approvedBy) => {
         this.deps.store.setLimits(next);
@@ -797,8 +806,9 @@ export class PaymentService {
   }
 }
 
-function limitsDiff(a: LimitsRow, b: LimitsRow): string[] {
-  const row = (label: string, x: number, y: number) => `${label}: ${fmtSats(x)}${x === y ? "" : ` → ${fmtSats(y)}`}`;
+function limitsDiff(a: LimitsRow, b: LimitsRow, rate: number | null): string[] {
+  const amount = (sats: number) => (rate ? `${fmtSats(sats)} (≈ ${fmtUsd(satsToUsd(sats, rate))})` : fmtSats(sats));
+  const row = (label: string, x: number, y: number) => `${label}: ${fmtSats(x)}${x === y ? "" : ` → ${amount(y)}`}`;
   return [
     row("Per payment", a.per_tx_sats, b.per_tx_sats),
     row("Per day", a.daily_sats, b.daily_sats),

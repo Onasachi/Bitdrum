@@ -17,8 +17,10 @@ const EVM = "0x52908400098527886E0F7030069857D2E4169EE7";
 class CaptureChannel implements CodeChannel {
   readonly name = "test";
   last?: string;
-  async send(title: string): Promise<void> {
+  body?: string;
+  async send(title: string, body: string): Promise<void> {
     this.last = /(\d{6})/.exec(title)?.[1];
+    this.body = body;
   }
 }
 
@@ -174,6 +176,34 @@ describe("policy and limits", () => {
 
     const big = await t.service.pay((await t.service.quote({ payee: "Amaka", amount: 2_500, currency: "sats" })).quote_id);
     expect(big.status).toBe("awaiting_confirmation");
+  });
+
+  it("refuses unbounded limits, so one approval can't remove them (audit H1)", async () => {
+    const t = setup();
+    // 1e999 parses to Infinity; 1e308 passes the tool schema, and in dollars overflows to Infinity.
+    await expect(t.service.setLimits({ per_tx: JSON.parse("1e999"), currency: "sats" })).rejects.toThrow(/zero or more/);
+    await expect(t.service.setLimits({ daily: 1e308, currency: "sats" })).rejects.toThrow(/at most 10,000,000 sats/);
+    await expect(t.service.setLimits({ daily: 1e308, currency: "usd" })).rejects.toThrow(/at most 10,000,000 sats/);
+    await expect(t.service.setLimits({ require_confirm_above: 60_000, currency: "sats" })).rejects.toThrow(/can't exceed the per-payment limit/);
+    await expect(t.service.setLimits({ per_tx: 200_000, require_confirm_above: 150_000, currency: "sats" })).rejects.toThrow(/at most 100,000 sats/);
+    expect(t.service.getLimits()).toMatchObject({ per_tx_sats: 50_000, daily_sats: 200_000, require_confirm_above_sats: 0 });
+
+    // A database that already holds absurd values is clamped, not trusted.
+    t.store.db.prepare("UPDATE limits SET per_tx_sats = ?, daily_sats = ?, require_confirm_above_sats = ?").run(1e308, 1e308, 1e308);
+    expect(t.store.getLimits()).toEqual({ per_tx_sats: 10_000_000, daily_sats: 10_000_000, require_confirm_above_sats: 100_000 });
+  });
+
+  it("shows dollar values when raising limits in dollars", async () => {
+    const t = setup();
+    const change = await t.service.setLimits({ per_tx: 80, daily: 300, currency: "usd" });
+    expect(change).toMatchObject({ status: "awaiting_confirmation" });
+    expect(t.channel.body).toContain("Per payment: 50,000 sats → 80,000 sats (≈ $80.00)");
+  });
+
+  it("refuses dollar amounts under a cent and zero-sat invoices (audit L6)", async () => {
+    const t = setup();
+    await expect(t.service.quote({ destination: AMAKA, amount: 0.004, currency: "usd" })).rejects.toThrow(/at least \$0\.01/);
+    await expect(t.service.fund("lightning", undefined, 0.000001)).rejects.toThrow(/under 1 sat/);
   });
 
   it("applies tighter limits immediately and needs approval to loosen", async () => {

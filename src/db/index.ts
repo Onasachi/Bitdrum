@@ -73,6 +73,13 @@ export interface LimitsRow {
 
 export const DEFAULT_LIMITS: LimitsRow = { per_tx_sats: 50_000, daily_sats: 200_000, require_confirm_above_sats: 0 };
 
+/**
+ * Hard ceilings no approval can lift: 0.1 BTC per payment and per day, and
+ * at most 100,000 sats per payment without asking. One careless approval
+ * of absurd numbers must not remove every limit.
+ */
+export const LIMIT_CAPS: LimitsRow = { per_tx_sats: 10_000_000, daily_sats: 10_000_000, require_confirm_above_sats: 100_000 };
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS payees (
   id          TEXT PRIMARY KEY,
@@ -267,8 +274,14 @@ export class Store {
 
   // limits
 
+  /** Limits as stored, clamped to `LIMIT_CAPS`; a corrupt value falls back to its default. */
   getLimits(): LimitsRow {
-    return this.db.prepare("SELECT per_tx_sats, daily_sats, require_confirm_above_sats FROM limits WHERE id = 1").get() as LimitsRow;
+    const row = this.db.prepare("SELECT per_tx_sats, daily_sats, require_confirm_above_sats FROM limits WHERE id = 1").get() as LimitsRow;
+    const clamp = (k: keyof LimitsRow) => {
+      const v = row[k];
+      return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(Math.floor(v), LIMIT_CAPS[k]) : DEFAULT_LIMITS[k];
+    };
+    return { per_tx_sats: clamp("per_tx_sats"), daily_sats: clamp("daily_sats"), require_confirm_above_sats: clamp("require_confirm_above_sats") };
   }
 
   setLimits(l: LimitsRow): void {
