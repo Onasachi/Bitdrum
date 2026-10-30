@@ -66,11 +66,15 @@ function hash(ref: string, code: string): Buffer {
 /** Somewhere the human (not the agent) will see a confirmation code. */
 export interface CodeChannel {
   readonly name: string;
+  /** Only used when no other channel delivered: somewhere an agent might also read. */
+  readonly lastResort?: boolean;
   send(title: string, body: string): Promise<void>;
 }
 
+/** The server log. Client log files may be readable by an agent on the same machine, hence last resort. */
 export class StderrChannel implements CodeChannel {
   readonly name = "server log (stderr)";
+  readonly lastResort = true;
   async send(title: string, body: string): Promise<void> {
     process.stderr.write(`\n[bitdrum] ===== ${title} =====\n${body}\n[bitdrum] ${"=".repeat(title.length + 12)}\n\n`);
   }
@@ -97,8 +101,15 @@ export class NtfyChannel implements CodeChannel {
   }
 }
 
-/** Sends to every channel; returns the names of the channels that worked. */
+/**
+ * Sends to every channel, falling back to last-resort channels only if none
+ * delivered. Returns the names of the channels that worked.
+ */
 export async function deliverCode(channels: CodeChannel[], title: string, body: string): Promise<string[]> {
-  const results = await Promise.allSettled(channels.map((c) => c.send(title, body)));
-  return channels.filter((_, i) => results[i]!.status === "fulfilled").map((c) => c.name);
+  const send = async (list: CodeChannel[]) => {
+    const results = await Promise.allSettled(list.map((c) => c.send(title, body)));
+    return list.filter((_, i) => results[i]!.status === "fulfilled").map((c) => c.name);
+  };
+  const delivered = await send(channels.filter((c) => !c.lastResort));
+  return delivered.length > 0 ? delivered : send(channels.filter((c) => c.lastResort));
 }

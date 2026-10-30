@@ -190,9 +190,9 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `BITDRUM_IDLE_MINUTES` | `20` | Hosted mode: close a wallet after this long unused |
 | `BITDRUM_KEYS` | `passkey` | `mnemonic` for headless servers your agent can't read: encrypted 12-word seed (AES-256-GCM, scrypt) |
 | `BITDRUM_PASSPHRASE` | — | Encrypts the seed in mnemonic mode |
-| `BITDRUM_APPROVAL` | `auto` | `auto` = passkey, else elicitation, else code. Or force `passkey`, `elicit`, `code` |
+| `BITDRUM_APPROVAL` | `auto` | `auto` = passkey, else a code. Or force `passkey` or `code`. `elicit` uses your MCP client's own approval dialog: the client itself could approve, so not for real money. Hosted mode only allows passkeys |
 | `BITDRUM_PARTNER_FEE_PCT` | `0.5` | Label for the cross-chain fee (see Fees) |
-| `BITDRUM_NTFY_TOPIC` | — | Send confirmation codes to `ntfy.sh/<topic>` |
+| `BITDRUM_NTFY_TOPIC` | — | Send confirmation codes to `ntfy.sh/<topic>`. Topics are public, so at least 20 random characters |
 | `BITDRUM_WALLET` | `breez` | `fake` for an offline demo |
 
 A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a "did you mean" message instead of silently using defaults. `.env` in the repo root or `src/` is loaded automatically; `LIGHTPAY_*` names from before the rename still work.
@@ -200,7 +200,8 @@ A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a
 ## Security notes
 
 - A passkey that syncs (iCloud Keychain, Google Password Manager) is also your wallet backup. A hardware key isn't: register a second one, or self-host in mnemonic mode, if you can't risk losing it.
-- Confirmation codes live only in server memory, never on disk.
+- Confirmation codes are kept in server memory and sent by macOS notification or ntfy. Only when neither delivers do they fall back to the server log, which an agent on the same machine may be able to read.
+- An approval covers the payment the human saw: if the stored quote changes before sending, the payment fails instead of going out.
 - Every tool call is written to an audit log (codes and page tokens redacted).
 - Paying a Lightning address or LNURL makes the server fetch a URL the agent chose. Those fetches (and every redirect hop, and the LNURL callback) only go over https to hosts whose addresses are all public: never loopback, the private network or cloud metadata. A DNS name that rebinds between the check and the connection is the remaining gap; an egress proxy closes it.
 - This is hackathon software on Bitcoin mainnet. Start with small amounts.

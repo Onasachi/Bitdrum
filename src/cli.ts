@@ -28,7 +28,7 @@ Environment:
   BITDRUM_KEYS        passkey (default) | mnemonic (only where no AI agent can read this
                       machine's files or this server's environment)
   BITDRUM_PASSPHRASE  Encrypts the seed file (mnemonic mode only)
-  BITDRUM_APPROVAL    auto (default) | passkey | elicit | code
+  BITDRUM_APPROVAL    auto (default: passkey, else code) | passkey | code | elicit (the client's own dialog)
   BITDRUM_WALLET      breez (default) | fake (offline demo, no real money)
   BITDRUM_NTFY_TOPIC  ntfy.sh topic for confirmation codes (code mode)
   BITDRUM_HOME        Data directory (default ~/.bitdrum)
@@ -44,6 +44,10 @@ Variables can also go in a .env file in the package root or src/.
 `;
 
 async function serveRemote(config: AppConfig): Promise<void> {
+  // Approval codes would land in the platform's logs, and an MCP client's own dialog is no check on that client.
+  if (config.walletBackend === "breez" && (config.keyMode !== "passkey" || (config.approvalMode !== "auto" && config.approvalMode !== "passkey"))) {
+    throw new Error("Hosted mode (serve --http) only runs passkey wallets with passkey approvals: unset BITDRUM_KEYS and BITDRUM_APPROVAL.");
+  }
   const secret = process.env.BITDRUM_SECRET || undefined;
   if (secret !== undefined && (secret.length < 24 || !/^[A-Za-z0-9_-]+$/.test(secret))) {
     throw new Error("BITDRUM_SECRET must be at least 24 characters of letters, digits, - or _. It guards the owner's connector URL.");
@@ -83,6 +87,9 @@ const MNEMONIC_WARNING =
 
 async function serve(config: AppConfig): Promise<void> {
   if (config.walletBackend === "breez" && config.keyMode === "mnemonic") log(MNEMONIC_WARNING);
+  if (config.approvalMode === "elicit") {
+    log("Elicit approvals: your MCP client shows the approval dialog, so a compromised or buggy client could approve payments by itself. Prefer passkey approvals for real money.");
+  }
   const rt = await createRuntime(config);
   const server = createServer(rt);
   await server.connect(new StdioServerTransport());

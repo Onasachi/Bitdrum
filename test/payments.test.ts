@@ -270,8 +270,31 @@ describe("policy and limits", () => {
 });
 
 describe("other approval channels", () => {
-  it("sends when the human accepts via elicitation and cancels on decline", async () => {
+  it("never lets the client's own dialog approve unless chosen explicitly (audit H7)", async () => {
+    let asked = 0;
     const t = setup({ mode: "auto" });
+    const q = await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" });
+    const p = await t.service.pay(q.quote_id, { elicit: async () => (asked++, "accept") });
+    expect(p.status).toBe("awaiting_confirmation");
+    expect(asked).toBe(0);
+    expect(t.channel.last).toMatch(/^\d{6}$/);
+    expect(t.wallet.sent).toHaveLength(0);
+  });
+
+  it("voids an approval if the stored quote changes before sending (audit H6)", async () => {
+    const t = setup();
+    const q = await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" });
+    const p = await t.service.pay(q.quote_id);
+    // An agent with access to the database swaps the destination after the human saw the prompt.
+    t.store.db.prepare("UPDATE quotes SET destination = ?, amount_sats = ? WHERE id = ?").run("mallory@evil.example", 40_000, q.quote_id);
+    const result = await t.service.confirm(p.payment_id, t.channel.last!);
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/no longer matches what was approved/);
+    expect(t.wallet.sent).toHaveLength(0);
+  });
+
+  it("sends when the human accepts via elicitation and cancels on decline", async () => {
+    const t = setup({ mode: "elicit" });
     const accept: RequestContext = { elicit: async () => "accept" };
     const decline: RequestContext = { elicit: async () => "decline" };
     const ok = await t.service.pay((await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" })).quote_id, accept);
@@ -369,6 +392,23 @@ describe("encrypted seed", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("approval code delivery (audit M4)", () => {
+  it("uses the server log only when no other channel delivered", async () => {
+    const { deliverCode } = await import("../src/approvals.js");
+    const sent: string[] = [];
+    const ok = (name: string, lastResort = false): CodeChannel => ({ name, lastResort, send: async () => void sent.push(name) });
+    const broken: CodeChannel = { name: "push", send: async () => Promise.reject(new Error("down")) };
+    expect(await deliverCode([ok("log", true), ok("push")], "t", "b")).toEqual(["push"]);
+    expect(sent).toEqual(["push"]);
+    expect(await deliverCode([ok("log", true), broken], "t", "b")).toEqual(["log"]);
+  });
+
+  it("refuses guessable ntfy topics", () => {
+    expect(() => loadConfig({ BITDRUM_NTFY_TOPIC: "bitdrum" })).toThrow(/at least 20 characters/);
+    expect(loadConfig({ BITDRUM_NTFY_TOPIC: "bitdrum-k3J9xQ2mV7pL4wZ8" }).ntfyTopic).toBe("bitdrum-k3J9xQ2mV7pL4wZ8");
   });
 });
 

@@ -91,6 +91,10 @@ export function applyLegacyEnv(env: NodeJS.ProcessEnv = process.env): void {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const network = oneOf("BITDRUM_NETWORK", env.BITDRUM_NETWORK, ["mainnet", "regtest"] as const, "regtest");
   const home = env.BITDRUM_HOME || path.join(os.homedir(), ".bitdrum");
+  // ntfy topics are public: whoever guesses the name reads the codes (audit M4).
+  if (env.BITDRUM_NTFY_TOPIC && env.BITDRUM_NTFY_TOPIC.length < 20) {
+    throw new Error("BITDRUM_NTFY_TOPIC must be at least 20 characters: anyone who guesses an ntfy topic can read its codes. Use a long random one.");
+  }
   return {
     network,
     walletBackend: oneOf("BITDRUM_WALLET", env.BITDRUM_WALLET, ["breez", "fake"] as const, "breez"),

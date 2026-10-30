@@ -157,6 +157,9 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
   const channels: CodeChannel[] = [new StderrChannel()];
   if (config.desktopNotify) channels.push(new MacNotificationChannel());
   if (config.ntfyTopic) channels.push(new NtfyChannel(config.ntfyTopic));
+  if (!passkeys && config.approvalMode !== "elicit" && channels.length === 1) {
+    log("Approval codes will go to this server log: set BITDRUM_NTFY_TOPIC (or use macOS) so they reach you, not just a log file an agent might read.");
+  }
 
   service = new PaymentService({
     store,

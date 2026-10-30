@@ -67,6 +67,12 @@ type Method = "passkey" | "elicitation" | "code";
 export class PaymentService {
   /** Actions waiting for a confirmation code (code approval mode only). */
   private pendingActions = new Map<string, (approvedBy: string) => Promise<Record<string, unknown>> | Record<string, unknown>>();
+  /**
+   * Payment id -> fingerprint of the quote the human was shown. Kept in
+   * memory, not the database, so changing the stored quote after the prompt
+   * can't redirect an approved payment (audit H6).
+   */
+  private shown = new Map<string, string>();
 
   constructor(private readonly deps: ServiceDeps) {}
 
@@ -464,6 +470,10 @@ export class PaymentService {
     const id = crypto.randomUUID();
     store.insertPayment({ id, quote_id: quoteId, status: "awaiting_confirmation", created_at: now() });
     store.setQuoteStatus(quoteId, "used");
+    if (this.shown.size > 500) {
+      for (const pid of this.shown.keys()) if (store.getPayment(pid)?.status !== "awaiting_confirmation") this.shown.delete(pid);
+    }
+    this.shown.set(id, fingerprint(quote));
 
     if (!decision.needsConfirmation) return this.execute(id, "auto");
 
@@ -712,14 +722,13 @@ export class PaymentService {
       if (!this.deps.passkey) throw new UserError("Approval mode is passkey, but this wallet has no passkey.");
       return "passkey";
     }
-    if (mode === "auto" && this.deps.passkey) return "passkey";
-    // Probe elicitation support without asking anything yet.
-    const canElicit = !!ctx.elicit;
     if (mode === "elicit") {
-      if (!canElicit) throw new UserError("Approval mode is elicit, but this MCP client doesn't support elicitation.");
+      if (!ctx.elicit) throw new UserError("Approval mode is elicit, but this MCP client doesn't support elicitation.");
       return "elicitation";
     }
-    return canElicit ? "elicitation" : "code";
+    // auto: the passkey, else a code. Never the client's own approval dialog
+    // unless chosen explicitly: a compromised client could accept it itself (audit H7).
+    return this.deps.passkey ? "passkey" : "code";
   }
 
   private async execute(paymentId: string, approval: "auto" | "passkey" | "elicitation" | "code") {
@@ -731,6 +740,9 @@ export class PaymentService {
       store.updatePayment(paymentId, { status: "failed", error, approval });
       return this.view(store.getPayment(paymentId)!);
     };
+    const shown = this.shown.get(paymentId);
+    this.shown.delete(paymentId);
+    if (shown === undefined || shown !== fingerprint(quote)) return fail("the stored quote no longer matches what was approved; quote again");
 
     // Re-check limits at send time: other payments may have gone out while this one waited.
     const decision = evaluatePayment({
@@ -775,6 +787,7 @@ export class PaymentService {
   }
 
   private cancel(paymentId: string, reason: string): void {
+    this.shown.delete(paymentId);
     if (this.deps.store.transitionPayment(paymentId, "awaiting_confirmation", "cancelled")) {
       this.deps.store.updatePayment(paymentId, { error: reason });
     }
@@ -881,6 +894,12 @@ function limitsDiff(a: LimitsRow, b: LimitsRow, rate: number | null): PromptRow[
     row("Per day", a.daily_sats, b.daily_sats),
     row("Auto-approve up to", a.require_confirm_above_sats, b.require_confirm_above_sats),
   ];
+}
+
+/** What the human approves about a quote. Any change to these after the prompt voids the approval. */
+function fingerprint(q: QuoteRow): string {
+  const fields = [q.id, q.destination, q.dest_type, q.amount_sats, q.fee_sats, q.payee_id, q.memo, q.payout_chain, q.payout_asset, q.payout_estimated_out];
+  return crypto.createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 
 /** A prompt as plain text, for approval dialogs and code notifications. */
