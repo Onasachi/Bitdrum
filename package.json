@@ -8,7 +8,8 @@
     "build": "tsc -p tsconfig.build.json && cp src/passkey/page.html dist/passkey/page.html && mkdir -p dist/web/assets && cp src/web/landing.html dist/web/landing.html && cp src/web/assets/* dist/web/assets/ && chmod +x dist/cli.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "e2e": "tsx scripts/passkey-e2e.mts"
   },
   "repository": {
     "type": "git",
@@ -31,6 +32,7 @@
   "dependencies": {
     "@breeztech/breez-sdk-spark": "^0.27.2",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@noble/curves": "2.4.0",
     "@scure/bip39": "^2.4.0",
     "better-sqlite3": "^12.11.1",
     "zod": "^4.6.7"

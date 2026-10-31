@@ -3,8 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { PasskeyClient } from "@breeztech/breez-sdk-spark";
 import type { CreatePasskeyOutput, DeriveSeedOptions, DeriveSeedsResult, PrfProvider, Seed } from "breez-types";
-import { UserError } from "../errors.js";
+import { UserError, errorMessage } from "../errors.js";
 import { PasskeyBridge, type Prompt } from "./bridge.js";
+import { ES256, acceptablePublicKey, approvalChallenge, checkCeremony, recoverP256Keys, verifySignature, type Assertion, type Expected } from "./webauthn.js";
 
 const META_FILE = "passkey.json";
 /** PRF salt for payment approvals. Distinct from the SDK's wallet-derivation salts. */
@@ -27,8 +28,20 @@ interface PasskeyMeta {
    * rejected. Missing on wallets created before it existed; set on their next unlock.
    */
   walletCheck?: string;
+  /**
+   * The passkey's public key (SPKI DER, base64), to check the signature on
+   * every approval (audit M10). Saved at registration; for older wallets,
+   * recovered from their first signed approval, which can leave two
+   * candidates until the next approval tells them apart.
+   */
+  publicKeys?: string[];
+  /** COSE algorithm of `publicKeys` (-7 ES256, -8 EdDSA, -257 RS256). */
+  publicKeyAlg?: number;
   createdAt: string;
 }
+
+/** What an approval is checked against. */
+type ApprovalRecord = Pick<PasskeyMeta, "approvalKeyHash" | "publicKeys" | "publicKeyAlg">;
 
 type Encoded = unknown;
 const encode = (v: unknown): Encoded =>
@@ -57,6 +70,8 @@ class BridgePrfProvider implements PrfProvider {
   private prompt: Prompt = DEFAULT_PROMPT;
   private group?: string;
   private turn: Promise<unknown> = Promise.resolve();
+  /** Public key of the passkey the last registration created, when the browser reported it. */
+  private created?: { spki: string; alg: number };
 
   constructor(private readonly bridge: PasskeyBridge) {}
 
@@ -89,8 +104,40 @@ class BridgePrfProvider implements PrfProvider {
     return res;
   };
 
-  createPasskey = async (excludeCredentials: Uint8Array[], salts: string[]): Promise<CreatePasskeyOutput> =>
-    decode(await this.bridge.call("createPasskey", [encode(excludeCredentials), salts], this.prompt, { group: this.group })) as CreatePasskeyOutput;
+  createPasskey = async (excludeCredentials: Uint8Array[], salts: string[]): Promise<CreatePasskeyOutput> => {
+    const res = decode(await this.bridge.call("createPasskey", [encode(excludeCredentials), salts], this.prompt, { group: this.group })) as CreatePasskeyOutput & {
+      publicKey?: Uint8Array;
+      publicKeyAlg?: number;
+    };
+    // The SDK gets exactly what it expects; the public key is ours.
+    const { publicKey, publicKeyAlg, ...output } = res;
+    const spki = acceptablePublicKey(publicKey, publicKeyAlg);
+    this.created = spki ? { spki, alg: publicKeyAlg! } : undefined;
+    return output;
+  };
+
+  /** The public key of the passkey just registered, if any; reading it clears it. */
+  takeCreated(): { spki: string; alg: number } | undefined {
+    const created = this.created;
+    this.created = undefined;
+    return created;
+  }
+
+  /**
+   * An approval ceremony: the approval key (PRF) and the authenticator's
+   * signature over `challenge`. `allow` limits it to known passkeys; empty
+   * lets the human pick any passkey for this site.
+   */
+  async assert(challenge: Uint8Array, allow: Uint8Array[]): Promise<Assertion> {
+    const res = decode(
+      await this.bridge.call("approve", [encode(challenge), encode(allow), APPROVAL_SALT], this.prompt, { group: this.group }),
+    ) as Partial<Assertion>;
+    const bytes = (v: unknown) => v instanceof Uint8Array && v.length > 0;
+    if (!bytes(res?.prf) || res.prf!.length !== 32 || ![res.credentialId, res.authenticatorData, res.clientDataJSON, res.signature].every(bytes)) {
+      throw new UserError("The passkey page sent back a malformed answer. Nothing was approved.");
+    }
+    return res as Assertion;
+  }
 
   // The page checks real PRF support during the ceremony; asking up front would need a browser round trip.
   isSupported = async (): Promise<boolean> => true;
@@ -176,6 +223,7 @@ export class PasskeyKeys {
     );
     if (!res.credential) throw new Error("The passkey provider returned no credential id.");
     const credentialId = res.credential.credentialId;
+    const created = this.provider.takeCreated();
     const approvalKey = await this.deriveApprovalKey(credentialId, {
       title: "Enable payment approvals",
       detail: ["One more passkey check so you can approve your agent's payments here."],
@@ -189,6 +237,8 @@ export class PasskeyKeys {
       credentialId: Buffer.from(credentialId).toString("base64url"),
       approvalKeyHash: sha256(approvalKey).toString("hex"),
       walletCheck: walletCheck(res.wallet.seed),
+      // Browsers without getPublicKey() leave it out; the first approval recovers it then.
+      ...(created ? { publicKeys: [created.spki], publicKeyAlg: created.alg } : {}),
       createdAt: new Date().toISOString(),
     };
     fs.writeFileSync(this.metaPath, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
@@ -240,23 +290,24 @@ export class PasskeyKeys {
   }
 
   /**
-   * Asks the human to approve with their passkey. Resolves only if the
-   * registered authenticator produced the enrolled approval key.
+   * Asks the human to approve `prompt` with their passkey. Resolves only if
+   * the registered authenticator produced the enrolled approval key and
+   * signed a challenge that covers exactly this prompt.
    */
   async approve(prompt: Prompt): Promise<void> {
     const meta = this.readMeta();
-    let key: Uint8Array;
+    const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
+    let answer: Assertion;
     try {
-      key = await this.deriveApprovalKey(credentialBytes(meta), prompt);
+      answer = await this.provider.withPrompt(prompt, () => this.provider.assert(challenge, [credentialBytes(meta)]));
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
       if (name === "PasskeyUserCancelledError") throw new UserError("The human declined the payment in the passkey prompt.");
-      throw new UserError(`Passkey approval didn't complete: ${err instanceof Error ? err.message : String(err)}`);
+      if (err instanceof UserError) throw err;
+      throw new UserError(`Passkey approval didn't complete: ${errorMessage(err)}`);
     }
-    const expected = Buffer.from(meta.approvalKeyHash, "hex");
-    if (!crypto.timingSafeEqual(sha256(key), expected)) {
-      throw new UserError("Passkey approval failed: the response didn't come from this wallet's passkey.");
-    }
+    const update = checkApproval(meta, answer, { challenge, origin: this.bridge.origin, rpId: this.bridge.rpId });
+    if (update) this.writeMeta({ ...this.readMeta(), ...update });
   }
 
   private async deriveApprovalKey(credentialId: Uint8Array, prompt: Prompt, group?: string): Promise<Uint8Array> {
@@ -296,29 +347,76 @@ function sameHex(a: string, b: string): boolean {
   return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
 }
 
-/** What a passkey sign-in proves: which credential answered, and the hash of its approval key. */
+/**
+ * Checks an approval answer against a passkey record: the enrolled approval
+ * key (PRF), then the ceremony (our challenge, our origin, user verified),
+ * then the signature against the recorded public key. Throws a UserError if
+ * any fails. Returns public-key fields to save: a key recovered from an older
+ * wallet's first signed approval (vouched for by the approval key in the
+ * same answer), or the one candidate left once a signature tells two apart.
+ */
+export function checkApproval(record: ApprovalRecord, answer: Assertion, expected: Expected): Pick<PasskeyMeta, "publicKeys" | "publicKeyAlg"> | undefined {
+  if (!crypto.timingSafeEqual(sha256(answer.prf), Buffer.from(record.approvalKeyHash, "hex"))) {
+    throw new UserError("Passkey approval failed: the response didn't come from this wallet's passkey.");
+  }
+  let signed: Uint8Array;
+  try {
+    signed = checkCeremony(answer, expected);
+  } catch (err) {
+    throw new UserError(`Passkey approval failed: ${errorMessage(err)}. Nothing was approved.`);
+  }
+  const alg = record.publicKeyAlg ?? ES256;
+  if (record.publicKeys?.length) {
+    const matching = record.publicKeys.filter((k) => verifySignature(k, alg, signed, answer.signature));
+    if (matching.length === 0) throw new UserError("Passkey approval failed: the signature isn't from this wallet's passkey. Nothing was approved.");
+    return matching.length < record.publicKeys.length ? { publicKeys: matching, publicKeyAlg: alg } : undefined;
+  }
+  // An older wallet: learn its key now. RS256 and EdDSA keys can't be recovered from a signature, so those stay on the approval key alone.
+  const keys = recoverP256Keys(answer.signature, signed);
+  return keys.length > 0 ? { publicKeys: keys, publicKeyAlg: ES256 } : undefined;
+}
+
+/** What a passkey sign-in returns: which credential answered, and its signed answer to check. */
 export interface PasskeyIdentity {
   credentialId: string;
-  approvalKeyHash: string;
+  answer: Assertion;
+  expected: Expected;
 }
 
 /**
  * Asks the browser behind `bridge` for any Bitdrum passkey on this domain,
  * without knowing the user in advance. The caller looks the credential up and
- * compares `approvalKeyHash` with the one stored at registration, which only
- * the real authenticator can reproduce.
+ * checks the answer with `checkApproval` against that user's record: the
+ * approval key and, once recorded, the signature, which only the real
+ * authenticator can produce.
  */
 export async function identifyPasskey(bridge: PasskeyBridge, prompt: Prompt): Promise<PasskeyIdentity> {
-  const res = decode(await bridge.call("deriveSeeds", [[APPROVAL_SALT], {}], prompt)) as DeriveSeedsResult;
-  const key = res.seeds[0];
-  if (!key || key.length !== 32 || !res.credentialId) throw new UserError("The passkey didn't return a usable answer. Try again.");
-  return { credentialId: Buffer.from(res.credentialId).toString("base64url"), approvalKeyHash: sha256(key).toString("hex") };
+  const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
+  const answer = decode(await bridge.call("approve", [encode(challenge), [], APPROVAL_SALT], prompt)) as Partial<Assertion>;
+  const bytes = (v: unknown) => v instanceof Uint8Array && v.length > 0;
+  if (!bytes(answer?.prf) || answer.prf!.length !== 32 || ![answer.credentialId, answer.authenticatorData, answer.clientDataJSON, answer.signature].every(bytes)) {
+    throw new UserError("The passkey didn't return a usable answer. Try again.");
+  }
+  return {
+    credentialId: Buffer.from(answer.credentialId!).toString("base64url"),
+    answer: answer as Assertion,
+    expected: { challenge, origin: bridge.origin, rpId: bridge.rpId },
+  };
 }
 
 /** Reads the non-secret passkey record of a wallet directory, if any. */
-export function readPasskeyRecord(dataDir: string): Pick<PasskeyMeta, "credentialId" | "approvalKeyHash"> | undefined {
+export function readPasskeyRecord(dataDir: string): (ApprovalRecord & Pick<PasskeyMeta, "credentialId">) | undefined {
   const file = path.join(dataDir, META_FILE);
   if (!fs.existsSync(file)) return undefined;
   const meta = JSON.parse(fs.readFileSync(file, "utf8")) as PasskeyMeta;
-  return { credentialId: meta.credentialId, approvalKeyHash: meta.approvalKeyHash };
+  return { credentialId: meta.credentialId, approvalKeyHash: meta.approvalKeyHash, publicKeys: meta.publicKeys, publicKeyAlg: meta.publicKeyAlg };
+}
+
+/** Saves public-key fields returned by `checkApproval` into a wallet directory's record. */
+export function updatePasskeyRecord(dataDir: string, update: Pick<PasskeyMeta, "publicKeys" | "publicKeyAlg">): void {
+  const file = path.join(dataDir, META_FILE);
+  const meta = JSON.parse(fs.readFileSync(file, "utf8")) as PasskeyMeta;
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ ...meta, ...update }, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, file);
 }

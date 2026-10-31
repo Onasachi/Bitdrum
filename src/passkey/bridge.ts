@@ -45,8 +45,9 @@ export interface Prompt {
 /**
  * `show` displays a prompt with no ceremony and resolves once the page has rendered it.
  * `redirect` sends the browser to `args[0]` (e.g. back to Claude after OAuth sign-in).
+ * `approve` runs an assertion over a challenge from Node and returns it signed, with the PRF output.
  */
-export type BridgeMethod = "deriveSeeds" | "createPasskey" | "isSupported" | "show" | "redirect";
+export type BridgeMethod = "deriveSeeds" | "createPasskey" | "approve" | "isSupported" | "show" | "redirect";
 
 interface Job {
   id: string;
@@ -107,6 +108,11 @@ export class PasskeyBridge {
 
   get url(): string {
     return `${this.opts.origin ?? `http://localhost:${this.port}`}/?t=${this.token}`;
+  }
+
+  /** The page's origin, as the browser reports it in WebAuthn client data. */
+  get origin(): string {
+    return this.opts.origin ?? `http://localhost:${this.port}`;
   }
 
   /** WebAuthn relying party id: the page's hostname. */

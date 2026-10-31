@@ -115,11 +115,65 @@
     });
   }
 
+  // Registration also hands the server the new passkey's public key, so it can check every later approval's signature.
+  async function createPasskey(exclude, salts) {
+    const container = navigator.credentials;
+    const create = container.create.bind(container);
+    let created = null;
+    container.create = async (options) => (created = await create(options));
+    let out;
+    try {
+      out = await provider.createPasskey(exclude, salts);
+    } finally {
+      delete container.create;
+    }
+    const response = created && created.response;
+    const key = response && typeof response.getPublicKey === "function" ? response.getPublicKey() : null;
+    if (key) {
+      out.publicKey = new Uint8Array(key);
+      out.publicKeyAlg = response.getPublicKeyAlgorithm();
+    }
+    return out;
+  }
+
+  // An approval: the same PRF evaluation the wallet's approval key came from, over a challenge from the
+  // server that covers what is shown here, returned with the authenticator's signature.
+  async function approve(challenge, allow, salt) {
+    let credential;
+    try {
+      credential = await navigator.credentials.get({
+        publicKey: {
+          challenge,
+          rpId: CONFIG.rpId,
+          allowCredentials: allow.map((id) => ({ type: "public-key", id })),
+          userVerification: "required",
+          hints: ["client-device"],
+          extensions: { prf: { eval: { first: new TextEncoder().encode(salt) } } },
+        },
+      });
+    } catch (e) {
+      if (e && e.name === "NotAllowedError") throw Object.assign(new Error("Declined or timed out"), { name: "PasskeyUserCancelledError" });
+      throw e;
+    }
+    if (!credential) throw new Error("No passkey answered");
+    const prf = credential.getClientExtensionResults().prf;
+    if (!prf || !prf.results || !prf.results.first) throw new Error("PRF not supported by authenticator");
+    const r = credential.response;
+    return {
+      prf: new Uint8Array(prf.results.first),
+      credentialId: new Uint8Array(credential.rawId),
+      authenticatorData: new Uint8Array(r.authenticatorData),
+      clientDataJSON: new Uint8Array(r.clientDataJSON),
+      signature: new Uint8Array(r.signature),
+    };
+  }
+
   async function run(job) {
     const args = dec(job.args);
     if (job.method === "isSupported") return provider.isSupported();
     if (job.method === "deriveSeeds") return provider.deriveSeeds(args[0], args[1] ?? {});
-    if (job.method === "createPasskey") return provider.createPasskey(args[0] ?? [], args[1] ?? []);
+    if (job.method === "createPasskey") return createPasskey(args[0] ?? [], args[1] ?? []);
+    if (job.method === "approve") return approve(args[0], args[1] ?? [], args[2]);
     throw new Error(`unknown method ${job.method}`);
   }
 

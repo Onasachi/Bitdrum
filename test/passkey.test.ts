@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
-import { PasskeyKeys } from "../src/passkey/index.js";
-import type { PasskeyBridge } from "../src/passkey/bridge.js";
+import { PasskeyKeys, checkApproval, identifyPasskey } from "../src/passkey/index.js";
+import { PasskeyBridge } from "../src/passkey/bridge.js";
 import { createRuntime } from "../src/runtime.js";
 
 const APPROVAL_SALT = "lightpay/payment-approval/v1";
@@ -19,8 +19,41 @@ interface Job {
 }
 
 const b64 = (bytes: Uint8Array) => ({ $b64: Buffer.from(bytes).toString("base64") });
+const unb64 = (v: unknown) => new Uint8Array(Buffer.from((v as { $b64: string }).$b64, "base64"));
 /** A stand-in authenticator: PRF output = sha256(secret, salt). */
 const prf = (secret: string, salt: string) => new Uint8Array(crypto.createHash("sha256").update(`${secret}:${salt}`).digest());
+/** Each stand-in authenticator's signing key, ES256 unless asked otherwise. */
+const keys = new Map<string, { publicKey: crypto.KeyObject; privateKey: crypto.KeyObject }>();
+const keyOf = (secret: string, kind: "ec" | "rsa" = "ec") => {
+  const id = `${secret}/${kind}`;
+  if (!keys.has(id)) keys.set(id, kind === "ec" ? crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }) : crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }));
+  return keys.get(id)!;
+};
+const spkiOf = (secret: string, kind: "ec" | "rsa" = "ec") => keyOf(secret, kind).publicKey.export({ format: "der", type: "spki" }).toString("base64");
+
+interface Options {
+  /** Registration from a browser that doesn't report the public key (or from before Bitdrum asked for it). */
+  legacy?: boolean;
+  kind?: "ec" | "rsa";
+  /** Change the signed assertion before it's sent, e.g. to replay or break it. */
+  tamper?: (a: { authenticatorData: Buffer; clientData: Record<string, unknown> }) => void;
+}
+
+/** An assertion as a browser returns it: authenticator data, client data, and the signature over both. */
+function assertion(bridge: PasskeyBridge, secret: string, challenge: Uint8Array, salt: string, opts: Options = {}) {
+  const authenticatorData = Buffer.concat([crypto.createHash("sha256").update(bridge.rpId).digest(), Buffer.from([0x05, 0, 0, 0, 0])]);
+  const clientData: Record<string, unknown> = { type: "webauthn.get", challenge: Buffer.from(challenge).toString("base64url"), origin: bridge.origin };
+  opts.tamper?.({ authenticatorData, clientData });
+  const clientDataJSON = Buffer.from(JSON.stringify(clientData));
+  const signed = Buffer.concat([authenticatorData, crypto.createHash("sha256").update(clientDataJSON).digest()]);
+  return {
+    prf: b64(prf(secret, salt)),
+    credentialId: b64(CREDENTIAL),
+    authenticatorData: b64(authenticatorData),
+    clientDataJSON: b64(clientDataJSON),
+    signature: b64(crypto.sign("sha256", signed, keyOf(secret, opts.kind).privateKey)),
+  };
+}
 
 /** Talks to the bridge API the way the passkey page does: anyone with the link can. `page` is its per-load id. */
 function client(bridge: PasskeyBridge, page = "human") {
@@ -38,64 +71,120 @@ function client(bridge: PasskeyBridge, page = "human") {
 }
 
 /** Answers one ceremony as an authenticator holding `secret` would, from page `secret`. */
-async function answer(bridge: PasskeyBridge, secret: string, check?: (job: Job) => void): Promise<void> {
+async function answer(bridge: PasskeyBridge, secret: string, check?: (job: Job) => void, opts: Options = {}): Promise<void> {
   const page = client(bridge, secret);
   const job = await page.next();
   check?.(job);
-  const salts = (job.method === "createPasskey" ? job.args[1] : job.args[0]) as string[];
-  const seeds = salts.map((s) => b64(prf(secret, s)));
-  const value = job.method === "createPasskey" ? { credential: { credentialId: b64(CREDENTIAL) }, seeds } : { seeds, credentialId: b64(CREDENTIAL) };
+  let value: unknown;
+  if (job.method === "approve") {
+    value = assertion(bridge, secret, unb64(job.args[0]), job.args[2] as string, opts);
+  } else {
+    const salts = (job.method === "createPasskey" ? job.args[1] : job.args[0]) as string[];
+    const seeds = salts.map((s) => b64(prf(secret, s)));
+    value =
+      job.method === "createPasskey"
+        ? {
+            credential: { credentialId: b64(CREDENTIAL) },
+            seeds,
+            ...(opts.legacy ? {} : { publicKey: { $b64: spkiOf(secret, opts.kind) }, publicKeyAlg: opts.kind === "rsa" ? -257 : -7 }),
+          }
+        : { seeds, credentialId: b64(CREDENTIAL) };
+  }
   expect(await page.post({ id: job.id, claim: job.claim, ok: true, value })).toBe(200);
 }
 
 describe("passkey bridge against a client that holds the link", () => {
   let dir: string;
-  let keys: PasskeyKeys;
+  let wallet: PasskeyKeys;
   let seed: unknown;
 
   beforeEach(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-passkey-"));
-    keys = new PasskeyKeys({ dataDir: dir, openBrowser: false });
-    await keys.bridge.start();
-    const registering = keys.register();
-    await answer(keys.bridge, "human"); // create the passkey (and derive the wallet in the same ceremony)
-    await answer(keys.bridge, "human"); // enroll the approval key
+    wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+    await wallet.bridge.start();
+    const registering = wallet.register();
+    await answer(wallet.bridge, "human"); // create the passkey (and derive the wallet in the same ceremony)
+    await answer(wallet.bridge, "human"); // enroll the approval key
     seed = await registering;
   });
 
   afterEach(async () => {
-    await keys.close();
+    await wallet.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it("unlocks the registered wallet and nothing else", async () => {
-    const honest = keys.unlock();
-    await answer(keys.bridge, "human");
+    const honest = wallet.unlock();
+    await answer(wallet.bridge, "human");
     expect(await honest).toEqual(seed);
 
     // The audit's seed substitution: answer the unlock with outputs from another "authenticator".
-    const forged = expect(keys.unlock()).rejects.toThrow(/different wallet/);
-    await answer(keys.bridge, "attacker");
+    const forged = expect(wallet.unlock()).rejects.toThrow(/different wallet/);
+    await answer(wallet.bridge, "attacker");
     await forged;
   });
 
   it("only lets the page that claimed a job answer it", async () => {
-    const approving = keys.approve({ title: "Approve payment", action: "Approve with passkey" });
-    const page = client(keys.bridge);
+    const approving = wallet.approve({ title: "Approve payment", action: "Approve with passkey" });
+    const page = client(wallet.bridge);
     const job = await page.next();
     const decline = { id: job.id, ok: false, error: { name: "PasskeyUserCancelledError", message: "Declined by the user" } };
-    expect(await client(keys.bridge).post(decline)).toBe(404);
-    expect(await client(keys.bridge).post({ ...decline, claim: "guessed" })).toBe(404);
-    expect(await page.post({ id: job.id, claim: job.claim, ok: true, value: { seeds: [b64(prf("human", APPROVAL_SALT))], credentialId: b64(CREDENTIAL) } })).toBe(200);
+    expect(await client(wallet.bridge).post(decline)).toBe(404);
+    expect(await client(wallet.bridge).post({ ...decline, claim: "guessed" })).toBe(404);
+    const value = assertion(wallet.bridge, "human", unb64(job.args[0]), APPROVAL_SALT);
+    expect(await page.post({ id: job.id, claim: job.claim, ok: true, value })).toBe(200);
     await expect(approving).resolves.toBeUndefined();
   });
 
   it("rejects an approval key the passkey didn't produce", async () => {
-    const approving = expect(keys.approve({ title: "Approve payment", action: "Approve with passkey" })).rejects.toThrow(
+    const approving = expect(wallet.approve({ title: "Approve payment", action: "Approve with passkey" })).rejects.toThrow(
       /didn't come from this wallet's passkey/,
     );
-    await answer(keys.bridge, "attacker");
+    await answer(wallet.bridge, "attacker");
     await approving;
+  });
+
+  it("records the passkey's public key at registration", () => {
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, "passkey.json"), "utf8"));
+    expect(meta).toMatchObject({ publicKeys: [spkiOf("human")], publicKeyAlg: -7 });
+  });
+
+  it("needs the passkey's signature, not just a leaked approval key (audit M10)", async () => {
+    const prompt = { title: "Approve payment", action: "Approve with passkey" };
+    const ok = wallet.approve(prompt);
+    await answer(wallet.bridge, "human");
+    await ok;
+
+    // Someone who learned the approval key answers with the right PRF output but signs with their own key.
+    const leaked = expect(wallet.approve(prompt)).rejects.toThrow(/signature isn't from this wallet's passkey/);
+    const page = client(wallet.bridge, "attacker");
+    const job = await page.next();
+    const forged = { ...assertion(wallet.bridge, "attacker", unb64(job.args[0]), APPROVAL_SALT), prf: b64(prf("human", APPROVAL_SALT)) };
+    expect(await page.post({ id: job.id, claim: job.claim, ok: true, value: forged })).toBe(200);
+    await leaked;
+  });
+
+  it("won't take an old signature for a new prompt, a missing Face ID check, or another origin", async () => {
+    const prompt = { title: "Approve payment", rows: [{ label: "Amount", value: "5,000 sats" }], action: "Approve with passkey" };
+    // Replay: sign the challenge of an earlier ceremony.
+    const first = wallet.approve(prompt);
+    const page = client(wallet.bridge, "human");
+    const job1 = await page.next();
+    const signed1 = assertion(wallet.bridge, "human", unb64(job1.args[0]), APPROVAL_SALT);
+    await page.post({ id: job1.id, claim: job1.claim, ok: true, value: signed1 });
+    await first;
+    const replay = expect(wallet.approve(prompt)).rejects.toThrow(/answers a different challenge/);
+    const job2 = await page.next();
+    await page.post({ id: job2.id, claim: job2.claim, ok: true, value: signed1 });
+    await replay;
+
+    const noFaceId = expect(wallet.approve(prompt)).rejects.toThrow(/wasn't verified/);
+    await answer(wallet.bridge, "human", undefined, { tamper: (a) => void (a.authenticatorData[32] = 0x01) });
+    await noFaceId;
+
+    const elsewhere = expect(wallet.approve(prompt)).rejects.toThrow(/came from https:\/\/evil\.example/);
+    await answer(wallet.bridge, "human", undefined, { tamper: (a) => void (a.clientData.origin = "https://evil.example") });
+    await elsewhere;
   });
 
   it("proves older wallets once with the approval key, then records the commitment", async () => {
@@ -105,19 +194,102 @@ describe("passkey bridge against a client that holds the link", () => {
     fs.writeFileSync(meta, JSON.stringify(old));
 
     // The attacker answers the unlock; the proof prompt then goes only to the attacker's page.
-    const forged = expect(keys.unlock()).rejects.toThrow(/didn't come from this wallet's passkey/);
-    await answer(keys.bridge, "attacker");
+    const forged = expect(wallet.unlock()).rejects.toThrow(/didn't come from this wallet's passkey/);
+    await answer(wallet.bridge, "attacker");
     const wait = AbortSignal.timeout(300);
-    await expect(client(keys.bridge, "human").next(wait)).rejects.toThrow();
-    await answer(keys.bridge, "attacker", (job) => expect(job.args[0]).toEqual([APPROVAL_SALT]));
+    await expect(client(wallet.bridge, "human").next(wait)).rejects.toThrow();
+    await answer(wallet.bridge, "attacker", (job) => expect(job.args[0]).toEqual([APPROVAL_SALT]));
     await forged;
     expect(JSON.parse(fs.readFileSync(meta, "utf8")).walletCheck).toBeUndefined();
 
-    const honest = keys.unlock();
-    await answer(keys.bridge, "human");
-    await answer(keys.bridge, "human");
+    const honest = wallet.unlock();
+    await answer(wallet.bridge, "human");
+    await answer(wallet.bridge, "human");
     expect(await honest).toEqual(seed);
     expect(JSON.parse(fs.readFileSync(meta, "utf8")).walletCheck).toBe(walletCheck);
+  });
+});
+
+describe("wallets registered before signatures were checked", () => {
+  let dir: string;
+  let wallet: PasskeyKeys;
+  const register = async (opts: Options) => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-passkey-"));
+    wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+    await wallet.bridge.start();
+    const registering = wallet.register();
+    await answer(wallet.bridge, "human", undefined, opts);
+    await answer(wallet.bridge, "human", undefined, opts);
+    await registering;
+  };
+  const meta = () => JSON.parse(fs.readFileSync(path.join(dir, "passkey.json"), "utf8"));
+  const approve = async (secret: string, opts: Options = {}) => {
+    const done = wallet.approve({ title: "Approve payment", action: "Approve with passkey" });
+    await answer(wallet.bridge, secret, undefined, opts);
+    return done;
+  };
+
+  afterEach(async () => {
+    await wallet.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("learn their ES256 key from the first signed approval, with no re-enrolment", async () => {
+    await register({ legacy: true });
+    expect(meta().publicKeys).toBeUndefined();
+
+    await approve("human");
+    // One signature leaves two candidate keys; only the real one can sign anything else.
+    expect(meta().publicKeys).toContain(spkiOf("human"));
+    expect(meta().publicKeys.length).toBeLessThanOrEqual(2);
+    await approve("human");
+    expect(meta()).toMatchObject({ publicKeys: [spkiOf("human")], publicKeyAlg: -7 });
+
+    // From now on a leaked approval key is useless without the passkey.
+    const done = expect(wallet.approve({ title: "Approve payment", action: "Approve with passkey" })).rejects.toThrow(/signature isn't/);
+    const page = client(wallet.bridge, "attacker");
+    const job = await page.next();
+    await page.post({ id: job.id, claim: job.claim, ok: true, value: { ...assertion(wallet.bridge, "attacker", unb64(job.args[0]), APPROVAL_SALT), prf: b64(prf("human", APPROVAL_SALT)) } });
+    await done;
+  });
+
+  it("keep approving with an RS256 passkey, whose key can't be recovered", async () => {
+    await register({ legacy: true, kind: "rsa" });
+    await approve("human", { kind: "rsa" });
+    expect(meta().publicKeys).toBeUndefined();
+  });
+
+  it("check RS256 signatures when the key was recorded at registration", async () => {
+    await register({ kind: "rsa" });
+    expect(meta()).toMatchObject({ publicKeyAlg: -257 });
+    await approve("human", { kind: "rsa" });
+    const wrongKey = expect(wallet.approve({ title: "Approve payment", action: "Approve with passkey" })).rejects.toThrow(/signature isn't/);
+    await answer(wallet.bridge, "human"); // signs with an EC key instead
+    await wrongKey;
+  });
+});
+
+describe("hosted sign-in", () => {
+  it("checks the signature of whoever answers, once their key is known", async () => {
+    const bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", openBrowser: false });
+    await bridge.start();
+    try {
+      const record = { approvalKeyHash: crypto.createHash("sha256").update(prf("human", APPROVAL_SALT)).digest("hex"), publicKeys: [spkiOf("human")], publicKeyAlg: -7 };
+      const who = identifyPasskey(bridge, { title: "Sign in to Bitdrum", action: "Sign in with passkey" });
+      await answer(bridge, "human", (job) => expect(job.args[1]).toEqual([]));
+      const honest = await who;
+      expect(honest.credentialId).toBe(Buffer.from(CREDENTIAL).toString("base64url"));
+      expect(checkApproval(record, honest.answer, honest.expected)).toBeUndefined();
+
+      const forged = identifyPasskey(bridge, { title: "Sign in to Bitdrum", action: "Sign in with passkey" });
+      const page = client(bridge, "attacker");
+      const job = await page.next();
+      await page.post({ id: job.id, claim: job.claim, ok: true, value: { ...assertion(bridge, "attacker", unb64(job.args[0]), APPROVAL_SALT), prf: b64(prf("human", APPROVAL_SALT)) } });
+      const leaked = await forged;
+      expect(() => checkApproval(record, leaked.answer, leaked.expected)).toThrow(/signature isn't/);
+    } finally {
+      await bridge.stop();
+    }
   });
 });
 

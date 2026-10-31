@@ -6,7 +6,7 @@ import type { AppConfig } from "./config.js";
 import { now } from "./db/index.js";
 import { errorMessage } from "./errors.js";
 import { PasskeyBridge, type Prompt } from "./passkey/bridge.js";
-import { identifyPasskey, readPasskeyRecord } from "./passkey/index.js";
+import { checkApproval, identifyPasskey, readPasskeyRecord, updatePasskeyRecord } from "./passkey/index.js";
 import { createRuntime, log, type Runtime } from "./runtime.js";
 
 /** The wallet that existed before multi-user mode: reached with BITDRUM_SECRET, stored in the network data dir. */
@@ -250,7 +250,18 @@ export class Hub {
         });
         const user = this.registry.findByCredential(who.credentialId);
         const record = user && readPasskeyRecord(this.userDir(user.id));
-        if (!user || !record || !crypto.timingSafeEqual(Buffer.from(record.approvalKeyHash, "hex"), Buffer.from(who.approvalKeyHash, "hex"))) {
+        // The approval key, and once recorded the signature: a leaked approval key alone can't sign in (audit M10).
+        let verified = false;
+        if (user && record) {
+          try {
+            const update = checkApproval(record, who.answer, who.expected);
+            if (update) updatePasskeyRecord(this.userDir(user.id), update);
+            verified = true;
+          } catch (err) {
+            log(`sign-in refused: ${errorMessage(err)}`);
+          }
+        }
+        if (!user || !verified) {
           await bridge.call("show", [], {
             title: "No Bitdrum wallet for that passkey",
             detail: ["Create a wallet first, or pick the passkey you used when you signed up."],
