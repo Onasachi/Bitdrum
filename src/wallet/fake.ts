@@ -11,6 +11,7 @@ import type {
   PayoutRoute,
   PendingDeposit,
   PayoutTarget,
+  PaymentRef,
   PreparedSend,
   SentPayment,
   WalletPaymentUpdate,
@@ -55,6 +56,13 @@ export class FakeWallet implements WalletProvider {
   /** On-chain deposits waiting to be claimed; tests add to this. */
   deposits: PendingDeposit[] = [];
   depositClaimFee = 500;
+  /**
+   * Make the next sends fail, for tests: "before" fails without sending,
+   * "after" sends and then fails, as a lost connection would.
+   */
+  failSends: Array<"before" | "after"> = [];
+  /** Make findPayment fail, as when the wallet can't be reached. */
+  lookupFails = false;
   private readonly byKey = new Map<string, SentPayment>();
   private listeners: Array<(u: WalletPaymentUpdate) => void> = [];
 
@@ -112,6 +120,8 @@ export class FakeWallet implements WalletProvider {
   }
 
   async send(prepared: PreparedSend, idempotencyKey: string): Promise<SentPayment> {
+    const failure = this.failSends.shift();
+    if (failure === "before") throw new Error("connection reset before sending");
     const existing = this.byKey.get(idempotencyKey);
     if (existing) return existing;
     const total = prepared.amountSats + prepared.feeSats;
@@ -136,7 +146,13 @@ export class FakeWallet implements WalletProvider {
     this.byKey.set(idempotencyKey, result);
     this.sent.push({ destination: prepared.destination.value, amountSats: prepared.amountSats, idempotencyKey });
     for (const l of this.listeners) l({ ...result });
+    if (failure === "after") throw new Error("connection lost after sending");
     return result;
+  }
+
+  async findPayment(ref: PaymentRef): Promise<SentPayment | undefined> {
+    if (this.lookupFails) throw new Error("wallet unreachable");
+    return this.byKey.get(ref.idempotencyKey);
   }
 
   async receive(method: FundingMethod, amountSats?: number): Promise<FundingRequest> {

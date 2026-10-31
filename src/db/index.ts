@@ -66,6 +66,8 @@ export interface PaymentRow {
   payout_status: PayoutStatus | null;
   payout_tx_hash: string | null;
   payout_delivered: number | null;
+  /** Lightning payment hash, saved before sending so a lost outcome can be found. */
+  payment_hash: string | null;
   created_at: number;
   sent_at: number | null;
 }
@@ -130,6 +132,7 @@ CREATE TABLE IF NOT EXISTS payments (
   payout_status     TEXT,
   payout_tx_hash    TEXT,
   payout_delivered  REAL,
+  payment_hash      TEXT,
   created_at        INTEGER NOT NULL,
   sent_at           INTEGER
 );
@@ -167,6 +170,8 @@ export class Store {
     // Payees saved before approvals existed start unapproved.
     const payeeColumns = this.db.prepare("PRAGMA table_info(payees)").all() as Array<{ name: string }>;
     if (!payeeColumns.some((c) => c.name === "approved_at")) this.db.exec("ALTER TABLE payees ADD COLUMN approved_at INTEGER");
+    const paymentColumns = this.db.prepare("PRAGMA table_info(payments)").all() as Array<{ name: string }>;
+    if (!paymentColumns.some((c) => c.name === "payment_hash")) this.db.exec("ALTER TABLE payments ADD COLUMN payment_hash TEXT");
     this.db
       .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
       .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);
@@ -270,6 +275,11 @@ export class Store {
     if (keys.length === 0) return;
     const set = keys.map((k) => `${k} = @${k}`).join(", ");
     this.db.prepare(`UPDATE payments SET ${set} WHERE id = @id`).run({ ...fields, id });
+  }
+
+  /** Payments that started sending but whose outcome the wallet never reported back. */
+  unsettledPayments(): PaymentRow[] {
+    return this.db.prepare("SELECT * FROM payments WHERE status IN ('sending', 'pending') AND wallet_payment_id IS NULL").all() as PaymentRow[];
   }
 
   getPaymentByWalletId(walletPaymentId: string): PaymentRow | undefined {

@@ -444,6 +444,74 @@ describe("send-time checks (audit M6, M11, M12)", () => {
   });
 });
 
+describe("lost send outcomes (audit M5)", () => {
+  const approved = async (t: ReturnType<typeof setup>) => {
+    const q = await t.service.quote({ destination: AMAKA, amount: 1_000, currency: "sats" });
+    return (await t.service.pay(q.quote_id)).payment_id;
+  };
+
+  it("records a payment that left even though the send call failed, and never sends twice", async () => {
+    const t = setup();
+    const id = await approved(t);
+    t.wallet.failSends = ["after"];
+    const r = await t.service.confirm(id, t.channel.last!);
+    expect(r).toMatchObject({ status: "sent", error: null });
+    expect(r.preimage).toMatch(/^[0-9a-f]{64}$/);
+    expect(t.wallet.sent).toHaveLength(1);
+  });
+
+  it("retries a send that failed before leaving, once, with the same key", async () => {
+    const t = setup();
+    const id = await approved(t);
+    t.wallet.failSends = ["before"];
+    expect((await t.service.confirm(id, t.channel.last!)).status).toBe("sent");
+    expect(t.wallet.sent).toHaveLength(1);
+  });
+
+  it("marks failed a send the wallet confirms never left", async () => {
+    const t = setup();
+    const id = await approved(t);
+    t.wallet.failSends = ["before", "before"];
+    const r = await t.service.confirm(id, t.channel.last!);
+    expect(r).toMatchObject({ status: "failed", error: "connection reset before sending" });
+    expect(t.wallet.sent).toHaveLength(0);
+  });
+
+  it("keeps an unknown outcome counted against the limit until the wallet can tell", async () => {
+    const t = setup();
+    const id = await approved(t);
+    t.wallet.failSends = ["after", "before"];
+    t.wallet.lookupFails = true;
+    const r = await t.service.confirm(id, t.channel.last!);
+    expect(r.status).toBe("sending");
+    expect(r.error).toMatch(/outcome is unknown/);
+    expect(t.store.spentSince(0)).toBe(1_003);
+
+    // Later the wallet answers: the payment did leave.
+    t.wallet.lookupFails = false;
+    t.store.db.prepare("UPDATE payments SET sent_at = sent_at - 60 WHERE id = ?").run(id);
+    expect(await t.service.status(id)).toMatchObject({ status: "sent", error: null });
+  });
+
+  it("settles sends interrupted by a crash when the wallet next opens", async () => {
+    const t = setup();
+    const left = await approved(t);
+    t.wallet.failSends = ["after", "before"];
+    t.wallet.lookupFails = true;
+    await t.service.confirm(left, t.channel.last!);
+    const never = await approved(t);
+    // As if the process died after moving it to `sending`, before the wallet saw it, long ago.
+    t.store.db.prepare("UPDATE payments SET status = 'sending', sent_at = ? WHERE id = ?").run(Math.floor(Date.now() / 1000) - 3_600, never);
+
+    t.wallet.lookupFails = false;
+    const restarted = new PaymentService({ store: t.store, wallet: async () => t.wallet, approvalMode: "code", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [] });
+    restarted.attachWallet(t.wallet);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.store.getPayment(left)).toMatchObject({ status: "sent" });
+    expect(t.store.getPayment(never)).toMatchObject({ status: "failed", error: "the wallet has no record of this payment: it never left" });
+  });
+});
+
 describe("approval code delivery (audit M4)", () => {
   it("uses the server log only when no other channel delivered", async () => {
     const { deliverCode } = await import("../src/approvals.js");

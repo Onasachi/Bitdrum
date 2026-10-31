@@ -26,6 +26,7 @@ import type {
   PayoutRoute,
   PayoutTarget,
   PayoutUpdate,
+  PaymentRef,
   PreparedSend,
   SentPayment,
   WalletPaymentStatus,
@@ -205,7 +206,7 @@ export class BreezWallet implements WalletProvider {
       const comment = memo && payRequest.commentAllowed > 0 ? memo.slice(0, payRequest.commentAllowed) : undefined;
       const prepared = await this.sdk.prepareLnurlPay({ amount: BigInt(amountSats), payRequest, comment });
       const handle: Handle = { kind: "lnurl", prepared };
-      return { destination: dest, amountSats: prepared.amountSats, feeSats: prepared.feeSats, handle };
+      return { destination: dest, amountSats: prepared.amountSats, feeSats: prepared.feeSats, paymentHash: prepared.invoiceDetails.paymentHash, handle };
     }
 
     const isBolt11 = dest.type === "bolt11";
@@ -215,7 +216,8 @@ export class BreezWallet implements WalletProvider {
       amount: isBolt11 && dest.amountSats !== undefined ? undefined : BigInt(amountSats),
     });
     const handle: Handle = { kind: "send", prepared, isBolt11 };
-    return { destination: dest, amountSats: Number(prepared.amount), feeSats: sendFee(prepared), handle };
+    const m = prepared.paymentMethod;
+    return { destination: dest, amountSats: Number(prepared.amount), feeSats: sendFee(prepared), paymentHash: m.type === "bolt11Invoice" ? m.invoiceDetails.paymentHash : undefined, handle };
   }
 
   private async preparePayout(dest: ParsedDestination, amountSats: number, target?: PayoutTarget): Promise<PreparedSend> {
@@ -264,13 +266,23 @@ export class BreezWallet implements WalletProvider {
               options: handle.isBolt11 ? { type: "bolt11Invoice", preferSpark: false, completionTimeoutSecs: 30 } : undefined,
             })
           ).payment;
-    return {
-      walletPaymentId: payment.id,
-      status: payment.status as WalletPaymentStatus,
-      feeSats: Number(payment.fees),
-      preimage: preimageOf(payment),
-      payout: payoutOf(payment),
-    };
+    return toSent(payment);
+  }
+
+  async findPayment(ref: PaymentRef): Promise<SentPayment | undefined> {
+    // The SDK uses the idempotency key as the Spark transfer id, which is usually the payment id.
+    try {
+      return toSent((await this.sdk.getPayment({ paymentId: ref.idempotencyKey })).payment);
+    } catch {
+      // Not under that id; look for the Lightning payment hash instead.
+    }
+    if (!ref.paymentHash) return undefined;
+    const { payments } = await this.sdk.listPayments({ typeFilter: ["send"], fromTimestamp: ref.since, limit: 500 });
+    const match = payments.find((p) => {
+      const d = p.details;
+      return (d?.type === "lightning" ? d.htlcDetails.paymentHash : d?.type === "spark" ? d.htlcDetails?.paymentHash : undefined) === ref.paymentHash;
+    });
+    return match ? toSent(match) : undefined;
   }
 
   async receive(method: FundingMethod, amountSats?: number, description = "Bitdrum wallet top-up"): Promise<FundingRequest> {
@@ -328,6 +340,16 @@ export class BreezWallet implements WalletProvider {
   async close(): Promise<void> {
     await this.sdk.disconnect();
   }
+}
+
+function toSent(payment: Payment): SentPayment {
+  return {
+    walletPaymentId: payment.id,
+    status: payment.status as WalletPaymentStatus,
+    feeSats: Number(payment.fees),
+    preimage: preimageOf(payment),
+    payout: payoutOf(payment),
+  };
 }
 
 function lnurlRange(req: LnurlPayRequestDetails): Pick<ParsedDestination, "minSats" | "maxSats" | "description"> {

@@ -70,8 +70,18 @@ export interface PreparedSend {
   feeSats: number;
   /** Set for cross-chain payouts. */
   payout?: PayoutQuote;
+  /** Lightning payment hash, known before sending: finds the payment if the send's outcome is lost. */
+  paymentHash?: string;
   /** Backend-specific prepared request; only meaningful to the provider that made it. */
   handle: unknown;
+}
+
+/** How to find a payment whose send outcome was lost. */
+export interface PaymentRef {
+  idempotencyKey: string;
+  paymentHash?: string;
+  /** Unix seconds: only look at payments since then. */
+  since?: number;
 }
 
 export type WalletPaymentStatus = "completed" | "pending" | "failed";
@@ -137,8 +147,10 @@ export interface WalletProvider {
   listPayoutRoutes(destination: ParsedDestination): Promise<PayoutRoute[]>;
   /** `payout` is required for cross-chain destinations. */
   prepareSend(destination: ParsedDestination, amountSats: number, memo?: string, payout?: PayoutTarget): Promise<PreparedSend>;
-  /** Moves money. `idempotencyKey` must be stable across retries of the same payment. */
+  /** Moves money. `idempotencyKey` must be stable across retries of the same payment: the wallet sends it at most once. */
   send(prepared: PreparedSend, idempotencyKey: string): Promise<SentPayment>;
+  /** The payment sent under `ref`, if the wallet has any record of it. Throws if it can't tell. */
+  findPayment(ref: PaymentRef): Promise<SentPayment | undefined>;
   receive(method: FundingMethod, amountSats?: number, description?: string): Promise<FundingRequest>;
   setStableBalance(enabled: boolean): Promise<void>;
   listDeposits(): Promise<PendingDeposit[]>;

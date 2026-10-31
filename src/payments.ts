@@ -6,7 +6,7 @@ import { UserError, errorMessage } from "./errors.js";
 import type { Prompt, PromptRow } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
 import { fmtSats, fmtUsd, satsToUsd, usdToSats } from "./units.js";
-import type { PayoutQuote, PayoutTarget, PayoutUpdate, SentPayment, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -17,6 +17,8 @@ const PASSKEY_INLINE_WAIT_MS = 45_000;
 export const maxFee = (quoted: number) => quoted + Math.max(5, Math.ceil(quoted * 0.1));
 /** An approved payment must go out within this long of its quote expiring (approvals can take minutes). */
 const APPROVAL_WINDOW_SECS = 600;
+/** A send the wallet still has no record of this long after it started never left. */
+const RECONCILE_AFTER_SECS = 600;
 /** Allowed drop in a cross-chain payout estimate between quote and send. */
 const PAYOUT_TOLERANCE = 0.01;
 
@@ -90,6 +92,29 @@ export class PaymentService {
       const isPayout = this.deps.store.getQuote(p.quote_id)?.dest_type === "crosschain_address";
       this.deps.store.updatePayment(p.id, this.settlement(u, isPayout));
     });
+    // Sends interrupted before this wallet opened (a crash, a restart) settle from the wallet's own records.
+    void this.reconcile(wallet).catch((err) => this.deps.log?.(`reconciling payments: ${errorMessage(err)}`));
+  }
+
+  /**
+   * Settles payments whose send outcome was lost (audit M5): found in the
+   * wallet, they take its status; with no record of them `RECONCILE_AFTER_SECS`
+   * after sending, they never left and are marked failed. Until then they
+   * keep counting against the daily limit.
+   */
+  async reconcile(wallet: WalletProvider, only?: string): Promise<void> {
+    const { store } = this.deps;
+    for (const p of store.unsettledPayments()) {
+      if (only && p.id !== only) continue;
+      const startedAt = p.sent_at ?? p.created_at;
+      const found = await wallet.findPayment({ idempotencyKey: p.id, paymentHash: p.payment_hash ?? undefined, since: startedAt - 300 });
+      if (found) {
+        const isPayout = store.getQuote(p.quote_id)?.dest_type === "crosschain_address";
+        store.updatePayment(p.id, { wallet_payment_id: found.walletPaymentId, error: null, ...this.settlement(found, isPayout) });
+      } else if (startedAt < now() - RECONCILE_AFTER_SECS) {
+        store.updatePayment(p.id, { status: "failed", error: "the wallet has no record of this payment: it never left" });
+      }
+    }
   }
 
   /** Maps a wallet result to our status. Cross-chain payments are sent only once the destination chain confirms. */
@@ -538,7 +563,12 @@ export class PaymentService {
     return this.execute(paymentId, "code");
   }
 
-  status(paymentId: string) {
+  async status(paymentId: string) {
+    const p = this.getPaymentOrThrow(paymentId);
+    // A send whose outcome was lost: ask the wallet again.
+    if ((p.status === "sending" || p.status === "pending") && !p.wallet_payment_id && p.sent_at !== null && p.sent_at < now() - 30) {
+      await this.reconcile(await this.deps.wallet(), paymentId).catch((err) => this.deps.log?.(`payment ${paymentId}: ${errorMessage(err)}`));
+    }
     return this.view(this.getPaymentOrThrow(paymentId));
   }
 
@@ -792,14 +822,41 @@ export class PaymentService {
       const need = prepared.amountSats + prepared.feeSats;
       if (need > available) return fail(`insufficient balance: need ${fmtSats(need)}, have ${fmtSats(available)}. Top up with fund_wallet.`);
 
-      store.updatePayment(paymentId, { approval, sent_at: now() });
-      const sent = await wallet.send(prepared, paymentId);
-      store.updatePayment(paymentId, { wallet_payment_id: sent.walletPaymentId, ...this.settlement(sent, !!prepared.payout) });
+      store.updatePayment(paymentId, { approval, sent_at: now(), payment_hash: prepared.paymentHash ?? null });
+      let sent: SentPayment | undefined;
+      try {
+        sent = await wallet.send(prepared, paymentId);
+      } catch (err) {
+        // The payment may have left before the error (audit M5): find out before calling it failed.
+        try {
+          sent = await this.recover(wallet, prepared, paymentId);
+        } catch (lookup) {
+          this.deps.log?.(`payment ${paymentId}: send failed (${errorMessage(err)}), and the wallet couldn't say whether it left (${errorMessage(lookup)})`);
+          store.updatePayment(paymentId, { error: `the outcome is unknown (${errorMessage(err)}); check payment_status again in a minute` });
+          return this.view(store.getPayment(paymentId)!);
+        }
+        if (!sent) throw err;
+      }
+      store.updatePayment(paymentId, { wallet_payment_id: sent.walletPaymentId, error: null, ...this.settlement(sent, !!prepared.payout) });
     } catch (err) {
       this.deps.log?.(`payment ${paymentId} failed: ${errorMessage(err)}`);
       return fail(errorMessage(err));
     }
     return this.view(store.getPayment(paymentId)!);
+  }
+
+  /**
+   * After a failed send: retries once with the same idempotency key (the
+   * wallet sends a payment at most once, so this returns it if it left, or
+   * sends it now if it didn't), then looks it up. Undefined: it didn't
+   * leave. Throws if the wallet can't tell.
+   */
+  private async recover(wallet: WalletProvider, prepared: PreparedSend, paymentId: string): Promise<SentPayment | undefined> {
+    try {
+      return await wallet.send(prepared, paymentId);
+    } catch {
+      return wallet.findPayment({ idempotencyKey: paymentId, paymentHash: prepared.paymentHash, since: now() - 900 });
+    }
   }
 
   private cancel(paymentId: string, reason: string): void {
