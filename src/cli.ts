@@ -27,7 +27,7 @@ Environment:
   BREEZ_API_KEY        Breez API key (required on mainnet; also read from Breez_SDK)
   BITDRUM_KEYS        passkey (default) | mnemonic (only where no AI agent can read this
                       machine's files or this server's environment)
-  BITDRUM_PASSPHRASE  Encrypts the seed file (mnemonic mode only)
+  BITDRUM_PASSPHRASE  setup --mnemonic only (scripted setups); the server asks for it in your browser
   BITDRUM_APPROVAL    auto (default: passkey, else code) | passkey | code | elicit (the client's own dialog)
   BITDRUM_WALLET      breez (default) | fake (offline demo, no real money)
   BITDRUM_NTFY_TOPIC  ntfy.sh topic for confirmation codes (code mode)
@@ -81,13 +81,14 @@ async function serveRemote(config: AppConfig): Promise<void> {
 }
 
 /**
- * The seed file and BITDRUM_PASSPHRASE sit where the server can read them, so
- * anything that can read this machine's files and the server's environment
- * (an agent like Claude Code on the same machine) can decrypt the wallet.
+ * The encrypted seed file sits where an agent on this machine can read it,
+ * so the passphrase is all that protects it: it's typed by the human, never
+ * stored, and must resist offline guessing.
  */
 const MNEMONIC_WARNING =
-  "Mnemonic mode: anything that can read the data directory and this server's environment (BITDRUM_PASSPHRASE) can take this wallet. " +
-  "Don't use it where your AI agent can read files or run commands on this machine; use passkey mode there.";
+  "Mnemonic mode: the encrypted seed file is readable by anything that can read this machine's files, so your passphrase is what protects it. " +
+  "Bitdrum asks for it in your browser and never stores it. Passkey mode, or running Bitdrum as its own user, is stronger next to an AI agent.";
+const MIN_NEW_PASSPHRASE = 12;
 
 async function serve(config: AppConfig): Promise<void> {
   if (config.walletBackend === "breez" && config.keyMode === "mnemonic") log(MNEMONIC_WARNING);
@@ -125,6 +126,17 @@ async function setup(config: AppConfig, args: string[]): Promise<void> {
   if (mnemonicMode) {
     out(MNEMONIC_WARNING);
     out();
+    // Kept out of the environment the server runs in: asked for here, and in the browser at each unlock.
+    let passphrase = config.passphrase;
+    if (passphrase) {
+      out("Using BITDRUM_PASSPHRASE for this setup only. Don't put it in your MCP client config: the server refuses it there.");
+    } else {
+      passphrase = await readHidden(`Choose a wallet passphrase (at least ${MIN_NEW_PASSPHRASE} characters, hidden): `);
+      if ((await readHidden("Type it again: ")) !== passphrase) throw new Error("The passphrases didn't match. Nothing was created.");
+    }
+    if (passphrase.length < MIN_NEW_PASSPHRASE) {
+      throw new Error(`Use a passphrase of at least ${MIN_NEW_PASSPHRASE} characters: it is all that protects the seed file from offline guessing.`);
+    }
     if (importIdx >= 0) {
       let words = args[importIdx + 1];
       if (words && !words.startsWith("--")) {
@@ -133,20 +145,20 @@ async function setup(config: AppConfig, args: string[]): Promise<void> {
         words = await readHidden("Seed phrase (hidden): ");
       }
       if (!words) throw new Error("No seed phrase given.");
-      importSeed(config.dataDir, config.passphrase, words);
+      importSeed(config.dataDir, passphrase, words);
       out("Imported your seed phrase (encrypted with BITDRUM_PASSPHRASE).");
       seed = { type: "mnemonic" as const, mnemonic: words.trim().toLowerCase().split(/\s+/).join(" ") };
     } else {
       // The words are shown once; keep them out of logs and out of an agent's tool output.
       if (!process.stdout.isTTY) throw new Error("Run `setup --mnemonic` in a terminal: it shows your 12 words once, and they shouldn't land in a log or an agent's output.");
-      const mnemonic = createSeed(config.dataDir, config.passphrase);
+      const mnemonic = createSeed(config.dataDir, passphrase);
       out("Wallet created. Write down these 12 words: they are the only backup of your funds.");
       out();
       out(`   ${mnemonic}`);
       out();
       seed = { type: "mnemonic" as const, mnemonic };
     }
-    out("Set BITDRUM_KEYS=mnemonic and BITDRUM_PASSPHRASE in your MCP client config.");
+    out("Set BITDRUM_KEYS=mnemonic in your MCP client config, without the passphrase: Bitdrum asks for it in your browser when the wallet unlocks.");
   } else {
     if (PasskeyKeys.exists(config.dataDir) || hasSeed(config.dataDir)) {
       out(`A wallet already exists in ${config.dataDir}. Nothing to do.`);

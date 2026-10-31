@@ -30,7 +30,10 @@ export interface RequestContext {
   elicit?: (message: string) => Promise<ElicitResult>;
 }
 
+/** Approval on the Bitdrum page, with something only the human has: their passkey, or (mnemonic wallets) their passphrase. */
 export interface PasskeyApprover {
+  /** Defaults to passkey. */
+  readonly kind?: "passkey" | "passphrase";
   approve(prompt: Prompt): Promise<void>;
   /** Page link the agent relays to the human (hosted). Unset locally, where the server opens the page itself. */
   readonly url?: string;
@@ -75,7 +78,8 @@ export interface LimitsInput {
   currency: Currency;
 }
 
-type Method = "passkey" | "elicitation" | "code";
+type Method = "passkey" | "passphrase" | "elicitation" | "code";
+type Approval = "auto" | Method;
 
 export class PaymentService {
   /** Actions waiting for a confirmation code (code approval mode only). */
@@ -521,10 +525,10 @@ export class PaymentService {
     const summary = this.describe(quote, this.payeeName(quote));
     const method = await this.pickMethod(ctx);
 
-    if (method === "passkey") {
+    if (method === "passkey" || method === "passphrase") {
       const approval = this.deps
         .passkey!.approve(this.approvalPrompt(quote))
-        .then(() => this.execute(id, "passkey" as const))
+        .then(() => this.execute(id, method))
         .catch((err) => {
           this.cancel(id, errorMessage(err));
           throw err;
@@ -558,7 +562,7 @@ export class PaymentService {
     const payment = this.getPaymentOrThrow(paymentId);
     if (payment.status !== "awaiting_confirmation") return this.view(payment, `Payment is already ${payment.status}.`);
     if (!this.deps.codes.has(paymentId)) {
-      if (this.deps.passkey) throw new UserError(`This payment is approved with a passkey, not a code. ${this.passkeyHint()}`);
+      if (this.deps.passkey) throw new UserError(`This payment is approved on the Bitdrum page, not with a code. ${this.passkeyHint()}`);
     }
     try {
       this.deps.codes.verify(paymentId, code);
@@ -736,14 +740,14 @@ export class PaymentService {
     apply: (approvedBy: string) => Promise<Record<string, unknown>> | Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const method = await this.pickMethod(ctx);
-    if (method === "passkey") {
-      const approval = this.deps.passkey!.approve(prompt).then(() => apply("passkey"));
+    if (method === "passkey" || method === "passphrase") {
+      const approval = this.deps.passkey!.approve(prompt).then(() => apply(method));
       const inline = await raceTimeout(approval, this.deps.passkeyInlineWaitMs ?? PASSKEY_INLINE_WAIT_MS);
       if (inline.done) return inline.value;
       approval.catch((err) => this.deps.log?.(`"${prompt.title}" not applied: ${errorMessage(err)}`));
       return {
         status: "awaiting_confirmation",
-        message: `This needs the human's passkey. ${this.passkeyHint()} It takes effect once they approve; then ${followUp}.`,
+        message: `This needs the human's approval. ${this.passkeyHint()} It takes effect once they approve; then ${followUp}.`,
       };
     }
     const summary = promptText(prompt);
@@ -767,9 +771,10 @@ export class PaymentService {
 
   // ---- internals ----
 
-  /** Where the human approves with their passkey. */
+  /** Where and how the human approves on the Bitdrum page. */
   private passkeyHint(): string {
     const url = this.deps.passkey?.url;
+    if (this.deps.passkey?.kind === "passphrase") return "They approve it by typing their wallet passphrase in the Bitdrum tab in their browser, which opens by itself.";
     return url
       ? `Give them this link to approve with their passkey (Face ID / Touch ID): ${url}`
       : "They approve it with their passkey in the Bitdrum tab in their browser, which opens by itself.";
@@ -779,19 +784,19 @@ export class PaymentService {
     const mode = this.deps.approvalMode;
     if (mode === "code") return "code";
     if (mode === "passkey") {
-      if (!this.deps.passkey) throw new UserError("Approval mode is passkey, but this wallet has no passkey.");
+      if ((this.deps.passkey?.kind ?? "passkey") !== "passkey" || !this.deps.passkey) throw new UserError("Approval mode is passkey, but this wallet has no passkey.");
       return "passkey";
     }
     if (mode === "elicit") {
       if (!ctx.elicit) throw new UserError("Approval mode is elicit, but this MCP client doesn't support elicitation.");
       return "elicitation";
     }
-    // auto: the passkey, else a code. Never the client's own approval dialog
-    // unless chosen explicitly: a compromised client could accept it itself (audit H7).
-    return this.deps.passkey ? "passkey" : "code";
+    // auto: the Bitdrum page (passkey or passphrase), else a code. Never the client's own
+    // approval dialog unless chosen explicitly: a compromised client could accept it itself (audit H7).
+    return this.deps.passkey ? (this.deps.passkey.kind ?? "passkey") : "code";
   }
 
-  private async execute(paymentId: string, approval: "auto" | "passkey" | "elicitation" | "code") {
+  private async execute(paymentId: string, approval: Approval) {
     const { store } = this.deps;
     // Atomic claim: whoever moves it to `sending` first is the only sender.
     if (!store.transitionPayment(paymentId, "awaiting_confirmation", "sending")) return this.view(store.getPayment(paymentId)!);

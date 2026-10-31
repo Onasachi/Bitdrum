@@ -9,7 +9,8 @@ import { PasskeyKeys } from "./passkey/index.js";
 import { PaymentService } from "./payments.js";
 import { BreezWallet } from "./wallet/breez.js";
 import { FakeWallet } from "./wallet/fake.js";
-import { hasSeed, loadSeed } from "./wallet/seed.js";
+import { PassphraseKeys } from "./wallet/passphrase.js";
+import { hasSeed } from "./wallet/seed.js";
 import type { WalletProvider } from "./wallet/types.js";
 
 /** How long a tool call waits for the wallet to unlock before telling the agent to retry. */
@@ -87,6 +88,8 @@ export class WalletSession {
 
 export interface Runtime {
   config: AppConfig;
+  /** Mnemonic wallets: the human types the passphrase on the local page. */
+  passphrases?: PassphraseKeys;
   /** Served over HTTP: the human reaches the passkey page through a link the agent relays. */
   remote: boolean;
   store: Store;
@@ -110,6 +113,8 @@ export interface RuntimeOptions {
    * through a link the agent passes on and own it from the start.
    */
   signup?: { client?: string };
+  /** Open the local page in the browser when the human is needed. Default: locally, yes. */
+  openBrowser?: boolean;
 }
 
 export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}): Promise<Runtime> {
@@ -120,11 +125,23 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
 
   const usePasskey = config.walletBackend === "breez" && config.keyMode === "passkey";
   const passkeys = usePasskey
-    ? new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, origin: opts.origin, openBrowser: !remote, log })
+    ? new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, origin: opts.origin, openBrowser: opts.openBrowser ?? !remote, log })
     : undefined;
   if (passkeys && !remote) {
     if (!passkeys.registered) throw new Error(`No passkey wallet in ${config.dataDir}. Run \`bitdrum-mcp setup\` first.`);
     await passkeys.bridge.start();
+  }
+  // Mnemonic wallets get their passphrase from the human, never from the environment (audit C2).
+  const passphrases = config.walletBackend === "breez" && config.keyMode === "mnemonic" ? new PassphraseKeys({ dataDir: config.dataDir, openBrowser: opts.openBrowser ?? !remote, log }) : undefined;
+  if (passphrases) {
+    if (config.passphrase) {
+      throw new Error(
+        "BITDRUM_PASSPHRASE is set where an agent on this machine can read it (the MCP client config or a .env file). " +
+          "Remove it: Bitdrum asks for the passphrase in your browser when the wallet unlocks.",
+      );
+    }
+    if (!hasSeed(config.dataDir)) throw new Error(`No wallet in ${config.dataDir}. Run \`bitdrum-mcp setup --mnemonic\` first.`);
+    await passphrases.bridge.start();
   }
 
   let service: PaymentService;
@@ -141,8 +158,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
           else if (opts.signup) seed = await passkeys.register(opts.signup.client);
           else throw new UserError(`There's no Bitdrum wallet here yet. Create one at ${opts.origin ?? "the Bitdrum home page"}.`);
         } else {
-          if (!hasSeed(config.dataDir)) throw new Error(`No wallet in ${config.dataDir}. Run \`bitdrum-mcp setup\` first.`);
-          seed = { type: "mnemonic", mnemonic: loadSeed(config.dataDir, config.passphrase) };
+          seed = { type: "mnemonic", mnemonic: await passphrases!.unlock() };
         }
         wallet = await BreezWallet.connect({ network: config.network, seed, dataDir: config.dataDir, apiKey: config.breezApiKey, log });
       }
@@ -151,6 +167,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
       return wallet;
     },
     () => {
+      if (passphrases) return "The human needs to unlock it by typing their wallet passphrase in the Bitdrum tab that opened in their browser (the link is also in the Bitdrum server log).";
       if (!passkeys) return "Check the server log.";
       // Locally the server opens the page itself, so the agent never needs the link.
       if (!remote) return "The human needs to unlock it with their passkey in the Bitdrum tab that opened in their browser (the link is also in the Bitdrum server log).";
@@ -165,7 +182,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
   const channels: CodeChannel[] = [new StderrChannel()];
   if (config.desktopNotify) channels.push(new MacNotificationChannel());
   if (config.ntfyTopic) channels.push(new NtfyChannel(config.ntfyTopic));
-  if (!passkeys && config.approvalMode !== "elicit" && channels.length === 1) {
+  if (!passkeys && !passphrases && config.approvalMode !== "elicit" && channels.length === 1) {
     log("Approval codes will go to this server log: set BITDRUM_NTFY_TOPIC (or use macOS) so they reach you, not just a log file an agent might read.");
   }
 
@@ -187,7 +204,9 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
             return remote ? passkeys.bridge.url : undefined;
           },
         }
-      : undefined,
+      : passphrases
+        ? { kind: "passphrase", approve: (prompt) => passphrases.approve(prompt) }
+        : undefined,
     log,
   });
 
@@ -198,9 +217,11 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     session,
     service,
     passkeys,
+    passphrases,
     async close() {
       await session.close();
       await passkeys?.close();
+      await passphrases?.close();
       store.close();
     },
   };

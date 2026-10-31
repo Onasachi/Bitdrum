@@ -1,0 +1,73 @@
+import crypto from "node:crypto";
+import { UserError, errorMessage } from "../errors.js";
+import { PasskeyBridge, type Prompt } from "../passkey/bridge.js";
+import { loadSeed } from "./seed.js";
+
+/**
+ * Mnemonic-mode keys with no stored passphrase (audit C2). In the
+ * environment or a config file, an agent that can read this machine's files
+ * could read the passphrase and decrypt the wallet. Instead the human types
+ * it into the local Bitdrum page: once to unlock, and again for each
+ * approval, checked against a verifier kept only in memory (the encrypted
+ * file on disk could be swapped).
+ */
+export class PassphraseKeys {
+  readonly bridge: PasskeyBridge;
+  private verifier?: { salt: Buffer; hash: Buffer };
+  private turn: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly opts: { dataDir: string; openBrowser?: boolean; log?: (msg: string) => void }) {
+    this.bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", openBrowser: opts.openBrowser, factor: "passphrase", log: opts.log });
+  }
+
+  /** Asks for the passphrase and returns the decrypted 12 words. */
+  async unlock(): Promise<string> {
+    const passphrase = await this.ask({
+      title: "Unlock your Bitdrum wallet",
+      detail: ["Your agent asked to use your payments wallet. Type the passphrase that encrypts it; Bitdrum keeps it only in memory while the wallet is open."],
+      action: "Unlock",
+    });
+    let mnemonic: string;
+    try {
+      mnemonic = loadSeed(this.opts.dataDir, passphrase);
+    } catch {
+      throw new UserError("That passphrase didn't unlock the wallet. Nothing was unlocked; try again.");
+    }
+    const salt = crypto.randomBytes(16);
+    this.verifier = { salt, hash: crypto.scryptSync(passphrase, salt, 32) };
+    return mnemonic;
+  }
+
+  /** Asks the human to approve `prompt` by typing their passphrase again. */
+  async approve(prompt: Prompt): Promise<void> {
+    const verifier = this.verifier;
+    if (!verifier) throw new UserError("The wallet is locked. Unlock it first, then approve.");
+    let passphrase: string;
+    try {
+      passphrase = await this.ask({ ...prompt, detail: [...(prompt.detail ?? []), "Type your wallet passphrase to approve."] });
+    } catch (err) {
+      if (err instanceof Error && err.name === "PasskeyUserCancelledError") throw new UserError("The human declined in the approval prompt.");
+      if (err instanceof UserError) throw err;
+      throw new UserError(`Approval didn't complete: ${errorMessage(err)}`);
+    }
+    if (!crypto.timingSafeEqual(crypto.scryptSync(passphrase, verifier.salt, 32), verifier.hash)) {
+      throw new UserError("Wrong passphrase. Nothing was approved.");
+    }
+  }
+
+  /** One prompt at a time, like passkey ceremonies. */
+  private ask(prompt: Prompt): Promise<string> {
+    const run = this.turn.then(async () => {
+      const value = await this.bridge.call<unknown>("passphrase", [], prompt);
+      if (typeof value !== "string" || value.length === 0) throw new UserError("No passphrase was entered.");
+      return value;
+    });
+    this.turn = run.catch(() => {});
+    return run;
+  }
+
+  async close(): Promise<void> {
+    this.verifier = undefined;
+    await this.bridge.stop();
+  }
+}

@@ -46,8 +46,9 @@ export interface Prompt {
  * `show` displays a prompt with no ceremony and resolves once the page has rendered it.
  * `redirect` sends the browser to `args[0]` (e.g. back to Claude after OAuth sign-in).
  * `approve` runs an assertion over a challenge from Node and returns it signed, with the PRF output.
+ * `passphrase` asks the human to type their wallet passphrase (mnemonic mode) and returns it.
  */
-export type BridgeMethod = "deriveSeeds" | "createPasskey" | "approve" | "isSupported" | "show" | "redirect";
+export type BridgeMethod = "deriveSeeds" | "createPasskey" | "approve" | "passphrase" | "isSupported" | "show" | "redirect";
 
 interface Job {
   id: string;
@@ -74,6 +75,8 @@ export interface BridgeOptions {
   origin?: string;
   /** Opens the page in the default browser when a ceremony is queued and no page is connected. */
   openBrowser?: boolean;
+  /** What the human approves with on this page: their passkey (default) or their wallet passphrase. */
+  factor?: "passkey" | "passphrase";
   log?: (msg: string) => void;
   jobTimeoutMs?: number;
 }
@@ -153,7 +156,12 @@ export class PasskeyBridge {
     for (const w of this.waiters) w.give(null);
     this.waiters = [];
     this.pins.clear();
-    await new Promise<void>((resolve) => (this.server ? this.server.close(() => resolve()) : resolve()));
+    // An open tab keeps a long poll alive: close connections too, or shutdown waits on the browser.
+    await new Promise<void>((resolve) => {
+      if (!this.server) return resolve();
+      this.server.close(() => resolve());
+      this.server.closeAllConnections();
+    });
     this.server = undefined;
   }
 
@@ -274,7 +282,10 @@ export class PasskeyBridge {
         .readFileSync(PAGE_FILE, "utf8")
         // JSON inside a <script>: escape "<" so no value can close the tag (audit L4).
         .replace("__CONFIG__", () =>
-          JSON.stringify({ token: this.token, rpId: this.rpId, rpName: this.opts.rpName, userName: this.opts.userName }).replace(/</g, "\\u003c"),
+          JSON.stringify({ token: this.token, rpId: this.rpId, rpName: this.opts.rpName, userName: this.opts.userName, factor: this.opts.factor ?? "passkey" }).replace(
+            /</g,
+            "\\u003c",
+          ),
         );
       res
         .writeHead(200, {

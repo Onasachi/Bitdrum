@@ -28,6 +28,8 @@
   .btn-quiet:hover { color: var(--ink); }
 
   .code-box { margin-bottom: 4px; background: var(--raised); }
+  .secret { display: block; width: 100%; margin: 0 0 6px; padding: 13px 14px; font: inherit; font-size: 16px; color: var(--ink);
+    background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius); }
 
   .status { margin: 16px 0 0; color: var(--muted); }
   .status.ok { color: var(--settled); }
@@ -48,6 +50,10 @@
 <script type="module">
   const CONFIG = __CONFIG__;
   const view = document.getElementById("view");
+  if (CONFIG.factor === "passphrase") {
+    document.querySelector(".foot").textContent =
+      "Approvals happen only here, with your wallet passphrase. Your AI agent can't approve on your behalf. Keep this tab open while the agent works.";
+  }
   const headers = { "x-bitdrum-token": CONFIG.token, "x-bitdrum-page": crypto.randomUUID() };
 
   let provider;
@@ -80,7 +86,7 @@
     return n;
   }
 
-  function render({ title, detail = [], rows = [], status, tone, button, secondary, copy }) {
+  function render({ title, detail = [], rows = [], status, tone, field, button, secondary, copy }) {
     view.replaceChildren();
     view.append(el("h1", {}, title));
     if (copy) {
@@ -101,6 +107,7 @@
       for (const line of detail) ul.append(el("li", {}, line));
       view.append(ul);
     }
+    if (field) view.append(field);
     if (button) view.append(button);
     if (secondary) view.append(secondary);
     if (status) view.append(el("p", { className: `status ${tone ?? ""}` }, status));
@@ -195,11 +202,18 @@
     return new Promise((resolve) => {
       const button = el("button", { className: `btn btn-block ${job.prompt.tone === "pay" ? "btn-primary" : "btn-ink"}` }, job.prompt.action);
       const secondary = el("button", { className: "btn btn-block btn-quiet" }, "Decline");
+      // Mnemonic wallets: the human types the passphrase here; it goes only to the local Bitdrum server.
+      const field = job.method === "passphrase"
+        ? el("input", { type: "password", className: "secret", autocomplete: "current-password", placeholder: "Wallet passphrase", ariaLabel: "Wallet passphrase" })
+        : null;
+      if (field) field.addEventListener("keydown", (e) => { if (e.key === "Enter") button.click(); });
       button.onclick = async () => {
+        if (field && !field.value) { field.focus(); return; }
         button.disabled = secondary.disabled = true;
-        button.textContent = "Waiting for your passkey…";
+        if (field) field.disabled = true;
+        button.textContent = field ? "Checking…" : "Waiting for your passkey…";
         try {
-          const value = await run(job);
+          const value = field ? field.value : await run(job);
           await post(job, { ok: true, value: enc(value) });
           render({ title: "Done", status: "You can return to your agent.", tone: "ok" });
         } catch (e) {
@@ -213,9 +227,10 @@
         render({ title: "Declined", status: "Nothing was approved.", tone: "err" });
         resolve();
       };
-      render({ title: job.prompt.title, detail: job.prompt.detail, rows: job.prompt.rows, button, secondary });
+      render({ title: job.prompt.title, detail: job.prompt.detail, rows: job.prompt.rows, field, button, secondary });
       document.title = `• ${job.prompt.title}`;
       window.focus();
+      if (field) field.focus();
     });
   }
 

@@ -58,7 +58,7 @@ export interface PaymentRow {
   id: string;
   quote_id: string;
   status: PaymentStatus;
-  approval: "auto" | "passkey" | "elicitation" | "code" | null;
+  approval: "auto" | "passkey" | "passphrase" | "elicitation" | "code" | null;
   wallet_payment_id: string | null;
   preimage: string | null;
   fee_sats: number | null;

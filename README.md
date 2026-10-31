@@ -159,7 +159,7 @@ claude mcp add bitdrum -e BITDRUM_NETWORK=regtest -- node "$PWD/dist/cli.js"
 
 Approvals open in your browser on `http://localhost`. `BITDRUM_WALLET=fake` runs an offline demo wallet with 100,000 fake sats.
 
-**Your agent shares this machine.** An agent that can read files and run commands (Claude Code, or any client with a filesystem tool) can read and change the local database, so on the same machine the spending limits, payee book and audit log are only as strong as your agent's restraint. Passkey mode still keeps the key off disk, and every payment still needs your passkey. **Mnemonic mode doesn't hold up there at all**: the encrypted seed file and `BITDRUM_PASSPHRASE` (in `.env` or the client config) are both readable, so the agent can decrypt the wallet. Use mnemonic mode only on a server your agent can't read, ideally as a separate OS user, and use passkey mode (or the hosted service) next to an agent.
+**Your agent shares this machine.** An agent that can read files and run commands (Claude Code, or any client with a filesystem tool) can read and change the local database. So as a local MCP server, Bitdrum never pays without asking (auto-approve is off), and nothing it stores can approve a payment: passkey mode keeps the key off disk and needs your passkey for every payment; mnemonic mode never stores the passphrase, but asks you to type it in the Bitdrum tab to unlock and again to approve (the server refuses to start with `BITDRUM_PASSPHRASE` set). The agent can still read the encrypted seed file, so a mnemonic wallet is only as strong as its passphrase, and an agent that can write files could swap in a wallet of its own. To take all of that off the table, run Bitdrum as its own user (below).
 
 **Networks.** `regtest` is free and needs no API key but supports only Spark and on-chain payments (test coins from the [Lightspark faucet](https://app.lightspark.com/regtest-faucet)). Lightning, Bitcoin USD (Stable Balance) and stablecoin payouts are mainnet only.
 
@@ -188,8 +188,8 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `BITDRUM_SECRET` | — | Hosted mode: optional connector secret for a single owner wallet |
 | `BITDRUM_MAX_ACTIVE_WALLETS` | `20` | Hosted mode: wallets open at once |
 | `BITDRUM_IDLE_MINUTES` | `20` | Hosted mode: close a wallet after this long unused |
-| `BITDRUM_KEYS` | `passkey` | `mnemonic` for headless servers your agent can't read: encrypted 12-word seed (AES-256-GCM, scrypt) |
-| `BITDRUM_PASSPHRASE` | — | Encrypts the seed in mnemonic mode |
+| `BITDRUM_KEYS` | `passkey` | `mnemonic`: encrypted 12-word seed (AES-256-GCM, scrypt), unlocked with a passphrase you type in your browser |
+| `BITDRUM_PASSPHRASE` | — | Scripted `setup --mnemonic` only. The server refuses it: it would sit where your agent can read it |
 | `BITDRUM_APPROVAL` | `auto` | `auto` = passkey, else a code. Or force `passkey` or `code`. `elicit` uses your MCP client's own approval dialog: the client itself could approve, so not for real money. Hosted mode only allows passkeys |
 | `BITDRUM_PARTNER_FEE_PCT` | `0.5` | Label for the cross-chain fee (see Fees) |
 | `BITDRUM_NTFY_TOPIC` | — | Send confirmation codes to `ntfy.sh/<topic>`. Topics are public, so at least 20 random characters |

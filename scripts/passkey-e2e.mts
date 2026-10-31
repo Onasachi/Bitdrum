@@ -17,6 +17,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PasskeyKeys } from "../src/passkey/index.ts";
+import { PassphraseKeys } from "../src/wallet/passphrase.ts";
+import { createSeed } from "../src/wallet/seed.ts";
 
 const CHROME =
   process.env.CHROME_PATH ??
@@ -144,15 +146,52 @@ try {
   await wallet.approve({ title: "Raise spending limits?", action: "Approve with passkey" });
   check(JSON.stringify(meta().publicKeys) === JSON.stringify([realKey]), "the second approval narrowed it to the real key");
 
+  // Mnemonic wallets: the same page asks for the passphrase instead of a passkey.
+  const phraseDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-e2e-phrase-"));
+  const words = createSeed(phraseDir, "correct horse battery staple");
+  const phrases = new PassphraseKeys({ dataDir: phraseDir, openBrowser: false });
+  await phrases.bridge.start();
+  let typing = "correct horse battery staple";
+  const tab = await cdp.send("Target.createTarget", { url: phrases.bridge.url });
+  const tabSession = (await cdp.send("Target.attachToTarget", { targetId: tab.targetId, flatten: true })).sessionId;
+  await cdp.send("Runtime.enable", {}, tabSession);
+  void (async () => {
+    while (!stop) {
+      await cdp
+        .send(
+          "Runtime.evaluate",
+          {
+            expression: `(() => { const f = document.querySelector("#view input.secret"); const b = document.querySelector("#view button.btn-ink, #view button.btn-primary"); if (!f || !b || b.disabled) return; f.value = ${JSON.stringify(typing)}; b.click(); })()`,
+            userGesture: true,
+          },
+          tabSession,
+        )
+        .catch(() => {});
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  })();
+  check((await phrases.unlock()) === words, "a mnemonic wallet unlocked with the passphrase typed on the page");
+  await phrases.approve({ title: "Approve payment", rows: [{ label: "Amount", value: "1,000 sats" }], action: "Approve", tone: "pay" });
+  check(true, "and approved a payment with it");
+  typing = "a wrong guess";
+  const refused = await phrases.approve({ title: "Approve payment", action: "Approve", tone: "pay" }).then(() => false, (e: Error) => /Wrong passphrase/.test(e.message));
+  check(refused, "a wrong passphrase was refused");
+  const foot = await cdp.send("Runtime.evaluate", { expression: `document.querySelector(".foot").textContent`, returnByValue: true }, tabSession);
+  check(/wallet passphrase/.test(foot.result.value), "the page says approvals use the wallet passphrase");
+  await phrases.close();
+  fs.rmSync(phraseDir, { recursive: true, force: true });
+
   const errors = cdp.events.filter((e) => e.method === "Runtime.exceptionThrown");
-  check(errors.length === 0, `no exceptions on the page${errors.length ? `: ${JSON.stringify(errors[0])}` : ""}`);
+  check(errors.length === 0, `no exceptions on the pages${errors.length ? `: ${JSON.stringify(errors[0])}` : ""}`);
   cdp.close();
   console.log("\nAll passkey page checks passed.");
 } finally {
   stop = true;
+  const exited = new Promise((resolve) => chrome.once("exit", resolve));
   chrome.kill();
+  await exited;
   await wallet.close();
   fs.rmSync(dir, { recursive: true, force: true });
-  fs.rmSync(profile, { recursive: true, force: true });
+  fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 process.exit(0);
