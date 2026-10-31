@@ -1,0 +1,28 @@
+image: atlassian/default-image:4
+
+clone:
+  enabled: false
+
+definitions:
+  steps:
+    - step: &sync-gitlab
+        name: Sync Bitbucket to GitLab
+        script:
+          - git clone --bare https://bitbucket.org/crackedstudios/bitdrum.git source.git
+          - cd source.git
+          - set +x
+          - git remote add gitlab "https://oauth2:${GITLAB_TOKEN}@gitlab.com/Otaiki1/Bitdrum.git"
+          - git push gitlab --all
+          - git push gitlab --tags
+
+pipelines:
+  default:
+    - step: *sync-gitlab
+
+  tags:
+    '**':
+      - step: *sync-gitlab
+
+  custom:
+    sync-gitlab:
+      - step: *sync-gitlab
