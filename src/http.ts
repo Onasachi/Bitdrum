@@ -60,6 +60,8 @@ export function hourlyLimiter(perAddress: number, total = Infinity): (req: http.
 export interface HttpOptions {
   port: number;
   origin: string;
+  /** Interface to listen on. Default: all of them. */
+  host?: string;
   /** Optional: connector secret for the single wallet that predates multi-user mode. */
   ownerSecret?: string;
   maxActive: number;
@@ -220,7 +222,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(opts.port, "0.0.0.0", resolve));
+  await new Promise<void>((resolve) => server.listen(opts.port, opts.host ?? "0.0.0.0", resolve));
   log(`HTTP server on :${opts.port}, home page ${opts.origin}`);
   if (opts.ownerSecret) log(`owner connector URL: ${opts.origin}/mcp/<BITDRUM_SECRET>`);
   log(`global connector URL: ${opts.origin}/mcp (OAuth)`);

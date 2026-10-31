@@ -159,7 +159,19 @@ claude mcp add bitdrum -e BITDRUM_NETWORK=regtest -- node "$PWD/dist/cli.js"
 
 Approvals open in your browser on `http://localhost`. `BITDRUM_WALLET=fake` runs an offline demo wallet with 100,000 fake sats.
 
-**Your agent shares this machine.** An agent that can read files and run commands (Claude Code, or any client with a filesystem tool) can read and change the local database. So as a local MCP server, Bitdrum never pays without asking (auto-approve is off), and nothing it stores can approve a payment: passkey mode keeps the key off disk and needs your passkey for every payment; mnemonic mode never stores the passphrase, but asks you to type it in the Bitdrum tab to unlock and again to approve (the server refuses to start with `BITDRUM_PASSPHRASE` set). The agent can still read the encrypted seed file, so a mnemonic wallet is only as strong as its passphrase, and an agent that can write files could swap in a wallet of its own. To take all of that off the table, run Bitdrum as its own user (below).
+**Your agent shares this machine.** An agent that can read files and run commands (Claude Code, or any client with a filesystem tool) can read and change the local database. So as a local MCP server, Bitdrum never pays without asking (auto-approve is off), and nothing it stores can approve a payment: passkey mode keeps the key off disk and needs your passkey for every payment; mnemonic mode never stores the passphrase, but asks you to type it in the Bitdrum tab to unlock and again to approve (the server refuses to start with `BITDRUM_PASSPHRASE` set). The agent can still read the encrypted seed file, so a mnemonic wallet is only as strong as its passphrase, and an agent that can write files could swap in a wallet of its own. To take all of that off the table, run Bitdrum as its own user (see "Local, as its own user").
+
+### Local, as its own user (recommended next to an agent)
+
+An agent that runs as you can read and change anything a stdio server keeps. Run Bitdrum as its own OS user instead: it listens on `http://localhost` only, and its data, settings and code belong to that user and to root, out of your agent's reach. Your agent connects over MCP like any client.
+
+```sh
+npm install && npm run build
+sudo scripts/install-service.sh                                     # mainnet on http://localhost:8787 (launchd or systemd)
+sudo scripts/install-service.sh --move-wallet ~/.bitdrum/mainnet    # or bring your existing local passkey wallet
+```
+
+Open `http://localhost:8787`, create your wallet with your passkey, and add the connector URL it gives you: `claude mcp add --transport http bitdrum <connector URL>`. Then remove the old stdio entry. `--dry-run` prints every step first; `--uninstall` removes the service (`--purge` also deletes the data, once your funds are moved).
 
 **Networks.** `regtest` is free and needs no API key but supports only Spark and on-chain payments (test coins from the [Lightspark faucet](https://app.lightspark.com/regtest-faucet)). Lightning, Bitcoin USD (Stable Balance) and stablecoin payouts are mainnet only.
 

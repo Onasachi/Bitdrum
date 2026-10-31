@@ -64,6 +64,8 @@ async function serveRemote(config: AppConfig): Promise<void> {
   const { server, hub } = await serveHttp(config, {
     port,
     origin,
+    // Served at http://localhost (Bitdrum as its own user on this machine): reachable from this machine only.
+    host: new URL(origin).hostname === "localhost" ? "127.0.0.1" : "0.0.0.0",
     ownerSecret: secret,
     maxActive: positiveInt("BITDRUM_MAX_ACTIVE_WALLETS", process.env.BITDRUM_MAX_ACTIVE_WALLETS, 20),
     idleMs: positiveInt("BITDRUM_IDLE_MINUTES", process.env.BITDRUM_IDLE_MINUTES, 20) * 60_000,
