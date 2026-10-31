@@ -48,6 +48,12 @@ export interface ServiceDeps {
   partnerFeePct?: number;
   /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
   passkeyInlineWaitMs?: number;
+  /**
+   * Whether payments may go out without asking (to approved payees, under the
+   * threshold). Off when the database sits where the agent can write it
+   * (stdio): there a stored threshold or payee approval proves nothing (audit H6).
+   */
+  autoApprove?: boolean;
   log?: (msg: string) => void;
 }
 
@@ -190,7 +196,7 @@ export class PaymentService {
       ...(approvedBy ? { approved_by: approvedBy } : {}),
     });
 
-    const threshold = store.getLimits().require_confirm_above_sats;
+    const threshold = this.limits().require_confirm_above_sats;
     if (threshold === 0) {
       store.insertPayee(row);
       return { ...saved(), note: "Saved. Every payment to this payee still needs the human's approval." };
@@ -217,7 +223,7 @@ export class PaymentService {
   }
 
   listPayees() {
-    const threshold = this.deps.store.getLimits().require_confirm_above_sats;
+    const threshold = this.limits().require_confirm_above_sats;
     return this.deps.store.listPayees().map((p) => ({
       payee_id: p.id,
       name: p.name,
@@ -443,7 +449,7 @@ export class PaymentService {
       feeSats: prepared.feeSats,
       spentLast24h: store.spentSince(now() - 86_400),
       isApprovedPayee: savedPayee?.approved_at != null,
-      limits: store.getLimits(),
+      limits: this.limits(),
     });
     if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent. Only the human can raise limits (set_limits needs their approval).`);
 
@@ -498,7 +504,7 @@ export class PaymentService {
       feeSats: quote.fee_sats,
       spentLast24h: store.spentSince(now() - 86_400),
       isApprovedPayee: this.isApprovedPayee(quote),
-      limits: store.getLimits(),
+      limits: this.limits(),
     });
     if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent.`);
 
@@ -634,7 +640,13 @@ export class PaymentService {
   // ---- limits ----
 
   getLimits() {
-    return this.limitsView(this.deps.store.getLimits());
+    return this.limitsView(this.limits());
+  }
+
+  /** The limits in force: as stored, but never auto-approving where auto-approve is off. */
+  private limits(): LimitsRow {
+    const stored = this.deps.store.getLimits();
+    return this.deps.autoApprove === false ? { ...stored, require_confirm_above_sats: 0 } : stored;
   }
 
   async setLimits(input: LimitsInput, ctx: RequestContext = {}) {
@@ -661,6 +673,12 @@ export class PaymentService {
     };
     if (next.per_tx_sats > next.daily_sats) throw new UserError("The per-payment limit can't exceed the daily limit.");
     if (next.require_confirm_above_sats > next.per_tx_sats) throw new UserError("The auto-approve threshold can't exceed the per-payment limit.");
+    if (this.deps.autoApprove === false && next.require_confirm_above_sats > 0) {
+      throw new UserError(
+        "Auto-approve is off when Bitdrum runs as your agent's local MCP server, where the agent could change the stored settings. " +
+          "Every payment asks you. Run Bitdrum as its own user (see the README) to use auto-approve.",
+      );
+    }
 
     if (!loosensLimits(current, next)) {
       this.deps.store.setLimits(next);
@@ -794,7 +812,7 @@ export class PaymentService {
       // Exclude this payment, which already counts as `sending`.
       spentLast24h: store.spentSince(now() - 86_400) - (quote.amount_sats + quote.fee_sats),
       isApprovedPayee: this.isApprovedPayee(quote),
-      limits: store.getLimits(),
+      limits: this.limits(),
     });
     if (!decision.allowed) return fail(decision.reason);
 
@@ -954,7 +972,9 @@ export class PaymentService {
       note:
         l.require_confirm_above_sats > 0
           ? `Payments up to ${fmtSats(l.require_confirm_above_sats)} to payees the human approved go out without asking (see pays_without_asking in list_payees); everything else needs their approval.`
-          : "Every payment needs the human's approval.",
+          : this.deps.autoApprove === false
+            ? "Every payment needs the human's approval (auto-approve is off when Bitdrum runs as a local MCP server next to the agent)."
+            : "Every payment needs the human's approval.",
     };
   }
 }

@@ -25,7 +25,7 @@ class CaptureChannel implements CodeChannel {
   }
 }
 
-function setup(opts: { mode?: ApprovalMode; passkey?: PasskeyApprover; balance?: number } = {}) {
+function setup(opts: { mode?: ApprovalMode; passkey?: PasskeyApprover; balance?: number; autoApprove?: boolean } = {}) {
   const store = new Store(":memory:");
   const wallet = new FakeWallet({ balanceSats: opts.balance ?? 300_000, btcUsdRate: 100_000, feeSats: 3 });
   const channel = new CaptureChannel();
@@ -37,6 +37,7 @@ function setup(opts: { mode?: ApprovalMode; passkey?: PasskeyApprover; balance?:
     codes: new ApprovalCodes(600),
     channels: [channel],
     passkey: opts.passkey,
+    autoApprove: opts.autoApprove,
   });
   service.attachWallet(wallet);
   return { store, wallet, channel, service };
@@ -221,6 +222,20 @@ describe("policy and limits", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("never auto-approves where the agent can write the database (audit H6)", async () => {
+    const t = setup({ autoApprove: false });
+    await expect(t.service.setLimits({ require_confirm_above: 2_000, currency: "sats" })).rejects.toThrow(/Auto-approve is off/);
+    // An agent edits the database directly: an approved payee and a threshold.
+    await t.service.addPayee("Amaka", AMAKA);
+    t.store.db.prepare("UPDATE payees SET approved_at = 1").run();
+    t.store.db.prepare("UPDATE limits SET require_confirm_above_sats = 40000").run();
+    const p = await t.service.pay((await t.service.quote({ payee: "Amaka", amount: 1_000, currency: "sats" })).quote_id);
+    expect(p.status).toBe("awaiting_confirmation");
+    expect(t.wallet.sent).toHaveLength(0);
+    expect(t.service.getLimits()).toMatchObject({ require_confirm_above_sats: 0, note: expect.stringMatching(/auto-approve is off/) });
+    expect(t.service.listPayees()[0]).toMatchObject({ pays_without_asking: false });
   });
 
   it("treats payees saved before approvals existed as unapproved", async () => {

@@ -176,6 +176,8 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     quoteTtlSecs: config.quoteTtlSecs,
     partnerFeePct: config.partnerFeePct,
     passkeyInlineWaitMs: remote ? 2_000 : undefined,
+    // A local (stdio) server shares the agent's user, which can write the database.
+    autoApprove: remote,
     codes: new ApprovalCodes(config.approvalTtlSecs),
     channels,
     passkey: passkeys
