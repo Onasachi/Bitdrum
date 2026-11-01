@@ -103,14 +103,17 @@ export class PaymentService {
   /** Keeps local payment rows in sync with settlement events from the wallet. */
   attachWallet(wallet: WalletProvider): void {
     wallet.onPaymentUpdate((u: WalletPaymentUpdate) => {
-      void this.operation(() => {
+      void this.operation(() => this.deps.store.db.transaction(() => {
+        // Read and write under one write lock: another process sharing this
+        // database must not settle the row between them (settlement merges
+        // with the previous row, so a stale read could lower a recorded fee).
         const p = this.deps.store.getPaymentByWalletId(u.walletPaymentId);
         if (!p) return;
         const isPayout = this.deps.store.getQuote(p.quote_id)?.dest_type === "crosschain_address";
         // Cross-chain metadata can reveal the source amount after delivery.
         if (p.status === "sent" && !isPayout) return;
         this.deps.store.updatePayment(p.id, this.settlement(u, isPayout, p));
-      }).catch((err) => this.deps.log?.(`settling payment: ${errorMessage(err)}`));
+      }).immediate()).catch((err) => this.deps.log?.(`settling payment: ${errorMessage(err)}`));
     });
     // Sends interrupted before this wallet opened (a crash, a restart) settle from the wallet's own records.
     void this.reconcile(wallet).catch((err) => this.deps.log?.(`reconciling payments: ${errorMessage(err)}`));
@@ -137,14 +140,18 @@ export class PaymentService {
         }
         // A live event or send response can settle the source while this
         // lookup is in flight, including a failed destination-chain payout.
-        const current = store.getPayment(p.id)!;
-        const isPayout = store.getQuote(p.quote_id)?.dest_type === "crosschain_address";
-        if (current.status === "sent" && !(isPayout && current.source_amount_sats === null)) continue;
-        if (found) {
-          store.updatePayment(p.id, { wallet_payment_id: found.walletPaymentId, error: null, ...this.settlement(found, isPayout, current) });
-        } else if (!current.wallet_payment_id && current.source_status !== "completed" && startedAt < now() - RECONCILE_AFTER_SECS) {
-          store.updatePayment(p.id, { status: "failed", source_status: "failed", error: "the wallet has no record of this payment: it never left" });
-        }
+        // Re-read and write under one write lock, so no other process can
+        // settle the row in between.
+        store.db.transaction(() => {
+          const current = store.getPayment(p.id)!;
+          const isPayout = store.getQuote(p.quote_id)?.dest_type === "crosschain_address";
+          if (current.status === "sent" && !(isPayout && current.source_amount_sats === null)) return;
+          if (found) {
+            store.updatePayment(p.id, { wallet_payment_id: found.walletPaymentId, error: null, ...this.settlement(found, isPayout, current) });
+          } else if (!current.wallet_payment_id && current.source_status !== "completed" && startedAt < now() - RECONCILE_AFTER_SECS) {
+            store.updatePayment(p.id, { status: "failed", source_status: "failed", error: "the wallet has no record of this payment: it never left" });
+          }
+        }).immediate();
       }
     });
   }
@@ -987,7 +994,10 @@ export class PaymentService {
           }
           if (!sent) throw err;
         }
-        store.updatePayment(paymentId, { wallet_payment_id: sent.walletPaymentId, error: null, ...this.settlement(sent, !!prepared.payout, store.getPayment(paymentId)!) });
+        const result = sent;
+        store.db.transaction(() => {
+          store.updatePayment(paymentId, { wallet_payment_id: result.walletPaymentId, error: null, ...this.settlement(result, !!prepared.payout, store.getPayment(paymentId)!) });
+        }).immediate();
       } catch (err) {
         this.deps.log?.(`payment ${paymentId} failed: ${errorMessage(err)}`);
         return fail(errorMessage(err));
