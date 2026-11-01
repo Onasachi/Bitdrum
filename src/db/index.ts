@@ -359,12 +359,17 @@ export class Store {
 
   // limits
 
-  /** Limits as stored, clamped to `LIMIT_CAPS`; a corrupt value falls back to its default. */
+  /**
+   * Limits as stored, clamped to `LIMIT_CAPS`. A corrupt value (negative,
+   * nonfinite or not a number, e.g. written before rates were validated)
+   * reads as 0: it blocks payments until the human approves new limits,
+   * rather than silently restoring the looser defaults.
+   */
   getLimits(): LimitsRow {
     const row = this.db.prepare("SELECT per_tx_sats, daily_sats, require_confirm_above_sats FROM limits WHERE id = 1").get() as LimitsRow;
     const clamp = (k: keyof LimitsRow) => {
       const v = row[k];
-      return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(Math.floor(v), LIMIT_CAPS[k]) : DEFAULT_LIMITS[k];
+      return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(Math.floor(v), LIMIT_CAPS[k]) : 0;
     };
     return { per_tx_sats: clamp("per_tx_sats"), daily_sats: clamp("daily_sats"), require_confirm_above_sats: clamp("require_confirm_above_sats") };
   }

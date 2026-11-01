@@ -90,6 +90,23 @@ describe("security: malformed payment numbers", () => {
     expect(t.store.limitsRevision()).toBe(revision);
   });
 
+  it.each([
+    ["a negative daily limit", "daily_sats", -5],
+    ["a negative per-payment limit", "per_tx_sats", -1],
+    ["a non-numeric daily limit", "daily_sats", "abc"],
+  ])("reads %s already in the database as 0, not the looser default", async (_label, column, value) => {
+    const t = setup();
+    // Written before rates and limits were validated on the way in.
+    t.store.db.prepare(`UPDATE limits SET ${column} = ? WHERE id = 1`).run(value);
+    expect(t.store.getLimits()[column as "daily_sats" | "per_tx_sats"]).toBe(0);
+    await expect(t.service.quote({ destination: SPARK, amount: 1000, currency: "sats" })).rejects.toThrow(/policy/i);
+    expect(t.wallet.sent).toHaveLength(0);
+    // Restoring working limits from there is a loosening: the human approves it.
+    await t.service.setLimits({ per_tx: 1000, daily: 5000, currency: "sats" });
+    expect(t.approve).toHaveBeenCalledTimes(1);
+    expect(t.store.getLimits()).toMatchObject({ per_tx_sats: 1000, daily_sats: 5000 });
+  });
+
   it("fails closed when a numeric policy input would make comparisons or daily totals unreliable", () => {
     const base = { amountSats: 1000, feeSats: 3, spentLast24h: 0, isApprovedPayee: true,
       limits: { per_tx_sats: 1000, daily_sats: 1003, require_confirm_above_sats: 1000 } };
