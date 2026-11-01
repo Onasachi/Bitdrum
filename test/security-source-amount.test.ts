@@ -18,7 +18,7 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-function setup(file = ":memory:") {
+function setup(file = ":memory:", opts: { transferFeeSats?: number; pendingPrincipalOnly?: boolean } = {}) {
   const store = new Store(file);
   stores.push(store);
   let sourceDebited = 0;
@@ -32,16 +32,18 @@ function setup(file = ":memory:") {
     getInfo: async () => ({ balanceSats: 100_000 - sourceDebited, tokenBalances: new Map() }),
     getUserSettings: async () => ({}),
     prepareSendPayment: async () => ({ amount: 1000n, feePolicy: "feesExcluded", paymentMethod: {
-      type: "crossChainAddress", amountIn: 1100n, sourceTransferFeeSats: 0, estimatedOut: 1_000_000n,
+      type: "crossChainAddress", amountIn: 1100n, sourceTransferFeeSats: opts.transferFeeSats ?? 0, estimatedOut: 1_000_000n,
       serviceFeeAmount: 100_000n, serviceFeeAsset: "USDC", serviceFeeAssetDecimals: 6,
       expiresAt: new Date(Date.now() + 300_000).toISOString(),
     } }),
     sendPayment: async ({ idempotencyKey }: { idempotencyKey: string }) => {
       if (!payments.has(idempotencyKey)) {
-        sourceDebited += 1100;
-        payments.set(idempotencyKey, { id: idempotencyKey, paymentType: "send", status: "completed", amount: 1100n,
+        sourceDebited += 1100 + (opts.transferFeeSats ?? 0);
+        // Pending SDK snapshots can carry only the recipient principal and zero fees.
+        payments.set(idempotencyKey, { id: idempotencyKey, paymentType: "send",
+          status: opts.pendingPrincipalOnly ? "pending" : "completed", amount: opts.pendingPrincipalOnly ? 1000n : 1100n,
           fees: 0n, timestamp: now(), method: "spark", details: { type: "spark", conversionInfo: {
-            type: "orchestra", status: outcome,
+            type: "orchestra", status: opts.pendingPrincipalOnly ? "pending" : outcome,
           } } } as Payment);
       }
       return { payment: payments.get(idempotencyKey)! };
@@ -70,6 +72,17 @@ describe("security: cross-chain source principal", () => {
     expect(t.service.getLimits().spent_last_24h_sats).toBe(1100);
     expect(t.store.getPayment(paid.payment_id)?.source_amount_sats).toBe(1100);
     await expect(t.quote()).rejects.toThrow(/daily/i);
+  });
+
+  it("keeps reserved provider and transfer fees while a pending source snapshot reports only principal and zero fees", async () => {
+    const t = setup(":memory:", { transferFeeSats: 5, pendingPrincipalOnly: true });
+    // Room for exactly one 1,105-sat payout, not two.
+    await t.service.setLimits({ per_tx: 1000, daily: 2209, currency: "sats" });
+    const first = await t.service.pay((await t.quote()).quote_id);
+    expect(first.status).toBe("pending");
+    expect(t.store.spentSince(0)).toBe(1105);
+    await expect(t.quote()).rejects.toThrow(/daily/i);
+    expect(t.debited()).toBe(1105);
   });
 
   it("keeps the entire source debit when delivery fails and later source snapshots omit or shrink the amount", async () => {

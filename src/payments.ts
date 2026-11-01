@@ -172,7 +172,9 @@ export class PaymentService {
         // FeesExcluded payouts also debit the provider's fee in the source
         // principal. Keep that difference in our all-in fee/accounting.
         const reported = sourceAmount === null ? u.feeSats : Math.max(0, sourceAmount - quote.amount_sats) + u.feeSats;
-        fields.fee_sats = !amountKnown || (previous.source_status === "completed" && previous.source_amount_sats !== null)
+        // As above: a pending snapshot may report only the principal and zero
+        // fees, so it cannot release the reserved provider and transfer fees.
+        fields.fee_sats = !amountKnown || u.status === "pending" || (previous.source_status === "completed" && previous.source_amount_sats !== null)
           ? Math.max(previous.fee_sats ?? quote.fee_sats, reported) : reported;
       }
     }
