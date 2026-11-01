@@ -23,23 +23,31 @@ const SIGNUPS_PER_HOUR = 300;
 const SESSIONS_PER_USER = 10;
 /** Claude registers from shared servers, but identical registrations are deduplicated, so this only bites on junk. */
 const REGISTRATIONS_PER_IP_PER_HOUR = 60;
+const REGISTRATIONS_PER_HOUR = 1_000;
+
+const normalizedIp = (value: string) => value.startsWith("::ffff:") && net.isIP(value.slice(7)) === 4 ? value.slice(7) : value;
+
+/** Exact socket-peer addresses only; forwarded headers are ignored unless explicitly enabled. */
+export function trustedProxyIps(value = ""): string[] {
+  const ips = value.split(",").map((ip) => ip.trim()).filter(Boolean);
+  if (ips.some((ip) => net.isIP(ip) === 0)) throw new Error("BITDRUM_TRUSTED_PROXY_IPS must be a comma-separated list of IP addresses.");
+  return [...new Set(ips.map(normalizedIp))];
+}
 
 /**
- * The caller's address, for rate limits. On Render the first X-Forwarded-For
- * entry is whatever the client sent (audit M3); Cloudflare, in front of
- * Render, sets CF-Connecting-IP and overwrites a client's own. The global
- * caps hold either way.
+ * Only a configured proxy that overwrites CF-Connecting-IP may assert a
+ * caller's address. Direct clients cannot rotate rate-limit buckets by
+ * changing headers. X-Forwarded-For is never trusted.
  */
-export function clientAddress(req: http.IncomingMessage): string {
+export function clientAddress(req: http.IncomingMessage, trustedPeers: readonly string[] = []): string {
+  const peer = normalizedIp(req.socket.remoteAddress ?? "?");
   const cf = req.headers["cf-connecting-ip"];
-  if (typeof cf === "string" && net.isIP(cf.trim())) return cf.trim();
-  const fwd = req.headers["x-forwarded-for"];
-  const first = typeof fwd === "string" ? fwd.split(",")[0]!.trim() : "";
-  return first || req.socket.remoteAddress || "?";
+  if (trustedPeers.some((ip) => normalizedIp(ip) === peer) && typeof cf === "string" && net.isIP(cf.trim())) return normalizedIp(cf.trim());
+  return peer;
 }
 
 /** Allows `perAddress` requests per address an hour, and `total` from everyone. */
-export function hourlyLimiter(perAddress: number, total = Infinity): (req: http.IncomingMessage) => boolean {
+export function hourlyLimiter(perAddress: number, total = Infinity, trustedPeers: readonly string[] = []): (req: http.IncomingMessage) => boolean {
   const hits = new Map<string, number[]>();
   let all: number[] = [];
   return (req) => {
@@ -47,7 +55,7 @@ export function hourlyLimiter(perAddress: number, total = Infinity): (req: http.
     const since = t - 3_600_000;
     if (hits.size > 5_000) for (const [k, v] of hits) if (v.at(-1)! <= since) hits.delete(k);
     all = all.filter((x) => x > since);
-    const ip = clientAddress(req);
+    const ip = clientAddress(req, trustedPeers);
     const recent = (hits.get(ip) ?? []).filter((x) => x > since);
     if (recent.length >= perAddress || all.length >= total) return false;
     recent.push(t);
@@ -71,6 +79,16 @@ export interface HttpOptions {
    * to `origin`, so every passkey and link uses one domain.
    */
   canonicalRedirect?: boolean;
+  /** Exact peers allowed to set CF-Connecting-IP; those proxies must overwrite that header. */
+  trustedProxyIps?: readonly string[];
+}
+
+interface McpSession {
+  transport: StreamableHTTPServerTransport;
+  userId: string;
+  initialized: boolean;
+  onEvict?: () => void;
+  closing?: Promise<void>;
 }
 
 /**
@@ -93,7 +111,29 @@ const logPath = (url: string | undefined) => (url ?? "").split("?")[0]!.replace(
 
 export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{ server: http.Server; hub: Hub }> {
   const hub = new Hub(config, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs });
-  const sessions = new Map<string, { transport: StreamableHTTPServerTransport; userId: string }>();
+  const sessions = new Map<string, McpSession>();
+  // Reserve before opening a runtime or connecting a transport. Opening and
+  // closing transports both consume capacity until their cleanup completes.
+  const slots = new Map<string, Set<McpSession>>();
+  const userSlots = (userId: string) => {
+    let mine = slots.get(userId);
+    if (!mine) slots.set(userId, mine = new Set());
+    return mine;
+  };
+  const forget = (entry: McpSession) => {
+    if (entry.transport.sessionId) sessions.delete(entry.transport.sessionId);
+    if (entry.onEvict) hub.removeEvictionListener(entry.userId, entry.onEvict);
+    const mine = slots.get(entry.userId);
+    mine?.delete(entry);
+    if (!mine?.size) slots.delete(entry.userId);
+  };
+  const closeSession = (entry: McpSession): Promise<void> => {
+    if (!entry.closing) {
+      // Assign the promise before invoking close, whose onclose may run synchronously.
+      entry.closing = Promise.resolve().then(() => entry.transport.close()).finally(() => forget(entry));
+    }
+    return entry.closing;
+  };
   const mcpUrl = (token: string) => `${opts.origin}/mcp/${token}`;
   const canonicalHost = new URL(opts.origin).host;
 
@@ -102,13 +142,23 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     return hub.registry.findByToken(token)?.id;
   };
 
-  const allow = hourlyLimiter(SIGNUPS_PER_IP_PER_HOUR, SIGNUPS_PER_HOUR);
+  const allow = hourlyLimiter(SIGNUPS_PER_IP_PER_HOUR, SIGNUPS_PER_HOUR, opts.trustedProxyIps);
 
-  const oauth = new OAuthServer({ origin: opts.origin, dataDir: config.dataDir, hub, allow, allowRegister: hourlyLimiter(REGISTRATIONS_PER_IP_PER_HOUR) });
+  const oauth = new OAuthServer({ origin: opts.origin, dataDir: config.dataDir, hub, allow,
+    allowRegister: hourlyLimiter(REGISTRATIONS_PER_IP_PER_HOUR, REGISTRATIONS_PER_HOUR, opts.trustedProxyIps),
+    allowToken: hourlyLimiter(1_200, 12_000, opts.trustedProxyIps) });
 
   const landing = landingPage(opts.origin);
 
-  const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+  const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
+    // Reading a request body and opening a wallet can both wait on another
+    // party. A credential accepted before either wait may have expired or
+    // been revoked before this request starts any MCP work.
+    const stillAuthorized = () => {
+      if (authorized()) return true;
+      deny();
+      return false;
+    };
     const sessionId = req.headers["mcp-session-id"];
     let body: unknown;
     try {
@@ -117,31 +167,60 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32700, message: "Parse error" }, id: null }));
       return;
     }
+    if (!stillAuthorized()) return;
 
     const existing = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
     if (existing && existing.userId === userId) {
       await hub.runtime(userId); // keeps the wallet from idling out mid-conversation
+      if (!stillAuthorized()) return;
       return existing.transport.handleRequest(req, res, body);
     }
 
     if (req.method === "POST" && !sessionId && isInitializeRequest(body)) {
-      // Each session holds a transport and a server: keep a bounded number per user (audit M7).
-      const mine = [...sessions.values()].filter((x) => x.userId === userId);
-      if (mine.length >= SESSIONS_PER_USER) await mine[0]!.transport.close();
+      if (userSlots(userId).size >= SESSIONS_PER_USER) {
+        const oldest = [...userSlots(userId)].find((entry) => entry.initialized && !entry.closing);
+        if (oldest) await closeSession(oldest);
+      }
+      if (!stillAuthorized()) return;
+      // Recheck after closing: other requests may have reserved the freed slot.
+      const mine = userSlots(userId);
+      if (mine.size >= SESSIONS_PER_USER) {
+        res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "1" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Too many sessions are opening. Try again shortly." }, id: null }));
+        return;
+      }
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => crypto.randomUUID(),
         onsessioninitialized: (id) => {
-          sessions.set(id, { transport, userId });
+          entry.initialized = true;
+          sessions.set(id, entry);
         },
       });
-      transport.onclose = () => {
-        if (transport.sessionId) sessions.delete(transport.sessionId);
-      };
-      // If the wallet is closed for being idle, end the session; the client starts a new one.
-      const rt = await hub.runtime(userId, () => void transport.close());
-      if (userId !== OWNER_ID) hub.registry.touch(userId);
-      await createServer(rt).connect(transport);
-      return transport.handleRequest(req, res, body);
+      const entry: McpSession = { transport, userId, initialized: false };
+      entry.onEvict = () => { void closeSession(entry).catch((err) => log(`closing MCP session: ${errorMessage(err)}`)); };
+      mine.add(entry);
+      transport.onclose = () => { if (!entry.closing) forget(entry); };
+      try {
+        // If the wallet is closed for being idle, end the session; the client starts a new one.
+        const rt = await hub.runtime(userId, entry.onEvict);
+        if (!stillAuthorized()) return;
+        if (entry.closing) {
+          hub.removeEvictionListener(userId, entry.onEvict);
+          res.writeHead(503, { "Content-Type": "application/json", "Retry-After": "1" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "The wallet session closed while opening. Try again shortly." }, id: null }));
+          return;
+        }
+        if (userId !== OWNER_ID) hub.registry.touch(userId);
+        await rt.activity.run(async () => {
+          await createServer(rt).connect(transport);
+          if (!stillAuthorized()) return;
+          await transport.handleRequest(req, res, body);
+        });
+      } catch (err) {
+        await closeSession(entry);
+        throw err;
+      } finally {
+        if (!entry.initialized) await closeSession(entry);
+      }
+      return;
     }
 
     res
@@ -167,16 +246,17 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     if (p === "/mcp") {
       const userId = oauth.userFor(req);
       if (!userId) return oauth.challenge(res, req.headers.authorization ? "invalid_token" : undefined);
-      return handleMcp(userId, req, res);
+      return handleMcp(userId, req, res, () => oauth.userFor(req) === userId, () => oauth.challenge(res, "invalid_token"));
     }
     // Personal connector URLs from before OAuth (and the owner wallet) keep working.
     if (p.startsWith("/mcp/")) {
-      const userId = userFor(p.slice("/mcp/".length));
+      const connectorToken = p.slice("/mcp/".length);
+      const userId = userFor(connectorToken);
       if (!userId) {
         res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
         return;
       }
-      return handleMcp(userId, req, res);
+      return handleMcp(userId, req, res, () => userFor(connectorToken) === userId, () => { res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found"); });
     }
     if (p.startsWith("/sdk/")) return serveSdkFile(p.slice("/sdk/".length), res);
     // Brand stylesheet, fonts and mark: no session token, since subresource requests carry none.

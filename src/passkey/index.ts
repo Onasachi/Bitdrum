@@ -31,7 +31,7 @@ interface PasskeyMeta {
   /**
    * The passkey's public key (SPKI DER, base64), to check the signature on
    * every approval (audit M10). Saved at registration; for older wallets,
-   * recovered from their first signed approval, which can leave two
+   * enrolled after proving the committed wallet seed, which can leave two
    * candidates until the next approval tells them apart.
    */
   publicKeys?: string[];
@@ -151,6 +151,8 @@ export interface PasskeyKeysOptions {
   label?: string;
   openBrowser?: boolean;
   log?: (msg: string) => void;
+  /** Existing authenticated sign-in page, for securely migrating a legacy key. */
+  bridge?: PasskeyBridge;
 }
 
 /**
@@ -161,9 +163,11 @@ export class PasskeyKeys {
   readonly bridge: PasskeyBridge;
   private readonly provider: BridgePrfProvider;
   private readonly client: PasskeyClient;
+  /** Verified against the passkey used to derive this session's wallet. Never reload approval authority from writable files. */
+  private authority?: PasskeyMeta;
 
   constructor(private readonly opts: PasskeyKeysOptions) {
-    this.bridge = new PasskeyBridge({
+    this.bridge = opts.bridge ?? new PasskeyBridge({
       rpName: "Bitdrum",
       userName: opts.label ?? DEFAULT_LABEL,
       openBrowser: opts.openBrowser,
@@ -188,7 +192,7 @@ export class PasskeyKeys {
 
   /** base64url credential id of the registered passkey. */
   get credentialId(): string {
-    return this.readMeta().credentialId;
+    return (this.authority ?? this.readMeta()).credentialId;
   }
 
   private readMeta(): PasskeyMeta {
@@ -207,42 +211,51 @@ export class PasskeyKeys {
    * Creates a new passkey, derives the wallet from it and enrolls the
    * approval key. `client` names the app the wallet is being connected to.
    */
-  async register(client?: string): Promise<Seed> {
+  async register(client?: string, pinnedGroup?: string): Promise<Seed> {
     if (fs.existsSync(this.metaPath)) throw new Error(`A passkey wallet already exists at ${this.metaPath}; refusing to overwrite it.`);
-    const label = this.opts.label ?? DEFAULT_LABEL;
-    const res = await this.provider.withPrompt(
-      {
-        title: "Create your Bitdrum wallet",
-        detail: [
-          "Your passkey becomes your wallet key. There is no seed phrase to write down.",
-          ...(client ? [`When it's ready, you go back to ${client}, which can then use this wallet.`] : []),
-        ],
-        action: "Create passkey",
-      },
-      () => this.client.register({ label }),
-    );
-    if (!res.credential) throw new Error("The passkey provider returned no credential id.");
-    const credentialId = res.credential.credentialId;
-    const created = this.provider.takeCreated();
-    const approvalKey = await this.deriveApprovalKey(credentialId, {
-      title: "Enable payment approvals",
-      detail: ["One more passkey check so you can approve your agent's payments here."],
-      action: "Continue with passkey",
-    });
-    fs.mkdirSync(this.opts.dataDir, { recursive: true, mode: 0o700 });
-    const meta: PasskeyMeta = {
-      version: 1,
-      rpId: this.bridge.rpId,
-      label,
-      credentialId: Buffer.from(credentialId).toString("base64url"),
-      approvalKeyHash: sha256(approvalKey).toString("hex"),
-      walletCheck: walletCheck(res.wallet.seed),
-      // Browsers without getPublicKey() leave it out; the first approval recovers it then.
-      ...(created ? { publicKeys: [created.spki], publicKeyAlg: created.alg } : {}),
-      createdAt: new Date().toISOString(),
-    };
-    fs.writeFileSync(this.metaPath, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
-    return res.wallet.seed;
+    const group = pinnedGroup ?? crypto.randomUUID();
+    try {
+      const label = this.opts.label ?? DEFAULT_LABEL;
+      const res = await this.provider.withPrompt(
+        {
+          title: "Create your Bitdrum wallet",
+          detail: [
+            "Your passkey becomes your wallet key. There is no seed phrase to write down.",
+            ...(client ? [`When it's ready, you go back to ${client}, which can then use this wallet.`] : []),
+          ],
+          action: "Create passkey",
+        },
+        () => this.client.register({ label }),
+        group,
+      );
+      if (!res.credential) throw new Error("The passkey provider returned no credential id.");
+      const credentialId = res.credential.credentialId;
+      const created = this.provider.takeCreated();
+      const proof = await this.assertFor(credentialId, {
+        title: "Enable payment approvals",
+        detail: ["One more passkey check so you can approve your agent's payments here."],
+        action: "Continue with passkey",
+      }, group);
+      fs.mkdirSync(this.opts.dataDir, { recursive: true, mode: 0o700 });
+      const meta: PasskeyMeta = {
+        version: 1,
+        rpId: this.bridge.rpId,
+        label,
+        credentialId: Buffer.from(credentialId).toString("base64url"),
+        approvalKeyHash: sha256(proof.answer.prf).toString("hex"),
+        walletCheck: walletCheck(res.wallet.seed),
+        // Browsers without getPublicKey() enroll recoverable ES256 keys in this grouped ceremony.
+        ...(created ? { publicKeys: [created.spki], publicKeyAlg: created.alg } : {}),
+        createdAt: new Date().toISOString(),
+      };
+      const update = meta.publicKeys?.length ? checkApproval(meta, proof.answer, proof.expected) : enrollPublicKeys(meta, proof.answer, proof.expected);
+      Object.assign(meta, update);
+      fs.writeFileSync(this.metaPath, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
+      this.authority = meta;
+      return res.wallet.seed;
+    } finally {
+      if (!pinnedGroup) this.bridge.release(group);
+    }
   }
 
   /**
@@ -250,36 +263,35 @@ export class PasskeyKeys {
    * the page link can answer the ceremony, so the derived wallet must match
    * the commitment made at registration.
    */
-  async unlock(): Promise<Seed> {
-    const meta = this.readMeta();
+  async unlock(pinnedGroup?: string): Promise<Seed> {
+    const meta = this.authority ?? this.readMeta();
     const prompt = { title: "Unlock your Bitdrum wallet", detail: ["Your agent asked to use your payments wallet."], action: "Unlock with passkey" };
     const signIn = () => this.client.signIn({ label: meta.label, allowCredentials: [credentialBytes(meta)] });
-    if (meta.walletCheck) {
-      const res = await this.provider.withPrompt(prompt, signIn);
-      if (!sameHex(walletCheck(res.wallet.seed), meta.walletCheck)) {
-        throw new UserError("Passkey unlock failed: the answer derived a different wallet than this one. Nothing was unlocked.");
-      }
-      return res.wallet.seed;
-    }
-    // Older wallets have no commitment yet. This once, the page that answered
-    // the unlock must also produce the approval key (a second prompt, which
-    // goes only to that page), proving it holds the enrolled passkey. Then
-    // the commitment is recorded.
-    const group = crypto.randomUUID();
+    // Always prove the approval authority on the page that derived the seed.
+    // A seed commitment alone does not authenticate editable approval metadata.
+    const group = pinnedGroup ?? crypto.randomUUID();
     try {
       const res = await this.provider.withPrompt(prompt, signIn, group);
-      const key = await this.deriveApprovalKey(
+      if (meta.walletCheck && !sameHex(walletCheck(res.wallet.seed), meta.walletCheck)) {
+        throw new UserError("Passkey unlock failed: the answer derived a different wallet than this one. Nothing was unlocked.");
+      }
+      if (!meta.publicKeys?.length && !meta.walletCheck) {
+        throw new UserError("This older wallet has neither a verified public key nor a wallet commitment. Restore it through a trusted recovery process before approving payments.");
+      }
+      const proof = await this.assertFor(
         credentialBytes(meta),
-        { title: "Confirm it's your wallet", detail: ["A one-time check after a Bitdrum update. Use the same passkey."], action: "Continue with passkey" },
+        { title: "Confirm it's your wallet", detail: ["Use the same passkey to verify this wallet's payment approvals."], action: "Continue with passkey" },
         group,
       );
-      if (!crypto.timingSafeEqual(sha256(key), Buffer.from(meta.approvalKeyHash, "hex"))) {
-        throw new UserError("Passkey unlock failed: the answer didn't come from this wallet's passkey. Nothing was unlocked.");
-      }
-      this.writeMeta({ ...meta, walletCheck: walletCheck(res.wallet.seed) });
+      // Legacy ES256 keys may be enrolled only after proving the committed
+      // wallet seed, on that same page. Ordinary approval/sign-in never enrolls.
+      const update = meta.publicKeys?.length ? checkApproval(meta, proof.answer, proof.expected) : enrollPublicKeys(meta, proof.answer, proof.expected);
+      const trusted = { ...meta, ...update, walletCheck: walletCheck(res.wallet.seed) };
+      this.writeMeta(trusted);
+      this.authority = trusted;
       return res.wallet.seed;
     } finally {
-      this.bridge.release(group);
+      if (!pinnedGroup) this.bridge.release(group);
     }
   }
 
@@ -295,33 +307,32 @@ export class PasskeyKeys {
    * signed a challenge that covers exactly this prompt.
    */
   async approve(prompt: Prompt): Promise<void> {
-    const meta = this.readMeta();
-    const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
-    let answer: Assertion;
+    const meta = this.authority;
+    if (!meta) throw new UserError("The wallet is locked. Unlock it before approving payments.");
+    let proof: { answer: Assertion; expected: Expected };
     try {
-      answer = await this.provider.withPrompt(prompt, () => this.provider.assert(challenge, [credentialBytes(meta)]));
+      proof = await this.assertFor(credentialBytes(meta), prompt);
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
       if (name === "PasskeyUserCancelledError") throw new UserError("The human declined the payment in the passkey prompt.");
       if (err instanceof UserError) throw err;
       throw new UserError(`Passkey approval didn't complete: ${errorMessage(err)}`);
     }
-    const update = checkApproval(meta, answer, { challenge, origin: this.bridge.origin, rpId: this.bridge.rpId });
-    if (update) this.writeMeta({ ...this.readMeta(), ...update });
+    const update = checkApproval(meta, proof.answer, proof.expected);
+    if (update) {
+      this.authority = { ...meta, ...update };
+      this.writeMeta(this.authority);
+    }
   }
 
-  private async deriveApprovalKey(credentialId: Uint8Array, prompt: Prompt, group?: string): Promise<Uint8Array> {
-    const { seeds } = await this.provider.withPrompt(
-      prompt,
-      () => this.provider.deriveSeeds([APPROVAL_SALT], { allowCredentials: [credentialId] }),
-      group,
-    );
-    const key = seeds[0];
-    if (!key || key.length !== 32) throw new Error("The passkey didn't return a PRF output. Does this authenticator support PRF?");
-    return key;
+  private async assertFor(credentialId: Uint8Array, prompt: Prompt, group?: string) {
+    const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
+    const answer = await this.provider.withPrompt(prompt, () => this.provider.assert(challenge, [credentialId]), group);
+    return { answer, expected: { challenge, origin: this.bridge.origin, rpId: this.bridge.rpId } };
   }
 
   async close(): Promise<void> {
+    this.authority = undefined;
     await this.bridge.stop();
   }
 }
@@ -351,12 +362,20 @@ function sameHex(a: string, b: string): boolean {
  * Checks an approval answer against a passkey record: the enrolled approval
  * key (PRF), then the ceremony (our challenge, our origin, user verified),
  * then the signature against the recorded public key. Throws a UserError if
- * any fails. Returns public-key fields to save: a key recovered from an older
- * wallet's first signed approval (vouched for by the approval key in the
- * same answer), or the one candidate left once a signature tells two apart.
+ * any fails, including a missing public key. Returns the remaining key when
+ * a signature distinguishes candidates enrolled in a trusted ceremony.
  */
 export function checkApproval(record: ApprovalRecord, answer: Assertion, expected: Expected): Pick<PasskeyMeta, "publicKeys" | "publicKeyAlg"> | undefined {
-  if (!crypto.timingSafeEqual(sha256(answer.prf), Buffer.from(record.approvalKeyHash, "hex"))) {
+  const signed = checkApprovalProof(record, answer, expected);
+  const alg = record.publicKeyAlg ?? ES256;
+  if (!record.publicKeys?.length) throw new UserError("This passkey has no verified public key. Unlock the wallet to securely enroll an ES256 key, or use trusted recovery for an unsupported legacy key. Nothing was approved.");
+  const matching = record.publicKeys.filter((k) => verifySignature(k, alg, signed, answer.signature));
+  if (matching.length === 0) throw new UserError("Passkey approval failed: the signature isn't from this wallet's passkey. Nothing was approved.");
+  return matching.length < record.publicKeys.length ? { publicKeys: matching, publicKeyAlg: alg } : undefined;
+}
+
+function checkApprovalProof(record: ApprovalRecord, answer: Assertion, expected: Expected): Uint8Array {
+  if (!sameHex(sha256(answer.prf).toString("hex"), record.approvalKeyHash)) {
     throw new UserError("Passkey approval failed: the response didn't come from this wallet's passkey.");
   }
   let signed: Uint8Array;
@@ -365,15 +384,15 @@ export function checkApproval(record: ApprovalRecord, answer: Assertion, expecte
   } catch (err) {
     throw new UserError(`Passkey approval failed: ${errorMessage(err)}. Nothing was approved.`);
   }
-  const alg = record.publicKeyAlg ?? ES256;
-  if (record.publicKeys?.length) {
-    const matching = record.publicKeys.filter((k) => verifySignature(k, alg, signed, answer.signature));
-    if (matching.length === 0) throw new UserError("Passkey approval failed: the signature isn't from this wallet's passkey. Nothing was approved.");
-    return matching.length < record.publicKeys.length ? { publicKeys: matching, publicKeyAlg: alg } : undefined;
-  }
-  // An older wallet: learn its key now. RS256 and EdDSA keys can't be recovered from a signature, so those stay on the approval key alone.
+  return signed;
+}
+
+/** Only called during grouped registration or after deriving the committed wallet seed. */
+function enrollPublicKeys(record: ApprovalRecord, answer: Assertion, expected: Expected): Pick<PasskeyMeta, "publicKeys" | "publicKeyAlg"> {
+  const signed = checkApprovalProof(record, answer, expected);
   const keys = recoverP256Keys(answer.signature, signed);
-  return keys.length > 0 ? { publicKeys: keys, publicKeyAlg: ES256 } : undefined;
+  if (!keys.length) throw new UserError("The passkey's public key could not be verified. Use a browser that reports the public key, or recover this legacy wallet through a trusted process. Nothing was approved.");
+  return { publicKeys: keys, publicKeyAlg: ES256 };
 }
 
 /** What a passkey sign-in returns: which credential answered, and its signed answer to check. */
@@ -390,9 +409,9 @@ export interface PasskeyIdentity {
  * approval key and, once recorded, the signature, which only the real
  * authenticator can produce.
  */
-export async function identifyPasskey(bridge: PasskeyBridge, prompt: Prompt): Promise<PasskeyIdentity> {
+export async function identifyPasskey(bridge: PasskeyBridge, prompt: Prompt, group?: string): Promise<PasskeyIdentity> {
   const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
-  const answer = decode(await bridge.call("approve", [encode(challenge), [], APPROVAL_SALT], prompt)) as Partial<Assertion>;
+  const answer = decode(await bridge.call("approve", [encode(challenge), [], APPROVAL_SALT], prompt, { group })) as Partial<Assertion>;
   const bytes = (v: unknown) => v instanceof Uint8Array && v.length > 0;
   if (!bytes(answer?.prf) || answer.prf!.length !== 32 || ![answer.credentialId, answer.authenticatorData, answer.clientDataJSON, answer.signature].every(bytes)) {
     throw new UserError("The passkey didn't return a usable answer. Try again.");

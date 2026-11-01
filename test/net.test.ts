@@ -1,7 +1,8 @@
-import http from "node:http";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import dns from "node:dns/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { buildConnector } from "undici";
 import { lnurlToUrl } from "../src/destinations.js";
-import { BlockedHostError, assertPaymentServer, assertPublicHost, guardFetch, isPublicAddress } from "../src/net.js";
+import { BlockedHostError, assertPaymentServer, assertPublicHost, guardFetch, isPublicAddress, createPublicConnector } from "../src/net.js";
 
 const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
@@ -72,41 +73,73 @@ describe("LNURL and Lightning address resolution (audit H4)", () => {
 });
 
 describe("egress guard", () => {
-  let server: http.Server;
-  let port = 0;
-  const hits: string[] = [];
+  afterEach(() => vi.restoreAllMocks());
 
-  beforeAll(async () => {
-    server = http.createServer((req, res) => {
-      hits.push(`${req.method} ${req.url}`);
-      if (req.url === "/to-internal") res.writeHead(302, { Location: `http://127.0.0.1:${port}/internal-action?amount=5000000` }).end();
-      else if (req.url === "/to-public") res.writeHead(302, { Location: `http://localhost:${port}/ok` }).end();
-      else if (req.url === "/post-303") res.writeHead(303, { Location: "/ok" }).end();
-      else res.writeHead(200).end(`hello ${req.method} ${req.url}`);
+  function transport() {
+    const hits: Array<{ url: string; method: string; headers: Headers }> = [];
+    const original = (async (input: RequestInfo | URL) => {
+      const req = input as Request;
+      const url = new URL(req.url);
+      hits.push({ url: req.url, method: req.method, headers: req.headers });
+      if (url.pathname === "/to-internal") return new Response(null, { status: 302, headers: { location: "https://127.0.0.1/internal" } });
+      if (url.pathname === "/to-public") return new Response(null, { status: 302, headers: { location: "https://other.example/ok" } });
+      if (url.pathname === "/post-303") return new Response(null, { status: 303, headers: { location: "/ok" } });
+      return new Response(`hello ${req.method} ${url.pathname}`);
+    }) as typeof fetch;
+    const guarded = guardFetch(original, async (host) => {
+      if (!host.endsWith(".example")) throw new BlockedHostError(host);
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    port = (server.address() as { port: number }).port;
-  });
-  afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    return { hits, guarded };
+  }
 
-  // Pretend "localhost" is a public host and 127.0.0.1 a private one: same server, two verdicts.
-  const guarded = guardFetch(fetch, async (host) => {
-    if (host !== "localhost") throw new BlockedHostError(host);
-  });
-
-  it("blocks private hosts, on the first request and on any redirect hop", async () => {
-    hits.length = 0;
-    await expect(guarded(`http://127.0.0.1:${port}/internal-metadata`)).rejects.toThrow(/fetch failed/);
-    await expect(guarded(`http://localhost:${port}/to-internal`)).rejects.toThrow(/fetch failed/);
-    expect(hits).toEqual(["GET /to-internal"]); // the private target was never contacted
+  it("blocks private hosts on the first request and on redirect hops", async () => {
+    const { hits, guarded } = transport();
+    await expect(guarded("https://127.0.0.1/internal")).rejects.toThrow(/fetch failed/);
+    await expect(guarded("https://public.example/to-internal")).rejects.toThrow(/fetch failed/);
+    expect(hits.map((h) => h.url)).toEqual(["https://public.example/to-internal"]);
   });
 
-  it("follows redirects between allowed hosts, as fetch would", async () => {
-    const res = await guarded(`http://localhost:${port}/to-public`);
+  it("follows allowed redirects, strips cross-origin credentials and honors redirect modes", async () => {
+    const { hits, guarded } = transport();
+    const res = await guarded("https://public.example/to-public", { headers: { authorization: "Bearer synthetic", cookie: "synthetic=1" } });
     expect(await res.text()).toBe("hello GET /ok");
-    const after303 = await guarded(new Request(`http://localhost:${port}/post-303`, { method: "POST", body: new Uint8Array([1, 2, 3]) }));
+    expect(hits[1]!.headers.has("authorization")).toBe(false);
+    expect(hits[1]!.headers.has("cookie")).toBe(false);
+    const after303 = await guarded("https://public.example/post-303", { method: "POST", body: "test" });
     expect(await after303.text()).toBe("hello GET /ok");
-    const manual = await guarded(`http://localhost:${port}/to-public`, { redirect: "manual" });
-    expect(manual.status).toBe(302);
+    expect((await guarded("https://public.example/to-public", { redirect: "manual" })).status).toBe(302);
+    await expect(guarded("https://public.example/to-public", { redirect: "error" })).rejects.toThrow(/unexpected redirect/);
+  });
+
+  it("does not cache DNS verdicts across requests", async () => {
+    const lookup = vi.spyOn(dns, "lookup");
+    lookup.mockResolvedValueOnce([{ address: "8.8.8.8", family: 4 }] as never);
+    lookup.mockResolvedValueOnce([{ address: "127.0.0.1", family: 4 }] as never);
+    await assertPublicHost("rebind.example");
+    await expect(assertPublicHost("rebind.example")).rejects.toThrow(BlockedHostError);
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it("connects directly to the validated IP while retaining TLS hostname verification", async () => {
+    vi.spyOn(dns, "lookup").mockResolvedValue([{ address: "8.8.8.8", family: 4 }] as never);
+    const connected: buildConnector.Options[] = [];
+    const connect = createPublicConnector((opts, done) => { connected.push(opts); done(null, {} as never); });
+    await new Promise<void>((resolve, reject) => connect({ hostname: "public.example", protocol: "https:", port: "443" }, (...args) => args[0] ? reject(args[0]) : resolve()));
+    expect(connected).toMatchObject([{ hostname: "8.8.8.8", servername: "public.example" }]);
+    expect(dns.lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects rebinding at connection time and mixed public/private DNS answers", async () => {
+    const lookup = vi.spyOn(dns, "lookup");
+    lookup.mockResolvedValueOnce([{ address: "8.8.8.8", family: 4 }] as never);
+    await assertPublicHost("rebind.example");
+    const socket = vi.fn<buildConnector.connector>();
+    const connect = createPublicConnector(socket);
+    lookup.mockResolvedValueOnce([{ address: "127.0.0.1", family: 4 }] as never);
+    const dial = () => new Promise<void>((resolve, reject) => connect({ hostname: "rebind.example", protocol: "https:", port: "443" }, (...args) => args[0] ? reject(args[0]) : resolve()));
+    await expect(dial()).rejects.toThrow(BlockedHostError);
+    lookup.mockResolvedValueOnce([{ address: "8.8.8.8", family: 4 }, { address: "::1", family: 6 }] as never);
+    await expect(dial()).rejects.toThrow(BlockedHostError);
+    expect(socket).not.toHaveBeenCalled();
   });
 });

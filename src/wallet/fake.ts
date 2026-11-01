@@ -137,6 +137,7 @@ export class FakeWallet implements WalletProvider {
     const result: SentPayment = {
       walletPaymentId: `fake_${crypto.randomUUID()}`,
       status: "completed",
+      amountSats: prepared.amountSats,
       feeSats: prepared.feeSats,
       preimage: prepared.payout ? undefined : crypto.randomBytes(32).toString("hex"),
       payout: prepared.payout

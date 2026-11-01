@@ -1,4 +1,4 @@
-import type { LimitsRow } from "./db/index.js";
+import { LIMIT_CAPS, type LimitsRow } from "./db/index.js";
 import { fmtSats } from "./units.js";
 
 export interface PolicyInput {
@@ -23,6 +23,16 @@ export type PolicyDecision =
 export function evaluatePayment(input: PolicyInput): PolicyDecision {
   const { amountSats, feeSats, spentLast24h, isApprovedPayee, limits } = input;
   const total = amountSats + feeSats;
+  // Comparisons with NaN, or a negative fee from a malformed provider
+  // response, must never turn a hard spending limit into an allowance.
+  if (!Number.isSafeInteger(amountSats) || amountSats <= 0 ||
+      !Number.isSafeInteger(feeSats) || feeSats < 0 ||
+      !Number.isSafeInteger(spentLast24h) || spentLast24h < 0 ||
+      !Number.isSafeInteger(total) || !Number.isSafeInteger(spentLast24h + total) ||
+      (Object.keys(LIMIT_CAPS) as Array<keyof LimitsRow>).some((key) =>
+        !Number.isSafeInteger(limits[key]) || limits[key] < 0 || limits[key] > LIMIT_CAPS[key])) {
+    return { allowed: false, reason: "blocked by policy: invalid payment amount, fee, or spending limits" };
+  }
   if (amountSats > limits.per_tx_sats) {
     return {
       allowed: false,

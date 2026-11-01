@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Seed } from "breez-types";
 import { ApprovalCodes, MacNotificationChannel, NtfyChannel, StderrChannel, type CodeChannel } from "./approvals.js";
 import type { AppConfig } from "./config.js";
@@ -19,6 +20,44 @@ const UNLOCK_WAIT_MS = 45_000;
 export const log = (msg: string): void => {
   process.stderr.write(`[bitdrum] ${msg}\n`);
 };
+
+/** Keeps a runtime open until every operation, including detached work, has settled. */
+export class RuntimeActivity {
+  private readonly context = new AsyncLocalStorage<{ active: boolean }>();
+  private operations = 0;
+  private stopping = false;
+  private resolveDrained?: () => void;
+  private draining?: Promise<void>;
+
+  get busy(): boolean {
+    return this.operations > 0 || this.stopping;
+  }
+
+  run<T>(work: () => Promise<T> | T): Promise<T> {
+    // Existing operations may still need to start nested work while shutdown
+    // drains them. A completed parent cannot admit later callbacks as new work.
+    if (this.stopping && !this.context.getStore()?.active) {
+      return Promise.reject(new UserError("This wallet session was closed. Call the tool again."));
+    }
+    this.operations++;
+    const lease = { active: true };
+    return this.context.run(lease, async () => {
+      try {
+        return await work();
+      } finally {
+        lease.active = false;
+        this.operations--;
+        if (this.operations === 0) this.resolveDrained?.();
+      }
+    });
+  }
+
+  /** Refuses new operations and resolves once all previously admitted work settles. */
+  drain(): Promise<void> {
+    this.stopping = true;
+    return (this.draining ??= this.operations === 0 ? Promise.resolve() : new Promise<void>((resolve) => { this.resolveDrained = resolve; }));
+  }
+}
 
 /**
  * Opens the wallet on first use. With passkeys that needs the human, so
@@ -95,6 +134,7 @@ export interface Runtime {
   store: Store;
   session: WalletSession;
   service: PaymentService;
+  activity: RuntimeActivity;
   passkeys?: PasskeyKeys;
   close(): Promise<void>;
 }
@@ -112,7 +152,7 @@ export interface RuntimeOptions {
    * it an unregistered wallet stays closed, so nobody can create a wallet
    * through a link the agent passes on and own it from the start.
    */
-  signup?: { client?: string };
+  signup?: { client?: string; group?: string };
   /** Open the local page in the browser when the human is needed. Default: locally, yes. */
   openBrowser?: boolean;
 }
@@ -122,6 +162,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
   // File name predates the Bitdrum rename; kept so existing data stays.
   const store = new Store(path.join(config.dataDir, "lightpay.db"));
   const remote = opts.origin !== undefined;
+  const activity = new RuntimeActivity();
 
   const usePasskey = config.walletBackend === "breez" && config.keyMode === "passkey";
   const passkeys = usePasskey
@@ -146,7 +187,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
 
   let service: PaymentService;
   const session = new WalletSession(
-    async () => {
+    () => activity.run(async () => {
       let wallet: WalletProvider;
       if (config.walletBackend === "fake") {
         wallet = new FakeWallet();
@@ -155,7 +196,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
         if (passkeys) {
           // Hosted sign-up: the first wallet use creates the wallet from the user's phone.
           if (passkeys.registered) seed = await passkeys.unlock();
-          else if (opts.signup) seed = await passkeys.register(opts.signup.client);
+          else if (opts.signup) seed = await passkeys.register(opts.signup.client, opts.signup.group);
           else throw new UserError(`There's no Bitdrum wallet here yet. Create one at ${opts.origin ?? "the Bitdrum home page"}.`);
         } else {
           seed = { type: "mnemonic", mnemonic: await passphrases!.unlock() };
@@ -165,7 +206,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
       service.attachWallet(wallet);
       log(`wallet unlocked (${wallet.name}, ${config.network})`);
       return wallet;
-    },
+    }),
     () => {
       if (passphrases) return "The human needs to unlock it by typing their wallet passphrase in the Bitdrum tab that opened in their browser (the link is also in the Bitdrum server log).";
       if (!passkeys) return "Check the server log.";
@@ -199,7 +240,10 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     channels,
     passkey: passkeys
       ? {
-          approve: (prompt) => passkeys.approve(prompt),
+          approve: async (prompt) => {
+            await session.get();
+            await passkeys.approve(prompt);
+          },
           get url() {
             return remote ? passkeys.bridge.url : undefined;
           },
@@ -208,21 +252,33 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
         ? { kind: "passphrase", approve: (prompt) => passphrases.approve(prompt) }
         : undefined,
     log,
+    runOperation: (work) => activity.run(work),
   });
 
+  let closing: Promise<void> | undefined;
   return {
     config,
     remote,
     store,
     session,
     service,
+    activity,
     passkeys,
     passphrases,
-    async close() {
-      await session.close();
-      await passkeys?.close();
-      await passphrases?.close();
-      store.close();
+    close() {
+      return (closing ??= (async () => {
+        const drained = activity.drain();
+        // Cancel human prompts so shutdown needn't wait for absent users.
+        // A send already handed to the SDK retains its lease and database.
+        await passkeys?.close();
+        await passphrases?.close();
+        await drained;
+        try {
+          await session.close();
+        } finally {
+          store.close();
+        }
+      })());
     },
   };
 }

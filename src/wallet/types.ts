@@ -79,6 +79,8 @@ export interface PreparedSend {
 /** How to find a payment whose send outcome was lost. */
 export interface PaymentRef {
   idempotencyKey: string;
+  /** SDK id recorded when the original send returned a pending result. */
+  walletPaymentId?: string;
   paymentHash?: string;
   /** Unix seconds: only look at payments since then. */
   since?: number;
@@ -89,6 +91,8 @@ export type WalletPaymentStatus = "completed" | "pending" | "failed";
 export interface SentPayment {
   walletPaymentId: string;
   status: WalletPaymentStatus;
+  /** Actual principal of the source-wallet transfer in sats, before its transfer fee. */
+  amountSats?: number;
   feeSats: number;
   /** Lightning preimage: proof that the recipient was paid. */
   preimage?: string;
@@ -98,6 +102,8 @@ export interface SentPayment {
 export interface WalletPaymentUpdate {
   walletPaymentId: string;
   status: WalletPaymentStatus;
+  /** Actual principal of the source-wallet transfer in sats, before its transfer fee. */
+  amountSats?: number;
   preimage?: string;
   feeSats?: number;
   payout?: PayoutUpdate;

@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { ApprovalCodes } from "../src/approvals.js";
 import { loadConfig } from "../src/config.js";
 import { Store, now } from "../src/db/index.js";
-import { clientAddress, hourlyLimiter } from "../src/http.js";
+import { clientAddress, hourlyLimiter, trustedProxyIps } from "../src/http.js";
 import { PasskeyBridge } from "../src/passkey/bridge.js";
 import { createRuntime } from "../src/runtime.js";
 import { createServer } from "../src/server.js";
@@ -16,16 +16,23 @@ import { createServer } from "../src/server.js";
 const req = (headers: Record<string, string>, remote = "10.0.0.1") => ({ headers, socket: { remoteAddress: remote } }) as unknown as http.IncomingMessage;
 
 describe("rate limits (audit M3, M9)", () => {
-  it("prefers Cloudflare's address over a client-written X-Forwarded-For", () => {
-    expect(clientAddress(req({ "cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "1.2.3.4, 203.0.113.9" }))).toBe("203.0.113.9");
-    expect(clientAddress(req({ "cf-connecting-ip": "not an ip", "x-forwarded-for": "1.2.3.4" }))).toBe("1.2.3.4");
+  it("trusts forwarded addresses only from an explicitly configured proxy", () => {
+    expect(clientAddress(req({ "cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "1.2.3.4, 203.0.113.9" }))).toBe("10.0.0.1");
+    expect(clientAddress(req({ "cf-connecting-ip": "203.0.113.9" }), ["10.0.0.1"])).toBe("203.0.113.9");
+    expect(clientAddress(req({ "cf-connecting-ip": "203.0.113.9" }), ["10.0.0.2"])).toBe("10.0.0.1");
+    expect(clientAddress(req({ "cf-connecting-ip": "not an ip", "x-forwarded-for": "1.2.3.4" }), ["10.0.0.1"])).toBe("10.0.0.1");
     expect(clientAddress(req({}))).toBe("10.0.0.1");
+    expect(clientAddress(req({}, "::ffff:10.0.0.1"))).toBe("10.0.0.1");
+    expect(trustedProxyIps(" 10.0.0.1,::ffff:10.0.0.1,::1 ")).toEqual(["10.0.0.1", "::1"]);
+    expect(() => trustedProxyIps("10.0.0.0/8")).toThrow(/IP addresses/);
+    expect(() => trustedProxyIps("proxy.example")).toThrow(/IP addresses/);
   });
 
   it("caps each address, and everyone together however addresses are spoofed", () => {
     const allow = hourlyLimiter(2, 5);
     expect([1, 2, 3].map(() => allow(req({ "cf-connecting-ip": "198.51.100.1" })))).toEqual([true, true, false]);
-    const spoofed = Array.from({ length: 6 }, (_, i) => allow(req({ "x-forwarded-for": `9.9.9.${i}` })));
+    expect(allow(req({ "cf-connecting-ip": "198.51.100.2", "x-forwarded-for": "9.9.9.1" }))).toBe(false);
+    const spoofed = Array.from({ length: 6 }, (_, i) => allow(req({}, `9.9.9.${i}`)));
     expect(spoofed).toEqual([true, true, true, false, false, false]);
   });
 

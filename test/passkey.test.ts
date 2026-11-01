@@ -116,6 +116,7 @@ describe("passkey bridge against a client that holds the link", () => {
   it("unlocks the registered wallet and nothing else", async () => {
     const honest = wallet.unlock();
     await answer(wallet.bridge, "human");
+    await answer(wallet.bridge, "human");
     expect(await honest).toEqual(seed);
 
     // The audit's seed substitution: answer the unlock with outputs from another "authenticator".
@@ -192,13 +193,16 @@ describe("passkey bridge against a client that holds the link", () => {
     const { walletCheck, ...old } = JSON.parse(fs.readFileSync(meta, "utf8"));
     expect(walletCheck).toMatch(/^[0-9a-f]{64}$/);
     fs.writeFileSync(meta, JSON.stringify(old));
+    await wallet.close();
+    wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+    await wallet.bridge.start();
 
     // The attacker answers the unlock; the proof prompt then goes only to the attacker's page.
     const forged = expect(wallet.unlock()).rejects.toThrow(/didn't come from this wallet's passkey/);
     await answer(wallet.bridge, "attacker");
     const wait = AbortSignal.timeout(300);
     await expect(client(wallet.bridge, "human").next(wait)).rejects.toThrow();
-    await answer(wallet.bridge, "attacker", (job) => expect(job.args[0]).toEqual([APPROVAL_SALT]));
+    await answer(wallet.bridge, "attacker", (job) => expect(job.args[2]).toBe(APPROVAL_SALT));
     await forged;
     expect(JSON.parse(fs.readFileSync(meta, "utf8")).walletCheck).toBeUndefined();
 
@@ -218,6 +222,7 @@ describe("wallets registered before signatures were checked", () => {
     wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false });
     await wallet.bridge.start();
     const registering = wallet.register();
+    registering.catch(() => {}); // Negative registration tests await the error after answering the ceremony.
     await answer(wallet.bridge, "human", undefined, opts);
     await answer(wallet.bridge, "human", undefined, opts);
     await registering;
@@ -234,9 +239,9 @@ describe("wallets registered before signatures were checked", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("learn their ES256 key from the first signed approval, with no re-enrolment", async () => {
+  it("enroll ES256 keys during grouped registration when the browser omits the key", async () => {
     await register({ legacy: true });
-    expect(meta().publicKeys).toBeUndefined();
+    expect(meta().publicKeys).toContain(spkiOf("human"));
 
     await approve("human");
     // One signature leaves two candidate keys; only the real one can sign anything else.
@@ -253,10 +258,27 @@ describe("wallets registered before signatures were checked", () => {
     await done;
   });
 
-  it("keep approving with an RS256 passkey, whose key can't be recovered", async () => {
-    await register({ legacy: true, kind: "rsa" });
-    await approve("human", { kind: "rsa" });
-    expect(meta().publicKeys).toBeUndefined();
+  it("refuse registration when a public key cannot be reported or recovered", async () => {
+    await expect(register({ legacy: true, kind: "rsa" })).rejects.toThrow(/public key could not be verified/);
+    expect(fs.existsSync(path.join(dir, "passkey.json"))).toBe(false);
+  });
+
+  it("migrate an older ES256 key only after proving the committed wallet on the same page", async () => {
+    await register({});
+    const { publicKeys: _keys, publicKeyAlg: _alg, ...old } = meta();
+    fs.writeFileSync(path.join(dir, "passkey.json"), JSON.stringify(old));
+    await wallet.close();
+    wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+    await wallet.bridge.start();
+    await expect(wallet.approve({ title: "Pay", action: "Approve" })).rejects.toThrow(/locked/);
+    const unlocked = wallet.unlock();
+    await answer(wallet.bridge, "human");
+    const outsider = client(wallet.bridge, "attacker").next(AbortSignal.timeout(100));
+    await expect(outsider).rejects.toThrow();
+    await answer(wallet.bridge, "human");
+    await unlocked;
+    expect(meta().publicKeys).toContain(spkiOf("human"));
+    await approve("human");
   });
 
   it("check RS256 signatures when the key was recorded at registration", async () => {
@@ -270,6 +292,27 @@ describe("wallets registered before signatures were checked", () => {
 });
 
 describe("hosted sign-in", () => {
+  it("keeps the connector secret on the page that completed sign-in", async () => {
+    const bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", openBrowser: false });
+    await bridge.start();
+    const group = crypto.randomUUID();
+    try {
+      const who = identifyPasskey(bridge, { title: "Sign in", action: "Continue" }, group);
+      await answer(bridge, "human");
+      await who;
+      const shown = bridge.call("show", [], { title: "Welcome", action: "", copy: "synthetic-connector-secret" }, { group });
+      await expect(client(bridge, "attacker").next(AbortSignal.timeout(100))).rejects.toThrow();
+      const human = client(bridge, "human");
+      const job = await human.next() as Job & { prompt: { copy: string } };
+      expect(job.prompt.copy).toBe("synthetic-connector-secret");
+      await human.post({ id: job.id, claim: job.claim, ok: true, value: null });
+      await shown;
+    } finally {
+      bridge.release(group);
+      await bridge.stop();
+    }
+  });
+
   it("checks the signature of whoever answers, once their key is known", async () => {
     const bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", openBrowser: false });
     await bridge.start();

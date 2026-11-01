@@ -4,6 +4,29 @@ Bitdrum treats the AI agent as untrusted: it may be prompt-injected, run command
 
 Report a vulnerability privately to the maintainers through Bitbucket rather than in a public issue.
 
+## Follow-up audit fixes (31 October 2026)
+
+All twelve application findings from the follow-up audit have regression coverage. The `security-audit*.test.ts` files now assert safe behavior; they no longer pass by demonstrating a vulnerability. All credentials and transfers in these tests are synthetic. The test runner is upgraded to Vitest 4.1.12, clearing the previously reported development dependency advisories.
+
+| Finding | Fix | Regression coverage |
+|---|---|---|
+| 1. Editable approval metadata | Each unlock proves the approval authority on the same page that derived the wallet seed; the verified authority stays in memory for the session | `security-audit-keys.test.ts`, `security-audit.test.ts` |
+| 2. Token units presented as sats | Reject Spark token invoices and token-bearing prepare/send responses from the sats flow | `security-audit-payments.test.ts` |
+| 3. Lookup failures release spending limits | SDK lookup errors preserve unknown outcomes and their spending reservations | `security-audit.test.ts` |
+| 4. Payee trust ignores chain/asset | Match address, chain and asset before permitting auto-approval | `security-audit.test.ts` |
+| 5. Connector result can reach another page | Pin registration, sign-in and sensitive follow-up jobs to the same page | `passkey.test.ts`, `security-audit.test.ts` |
+| 6. DNS rebinding and HTTP downgrade | Require HTTPS on every hop; resolve all addresses at connection time and connect directly to a validated IP while retaining TLS hostname checks | `net.test.ts`, `security-audit-payments.test.ts` |
+| 7. Limits change during preparation / fees exceed the budget | Recheck current limits and auto-approval eligibility, atomically reserve the final fee in SQLite, and check policy before a retry | `security-audit.test.ts`, `security-audit-payments.test.ts` |
+| 8. Stale approval restores old limits | Apply limit changes only if the persisted policy revision still matches the reviewed revision | `security-audit-payments.test.ts` |
+| 9. Known pending payments never reconcile | Reconcile all pending payments using recorded SDK IDs, including after a restart; one failed lookup does not stop other payments | `security-audit-payments.test.ts` |
+| 10. Revocation leaves codes/in-flight sign-ins usable | Delete outstanding codes and advance a revocation epoch that cancels earlier authorization attempts | `security-audit.test.ts` |
+| 11. Missing public key accepts unsigned approvals | Fail closed without a verified public key; ES256 migration requires the committed wallet seed on the same pinned page | `security-audit-keys.test.ts`, `passkey.test.ts` |
+| 12. Concurrent opens exceed wallet capacity | Reserve opening/closing slots before awaiting; release slots after failures and shutdown | `security-audit.test.ts` |
+
+An unlock now requires a seed derivation followed by a signed passkey check. Existing ES256 wallets with a wallet commitment can enroll a missing public key during unlock or hosted sign-in. A legacy wallet with neither a commitment nor a verified public key, or an RS256/EdDSA wallet whose public key was never recorded, must use trusted recovery; it cannot approve using only a reusable PRF secret. Wallet files are preserved.
+
+The installed SDK does not expose a typed payment-not-found error. Bitdrum therefore keeps an unresolved production send reserved when lookups cannot establish its outcome, rather than assuming it failed after a timeout.
+
 ## Audit findings
 
 | ID | Finding | Status | Commit |
@@ -19,14 +42,14 @@ Report a vulnerability privately to the maintainers through Bitbucket rather tha
 | H7 | Elicitation let the client approve its own payments | Fixed: `auto` never uses the client's dialog; `elicit` must be chosen and warns; hosted mode only runs passkeys | `5d2a236` |
 | M1 | No token revocation | Fixed: RFC 7009 `/revoke`; recovering the connector link signs every app out; refresh tokens last 30 days | `250813b` |
 | M2 | No refresh token reuse detection | Fixed: token families; reusing a rotated token revokes the family | `250813b` |
-| M3 | Spoofable `X-Forwarded-For` | Fixed: Cloudflare's `CF-Connecting-IP` is preferred, and global caps hold whatever addresses claim | `46d276a` |
+| M3 | Spoofable forwarded addresses | Fixed: socket peer by default; only exact explicitly configured proxy peers may assert `CF-Connecting-IP`, and `X-Forwarded-For` is ignored. Sign-ups and client registration have finite global caps | `46d276a` + re-audit remediation |
 | M4 | Codes on stderr and public ntfy topics | Fixed: the server log is a last resort; ntfy topics need 20+ characters | `5d2a236` |
-| M5 | A send that timed out but went out is recorded as failed | Fixed: the Lightning payment hash is saved before sending; a failed send is retried once with the same idempotency key (the SDK sends a payment at most once), then looked up by key and hash. An outcome nobody can confirm stays counted against the limit; interrupted sends are reconciled when the wallet opens and when the agent checks status, and marked failed only once the wallet has had no record of them for 10 minutes | `29ec39a` |
+| M5 | A send that timed out but went out is recorded as failed | Fixed: the Lightning payment hash is saved before sending; a failed send is retried once with the same idempotency key (the SDK sends a payment at most once), then looked up by key and hash. An outcome nobody can confirm stays counted against the limit; interrupted sends are reconciled when the wallet opens and when the agent checks status, and remain reserved unless the provider can authoritatively establish absence (SDK lookup errors do not establish absence) | `29ec39a` |
 | M6 | Fee could rise 50% after approval | Fixed: at most 5 sats or 10%, and the approval shows that ceiling | `511c666` |
-| M7 | Unbounded maps and rows | Fixed: expired codes and actions dropped, unpaid quotes pruned after a week, audit log capped, sessions capped per user | `46d276a` |
+| M7 | Unbounded maps and rows | Fixed: expired codes and actions dropped, unpaid quotes pruned after a week, audit log capped, sessions capped including opening/closing transports, and OAuth issuance/families bounded | `46d276a` + re-audit remediation |
 | M8 | Waiter flooding on the passkey page | Fixed: at most 8 open polls per page; a closed poll no longer swallows a job | `46d276a`, `71b1c14` |
 | M9 | No per-user rate limits | Fixed: per-wallet tool limits; registration limits | `46d276a`, `7c34d4e` |
-| M10 | Approval isn't cryptographically bound to the payment | Fixed: each approval is a WebAuthn assertion whose challenge commits to exactly the prompt shown, checked for origin, relying party and user verification, and verified against the passkey's public key. New wallets record the key at registration; existing ES256 wallets recover it from their first signed approval, so nobody re-enrols. Hosted sign-in checks the signature too | `767de22` |
+| M10 | Approval isn't cryptographically bound to the payment | Fixed: each approval is a WebAuthn assertion whose challenge commits to exactly the prompt shown, checked for origin, relying party and user verification, and verified against the passkey's public key. New wallets verify the key during registration; existing ES256 wallets enroll a missing key only after proving their committed wallet seed on the same page. Hosted sign-in checks the signature too | `767de22` |
 | M11 | Quote expiry not re-checked at send | Fixed: no send more than 10 minutes after the quote expired | `511c666` |
 | M12 | Payout floor skipped without an estimate | Fixed: fails closed | `511c666` |
 | M13 | `/authorize` CSRF | Fixed: double-submit token, `Origin` and `Sec-Fetch-Site` checks | `7c34d4e` |
@@ -35,11 +58,38 @@ Report a vulnerability privately to the maintainers through Bitbucket rather tha
 
 `npm run e2e` drives the real passkey page in Chrome with a virtual authenticator (PRF, user verification) through registration, unlock, the one-time migration and signed approvals. The fixes also come with tests that replay the audit's proofs of concept against the real code: a forged unlock seed (`test/passkey.test.ts`), `1e308` limits and the agent-added payee (`test/payments.test.ts`), spoofed approval rows, an LNURL pointing at `127.0.0.1` and redirect hops (`test/net.test.ts`), a fake "Claude" client and cross-site consent posts (`test/oauth.test.ts`).
 
+### Re-audit remediation
+
+| Finding | Remediation | Regression coverage |
+|---|---|---|
+| Failed external payouts released completed source debits from the daily cap | Persist source settlement separately from delivery. Retain completed debits on failure; explicit refunds release principal while fees stay spent. Migrate submitted legacy failures conservatively, and reconcile later refunds | `test/security-accounting.test.ts` |
+| Capacity/idle eviction closed a runtime during a send | Operation leases cover tools, wallet opening, detached approvals, reconciliation and sends. Eviction skips active work; shutdown cancels prompts and drains admitted operations before disconnecting and closing SQLite | `test/runtime-leases.test.ts` |
+| Concurrent MCP initialization exceeded the session cap | Reserve capacity before asynchronous setup, include opening/closing transports, release failed reservations and closed-session eviction listeners, and return a retryable response if setup loses its runtime | `test/security-reaudit-http.test.ts` |
+| Header spoofing bypassed client-registration throttling | Ignore forwarded headers by default, require explicitly trusted socket peers for `CF-Connecting-IP`, add global registration throttling and reclaim abandoned clients after 30 days without live grants | `test/limits.test.ts`, `test/security-reaudit-http.test.ts`, `test/oauth-bounds.test.ts` |
+| Refresh rotation grew token storage without bounds | Atomic rotation, persistent family/user throttles, endpoint limits, at most 10 families per user and two access tokens per family, and at most 256 rotations per family while retaining all unexpired reuse markers | `test/oauth-bounds.test.ts` |
+| Delayed requests dispatched after credential revocation or expiry | Recheck OAuth and personal connector credentials after reading the body and asynchronous wallet/transport setup, before dispatching MCP work | `test/http-authorization.test.ts` |
+| Wallet eviction reset tool-rate allowances | Persist rolling-minute admission in SQLite with an immediate transaction; include reconciliation and confirmation tools in the network allowance | `test/tool-rate-persistence.test.ts` |
+| Provider source costs disappeared when SDK transfer fees were zero | Preserve actual source principal through send, lookup and event adapters; include its excess over quoted principal in spending and keep recorded amounts monotonic under stale updates | `test/security-source-amount.test.ts` |
+| Copied runtimes, application links or migrated wallet links retained agent-writable dependencies | Inspect staged application links and native dependencies, reject unsafe loader search paths, validate service accounts and configuration escaping, test relocated Node/SQLite before replacement, copy wallet files into separate private inodes, and preserve protected owner connector configuration on reinstall | `test/service-isolation.test.ts` |
+| Stopped passkey bridges retained ceremony deadlines | Clear timers for both queued and claimed jobs while rejecting shutdown work | `test/passkey-lifecycle.test.ts` |
+| Invoice history confused an older attempt with a current unknown send | Failed/pending outcomes require the exact caller or SDK payment ID. Hash-only recovery accepts completed Bitcoin payments only while the SDK ID is unknown, and keeps searching past unrelated attempts | `test/security-payment-history.test.ts` |
+| Shutdown raced with ceremony admission or listener startup | Share pending bridge startup, mark stop terminal before awaiting, close a concurrently opening listener, and reject late ceremonies and old-page polls | `test/passkey-lifecycle.test.ts` |
+| macOS ACLs bypassed mode-only installation isolation | Inspect protected dependency/ancestor ACLs; require existing wallet data to be private before changing it; publish fresh configuration/log files with private modes and no inherited access grants; reject exposed owner-secret configuration | `test/service-isolation.test.ts` |
+| Consent overstated per-payment approval requirements | Disclose that previously approved trusted-payee limits also apply to newly connected apps, and align connector, guide and landing-page wording | `test/oauth.test.ts` |
+| Concurrent payee and limit approvals widened automatic payments beyond the displayed consent | Check the current threshold when saving an approved payee, bind a threshold increase to its displayed payee snapshot, and apply both checks and writes in immediate transactions | `test/security-payment-authorization.test.ts` |
+| Invalid provider exchange rates silently relaxed dollar-denominated limits | Reject nonpositive or nonfinite rates before caching or conversion; validate converted and persisted limits and fail closed on invalid payment-policy numbers | `test/security-payment-numeric.test.ts`, `test/security-payment-adapter.test.ts` |
+| Incomplete or stale SDK fee snapshots released a payment's daily allowance | Preserve pending fee reservations until the first completed result, and prevent later snapshots from reducing a completed payment's fee | `test/security-payment-numeric.test.ts` |
+
+These changes migrate existing databases automatically. Oversized or ambiguous legacy OAuth families are revoked and must reconnect. Cross-chain failures with evidence of submission remain counted until the wallet supplies a confirmed outcome. The tests use synthetic credentials and fake wallets; they do not transfer real funds.
+
+Older cross-chain rows whose actual source principal was not saved temporarily reserve the approved fee ceiling until SDK reconciliation supplies the amount. Native installation checks use safe fixtures and read-only dependency inspection; the audit does not install a privileged service or change a live wallet. Installation itself requires a trusted checkout and Node binary, and wallet migration requires stopping the processes that use its source directory.
+
 ## Known limits
 
 - **The link is known to the agent.** Claude relays the passkey page link, so a client holding it can still see a prompt, or claim and decline it. That only blocks a payment, which an agent can always do by not passing the link on; it can't approve, unlock a different wallet, or answer a prompt the human's page holds.
 - **Stdio mode shares the machine with the agent** (C2, H6). As a stdio server, nothing Bitdrum stores can move money: auto-approve is off and every payment needs the passkey or the typed passphrase. But an agent that can read files can read the encrypted seed file (a mnemonic wallet is only as strong as its passphrase), and one that can write files can edit limits or swap in a wallet of its own. `scripts/install-service.sh` removes all of this by running Bitdrum as its own OS user (macOS launchd, Linux systemd), on localhost only, from a root-owned copy of the code and Node; it refuses folders anyone but root can write. Root on the machine can still do anything.
-- **Signed approvals for older wallets.** A wallet created before signatures were checked learns its key from its first signed approval, trusted because the same answer carries the enrolled approval key; if that key had already leaked before then, that one approval is the window. Passkeys using RS256 (some Windows Hello keys), whose public key can't be recovered from a signature, keep approving with the approval key alone until re-registered.
+- **Older passkeys.** Approvals and sign-ins require a verified public key. ES256 migration first proves the committed wallet seed on the same pinned page. Unsupported legacy keys require trusted recovery; the server never falls back to PRF-only approval.
 - **What the authenticator signs.** It signs a challenge that commits to the prompt; it doesn't display the payment itself (WebAuthn has no trusted display). The page shows the prompt, behind a strict CSP.
 - **Token-leg payouts.** Breez documents that cross-chain sends with a token leg (paying out from a Bitcoin USD balance) refuse a caller-supplied idempotency key, so such a payout may fail with an invalid-input error until it's sent without one. That needs checking on mainnet with a Bitcoin USD balance.
-- **DNS rebinding.** The egress guard resolves a name, then the connection resolves it again; a name with a very short TTL could switch to a private address in between. An egress proxy or firewall closes that gap.
+- **Outbound networking.** Payment requests and redirects require HTTPS. The connector validates all DNS answers and dials a validated IP directly, with the original hostname retained for TLS certificate checks. An egress firewall remains useful defense in depth.
+- **Proxy configuration.** `BITDRUM_TRUSTED_PROXY_IPS` accepts exact peer IPs, not CIDRs or hostnames. Enable it only when those peers overwrite `CF-Connecting-IP` with a verified address. Otherwise keep the default socket-peer limits. Canonical-host redirects do not enforce origin access restrictions.

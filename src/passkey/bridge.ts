@@ -92,6 +92,9 @@ const OPEN_BROWSER_EVERY_MS = 15_000;
 
 export class PasskeyBridge {
   private server?: http.Server;
+  private starting?: Promise<void>;
+  private stopping?: Promise<void>;
+  private stopped = false;
   private port = 0;
   private readonly token = crypto.randomBytes(24).toString("base64url");
   private queue: Job[] = [];
@@ -128,7 +131,9 @@ export class PasskeyBridge {
   }
 
   async start(): Promise<void> {
+    if (this.stopped) throw new Error("passkey bridge stopped");
     if (this.server || this.remote) return;
+    if (this.starting) return this.starting;
     const server = http.createServer((req, res) => {
       this.handle(req, res)
         .then((handled) => {
@@ -139,30 +144,48 @@ export class PasskeyBridge {
           if (!res.headersSent) res.writeHead(500).end("Something went wrong.");
         });
     });
-    await new Promise<void>((resolve, reject) => {
+    const starting = new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       // Loopback only. Browsers resolve "localhost" to 127.0.0.1 (or fall back to it).
       server.listen(0, "127.0.0.1", () => resolve());
+    }).then(() => {
+      this.server = server;
+      this.port = (server.address() as { port: number }).port;
+      if (!this.stopped) this.opts.log?.(`passkey page: ${this.url}`);
     });
-    this.server = server;
-    this.port = (server.address() as { port: number }).port;
-    this.opts.log?.(`passkey page: ${this.url}`);
+    this.starting = starting;
+    try {
+      await starting;
+    } finally {
+      if (this.starting === starting) this.starting = undefined;
+    }
   }
 
-  async stop(): Promise<void> {
-    for (const job of [...this.queue, ...this.active.values()]) job.reject(new Error("passkey bridge stopped"));
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
+    // Closing is terminal. A call may still be awaiting start(), or waiting
+    // behind another ceremony, and must never admit new work after this point.
+    this.stopped = true;
+    for (const job of [...this.queue, ...this.active.values()]) {
+      clearTimeout(job.timer);
+      job.reject(new Error("passkey bridge stopped"));
+    }
     this.queue = [];
     this.active.clear();
     for (const w of this.waiters) w.give(null);
     this.waiters = [];
     this.pins.clear();
-    // An open tab keeps a long poll alive: close connections too, or shutdown waits on the browser.
-    await new Promise<void>((resolve) => {
-      if (!this.server) return resolve();
-      this.server.close(() => resolve());
-      this.server.closeAllConnections();
-    });
-    this.server = undefined;
+    return (this.stopping = (async () => {
+      // A concurrently opening listener also belongs to this bridge.
+      await this.starting?.catch(() => {});
+      // An open tab keeps a long poll alive: close connections too, or shutdown waits on the browser.
+      await new Promise<void>((resolve) => {
+        if (!this.server) return resolve();
+        this.server.close(() => resolve());
+        this.server.closeAllConnections();
+      });
+      this.server = undefined;
+    })());
   }
 
   /** A ceremony is queued or in progress. */
@@ -182,6 +205,7 @@ export class PasskeyBridge {
    */
   async call<T>(method: BridgeMethod, args: unknown[], prompt: Prompt, opts: { group?: string } = {}): Promise<T> {
     await this.start();
+    if (this.stopped) throw new Error("passkey bridge stopped");
     const timeoutMs = this.opts.jobTimeoutMs ?? 5 * 60_000;
     const result = new Promise<T>((resolve, reject) => {
       const job: Job = {
@@ -272,7 +296,7 @@ export class PasskeyBridge {
     if (url.pathname !== "/" && !url.pathname.startsWith("/api/")) return false;
 
     const authed = url.searchParams.get("t") === this.token || req.headers["x-bitdrum-token"] === this.token;
-    if (!authed) {
+    if (!authed || this.stopped) {
       sendNotice(res, 403, "This link has expired", "Use the latest link from Bitdrum.");
       return true;
     }

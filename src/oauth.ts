@@ -5,6 +5,7 @@ import Database from "better-sqlite3";
 import { now } from "./db/index.js";
 import type { Hub } from "./hosted.js";
 import { readBody } from "./passkey/bridge.js";
+import { UserError } from "./errors.js";
 
 /**
  * OAuth 2.1 authorization server for the MCP endpoint, per the MCP
@@ -19,6 +20,13 @@ const ACCESS_TTL = 24 * 3600;
 const REFRESH_TTL = 30 * 24 * 3600;
 /** A rotated refresh token presented again within this window is a client retry, not theft. */
 const REUSE_GRACE = 60;
+const MAX_FAMILIES_PER_USER = 10;
+const MAX_ROTATIONS_PER_FAMILY = 256;
+const MAX_ACCESS_PER_FAMILY = 2;
+const FAMILY_REFRESHES_PER_HOUR = 30;
+const USER_ISSUES_PER_HOUR = 120;
+const TOKEN_REQUESTS_PER_HOUR = 5_000;
+const CLIENT_RETENTION = 30 * 24 * 3600;
 
 const hash = (v: string) => crypto.createHash("sha256").update(v).digest("hex");
 const randomToken = () => crypto.randomBytes(32).toString("base64url");
@@ -37,6 +45,18 @@ interface CodeRow {
   expires_at: number;
 }
 
+type TokenPair = { access_token: string; token_type: string; expires_in: number; refresh_token: string; scope: string };
+type TokenResult = { kind: "ok"; tokens: TokenPair } | { kind: "invalid" | "limited" };
+
+interface FamilyRow {
+  family: string;
+  client_id: string;
+  user_id: string;
+  rotations: number;
+  window_start: number;
+  window_hits: number;
+}
+
 class OAuthStore {
   private readonly db: Database.Database;
 
@@ -48,11 +68,45 @@ class OAuthStore {
       CREATE TABLE IF NOT EXISTS codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, user_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
         code_challenge TEXT NOT NULL, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS revocations (user_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS auth_epoch (id INTEGER PRIMARY KEY CHECK (id = 1), epoch INTEGER NOT NULL);
+      INSERT OR IGNORE INTO auth_epoch VALUES (1, 0);
     `);
     // Token families (one per sign-in) and rotation marks, for revocation and reuse detection.
     const columns = (this.db.prepare("PRAGMA table_info(tokens)").all() as Array<{ name: string }>).map((c) => c.name);
     if (!columns.includes("family")) this.db.exec("ALTER TABLE tokens ADD COLUMN family TEXT");
     if (!columns.includes("used_at")) this.db.exec("ALTER TABLE tokens ADD COLUMN used_at INTEGER");
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS tokens_family ON tokens(family);
+      CREATE INDEX IF NOT EXISTS tokens_expiry ON tokens(expires_at);
+      CREATE INDEX IF NOT EXISTS tokens_client_expiry ON tokens(client_id, expires_at);
+      CREATE INDEX IF NOT EXISTS codes_client_expiry ON codes(client_id, expires_at);
+      CREATE TABLE IF NOT EXISTS token_families (family TEXT PRIMARY KEY, client_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, rotations INTEGER NOT NULL DEFAULT 0,
+        window_start INTEGER NOT NULL DEFAULT 0, window_hits INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS token_families_user ON token_families(user_id, created_at);
+      CREATE TABLE IF NOT EXISTS token_issuance (user_id TEXT PRIMARY KEY, window_start INTEGER NOT NULL, hits INTEGER NOT NULL);
+    `);
+    this.db.transaction(() => {
+      this.cleanup();
+      // Preserve ordinary pre-migration sessions. Oversized or ambiguous legacy
+      // families must reconnect: deleting reuse markers alone would hide theft.
+      this.db.prepare("UPDATE tokens SET family = token_hash WHERE family IS NULL").run();
+      this.db.exec(`INSERT OR IGNORE INTO token_families (family, client_id, user_id, created_at, expires_at, rotations)
+        SELECT family, MIN(client_id), MIN(user_id), MIN(expires_at - CASE WHEN kind = 'refresh' THEN ${REFRESH_TTL} ELSE ${ACCESS_TTL} END),
+          MAX(expires_at), SUM(CASE WHEN kind = 'refresh' AND used_at IS NOT NULL THEN 1 ELSE 0 END)
+        FROM tokens GROUP BY family`);
+      const invalid = this.db.prepare(`SELECT family FROM tokens GROUP BY family
+        HAVING COUNT(DISTINCT client_id) > 1 OR COUNT(DISTINCT user_id) > 1
+          OR SUM(CASE WHEN kind = 'refresh' AND used_at IS NOT NULL THEN 1 ELSE 0 END) > ?
+          OR SUM(CASE WHEN kind = 'refresh' AND used_at IS NULL THEN 1 ELSE 0 END) > 1`).all(MAX_ROTATIONS_PER_FAMILY) as Array<{ family: string }>;
+      for (const row of invalid) this.revokeFamily(row.family);
+      this.db.exec(`DELETE FROM tokens WHERE rowid IN (SELECT rid FROM (
+        SELECT rowid AS rid, ROW_NUMBER() OVER (PARTITION BY family ORDER BY expires_at DESC, rowid DESC) AS n
+        FROM tokens WHERE kind = 'access') WHERE n > ${MAX_ACCESS_PER_FAMILY})`);
+      const users = this.db.prepare("SELECT DISTINCT user_id FROM token_families").all() as Array<{ user_id: string }>;
+      for (const row of users) this.trimFamilies(row.user_id);
+    }).immediate();
   }
 
   /** Registers a client. Identical metadata gets the same (public) client id back, so repeat registrations don't pile up. */
@@ -68,6 +122,12 @@ class OAuthStore {
   }
 
   clientCount(): number {
+    this.cleanup();
+    // Registrations without any live grant are reclaimable after a month.
+    this.db.prepare(`DELETE FROM clients WHERE created_at <= ?
+      AND NOT EXISTS (SELECT 1 FROM tokens WHERE tokens.client_id = clients.client_id AND expires_at > ?)
+      AND NOT EXISTS (SELECT 1 FROM codes WHERE codes.client_id = clients.client_id AND expires_at > ?)`)
+      .run(now() - CLIENT_RETENTION, now(), now());
     return (this.db.prepare("SELECT COUNT(*) AS n FROM clients").get() as { n: number }).n;
   }
 
@@ -76,7 +136,14 @@ class OAuthStore {
     return row && { ...row, uris: JSON.parse(row.redirect_uris) as string[] };
   }
 
-  addCode(row: CodeRow): string {
+  authorizationEpoch(): number {
+    return (this.db.prepare("SELECT epoch FROM auth_epoch WHERE id = 1").get() as { epoch: number }).epoch;
+  }
+
+  addCode(row: CodeRow, startedAtEpoch: number): string {
+    this.cleanup();
+    const revoked = this.db.prepare("SELECT epoch FROM revocations WHERE user_id = ?").get(row.user_id) as { epoch: number } | undefined;
+    if (revoked && revoked.epoch > startedAtEpoch) throw new UserError("This sign-in was cancelled when you signed out. Start a new sign-in.");
     const code = randomToken();
     this.db
       .prepare("INSERT INTO codes VALUES (?, ?, ?, ?, ?, ?)")
@@ -91,8 +158,21 @@ class OAuthStore {
     return row;
   }
 
-  /** Issues an access and refresh token pair. A sign-in starts a family; refreshing continues it. */
-  issue(clientId: string, userId: string, family = randomToken()) {
+  /** A sign-in starts one bounded family. The oldest sign-in is replaced at the user's cap. */
+  issue(clientId: string, userId: string): TokenResult {
+    return this.db.transaction((): TokenResult => {
+      this.cleanup();
+      if (!this.allowIssue(userId)) return { kind: "limited" };
+      const family = randomToken();
+      this.db.prepare("INSERT INTO token_families (family, client_id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
+        .run(family, clientId, userId, now(), now() + REFRESH_TTL);
+      const tokens = this.insertPair(clientId, userId, family);
+      this.trimFamilies(userId);
+      return { kind: "ok", tokens };
+    }).immediate();
+  }
+
+  private insertPair(clientId: string, userId: string, family: string): TokenPair {
     const access = randomToken();
     const refresh = randomToken();
     const insert = this.db.prepare(
@@ -100,8 +180,35 @@ class OAuthStore {
     );
     insert.run(hash(access), "access", clientId, userId, now() + ACCESS_TTL, family);
     insert.run(hash(refresh), "refresh", clientId, userId, now() + REFRESH_TTL, family);
-    this.db.prepare("DELETE FROM tokens WHERE expires_at < ?").run(now());
+    this.db.prepare("UPDATE token_families SET expires_at = ? WHERE family = ?").run(now() + REFRESH_TTL, family);
+    // A short overlap permits requests using the preceding access token to finish.
+    this.db.prepare(`DELETE FROM tokens WHERE token_hash IN (SELECT token_hash FROM tokens
+      WHERE family = ? AND kind = 'access' ORDER BY expires_at DESC, rowid DESC LIMIT -1 OFFSET ?)`)
+      .run(family, MAX_ACCESS_PER_FAMILY);
     return { access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL, refresh_token: refresh, scope: "bitdrum" };
+  }
+
+  private cleanup(): void {
+    this.db.prepare("DELETE FROM tokens WHERE expires_at <= ?").run(now());
+    this.db.prepare("DELETE FROM codes WHERE expires_at <= ?").run(now());
+    this.db.prepare("DELETE FROM token_families WHERE expires_at <= ?").run(now());
+    this.db.prepare("DELETE FROM token_issuance WHERE window_start <= ?").run(now() - 3600);
+  }
+
+  private trimFamilies(userId: string): void {
+    const old = this.db.prepare(`SELECT family FROM token_families WHERE user_id = ?
+      ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?`).all(userId, MAX_FAMILIES_PER_USER) as Array<{ family: string }>;
+    for (const row of old) this.revokeFamily(row.family);
+  }
+
+  private allowIssue(userId: string): boolean {
+    const row = this.db.prepare("SELECT window_start, hits FROM token_issuance WHERE user_id = ?").get(userId) as
+      { window_start: number; hits: number } | undefined;
+    if (row && row.window_start > now() - 3600 && row.hits >= USER_ISSUES_PER_HOUR) return false;
+    this.db.prepare(`INSERT INTO token_issuance VALUES (?, ?, 1) ON CONFLICT(user_id) DO UPDATE SET
+      window_start = CASE WHEN window_start <= ? THEN excluded.window_start ELSE window_start END,
+      hits = CASE WHEN window_start <= ? THEN 1 ELSE hits + 1 END`).run(userId, now(), now() - 3600, now() - 3600);
+    return true;
   }
 
   userForAccess(token: string): string | undefined {
@@ -117,18 +224,32 @@ class OAuthStore {
    * chain, so the whole family is revoked (audit M2), unless it's an
    * immediate retry of the same rotation.
    */
-  takeRefresh(token: string, clientId: string): { userId: string; family: string } | undefined {
-    const row = this.db
-      .prepare("SELECT user_id, client_id, family, used_at FROM tokens WHERE token_hash = ? AND kind = 'refresh' AND expires_at > ?")
-      .get(hash(token), now()) as { user_id: string; client_id: string; family: string | null; used_at: number | null } | undefined;
-    if (!row || row.client_id !== clientId) return undefined;
-    const family = row.family ?? hash(token);
-    if (row.used_at !== null) {
-      if (now() - row.used_at > REUSE_GRACE) this.revokeFamily(family);
-      return undefined;
-    }
-    const claimed = this.db.prepare("UPDATE tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL").run(now(), hash(token));
-    return claimed.changes === 1 ? { userId: row.user_id, family } : undefined;
+  rotate(token: string, clientId: string): TokenResult {
+    return this.db.transaction((): TokenResult => {
+      this.cleanup();
+      const row = this.db
+        .prepare("SELECT family, used_at FROM tokens WHERE token_hash = ? AND client_id = ? AND kind = 'refresh' AND expires_at > ?")
+        .get(hash(token), clientId, now()) as { family: string; used_at: number | null } | undefined;
+      if (!row) return { kind: "invalid" };
+      const family = this.db.prepare("SELECT * FROM token_families WHERE family = ? AND client_id = ?").get(row.family, clientId) as FamilyRow | undefined;
+      if (!family) return { kind: "invalid" };
+      if (row.used_at !== null) {
+        if (now() - row.used_at > REUSE_GRACE) this.revokeFamily(row.family);
+        return { kind: "invalid" };
+      }
+      // Retain every unexpired reuse marker. Reconnecting at the lifetime cap
+      // bounds storage without silently forgetting a stolen refresh token.
+      if (family.rotations >= MAX_ROTATIONS_PER_FAMILY) {
+        this.revokeFamily(row.family);
+        return { kind: "invalid" };
+      }
+      const freshWindow = family.window_start <= now() - 3600;
+      if ((!freshWindow && family.window_hits >= FAMILY_REFRESHES_PER_HOUR) || !this.allowIssue(family.user_id)) return { kind: "limited" };
+      this.db.prepare(`UPDATE token_families SET rotations = rotations + 1, window_start = ?, window_hits = ? WHERE family = ?`)
+        .run(freshWindow ? now() : family.window_start, freshWindow ? 1 : family.window_hits + 1, row.family);
+      this.db.prepare("UPDATE tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL").run(now(), hash(token));
+      return { kind: "ok", tokens: this.insertPair(clientId, family.user_id, row.family) };
+    }).immediate();
   }
 
   /** Revokes the family a token belongs to (RFC 7009). Unknown tokens are ignored. */
@@ -141,11 +262,18 @@ class OAuthStore {
 
   private revokeFamily(family: string): void {
     this.db.prepare("DELETE FROM tokens WHERE family = ?").run(family);
+    this.db.prepare("DELETE FROM token_families WHERE family = ?").run(family);
   }
 
   /** Signs a user out of every connected app. */
   revokeUser(userId: string): number {
-    return this.db.prepare("DELETE FROM tokens WHERE user_id = ?").run(userId).changes;
+    return this.db.transaction(() => {
+      this.db.prepare("UPDATE auth_epoch SET epoch = epoch + 1 WHERE id = 1").run();
+      this.db.prepare("INSERT INTO revocations VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET epoch = excluded.epoch").run(userId, this.authorizationEpoch());
+      this.db.prepare("DELETE FROM codes WHERE user_id = ?").run(userId);
+      this.db.prepare("DELETE FROM token_families WHERE user_id = ?").run(userId);
+      return this.db.prepare("DELETE FROM tokens WHERE user_id = ?").run(userId).changes;
+    })();
   }
 
   close(): void {
@@ -161,6 +289,8 @@ export interface OAuthOptions {
   allow: (req: http.IncomingMessage) => boolean;
   /** Rate limit for registering new clients. */
   allowRegister: (req: http.IncomingMessage) => boolean;
+  /** Optional peer limiter, in addition to the server-wide and authenticated limits. */
+  allowToken?: (req: http.IncomingMessage) => boolean;
 }
 
 /** Redirect hosts we know, and who they are. Anything else is shown by its host, as an unverified app. */
@@ -181,6 +311,8 @@ function appFor(redirectUri: string): { name: string; host: string; known: boole
 
 export class OAuthServer {
   private readonly store: OAuthStore;
+  private tokenWindow = 0;
+  private tokenRequests = 0;
   readonly resource: string;
   readonly resourceMetadataUrl: string;
 
@@ -251,7 +383,17 @@ export class OAuthServer {
       return this.register(req, res);
     }
     if (p === "/authorize") return this.authorize(req, res, url);
-    if (p === "/token" && req.method === "POST") return this.token(req, res);
+    if (p === "/token" && req.method === "POST") {
+      if (this.tokenWindow <= now() - 3600) {
+        this.tokenWindow = now();
+        this.tokenRequests = 0;
+      }
+      if (this.tokenRequests >= TOKEN_REQUESTS_PER_HOUR || (this.opts.allowToken && !this.opts.allowToken(req))) {
+        return tokenLimited(res);
+      }
+      this.tokenRequests++;
+      return this.token(req, res);
+    }
     if (p === "/revoke" && req.method === "POST") {
       // RFC 7009: holding a token is enough to revoke it, and the answer never says whether it existed.
       const params = await formOrJson(req);
@@ -359,9 +501,10 @@ export class OAuthServer {
     if (!this.opts.allow(req)) return page(res, 429, errorPage("Too many attempts from your network. Try again in an hour."));
 
     const label = app.known ? `${app.name} (${app.host})` : app.host;
+    const startedAtEpoch = this.store.authorizationEpoch();
     const finish = (userId: string) => ({
       redirect: back({
-        code: this.store.addCode({ client_id: clientId, user_id: userId, redirect_uri: redirectUri, code_challenge: challenge, expires_at: now() + CODE_TTL }),
+        code: this.store.addCode({ client_id: clientId, user_id: userId, redirect_uri: redirectUri, code_challenge: challenge, expires_at: now() + CODE_TTL }, startedAtEpoch),
       }),
       to: label,
     });
@@ -397,16 +540,20 @@ export class OAuthServer {
         json(res, 400, { error: "invalid_grant", error_description: "Code is invalid, expired, used, or the PKCE check failed." });
         return true;
       }
-      json(res, 200, this.store.issue(clientId, code.user_id));
+      const issued = this.store.issue(clientId, code.user_id);
+      if (issued.kind === "limited") return tokenLimited(res);
+      if (issued.kind !== "ok") throw new Error("Token issuance failed");
+      json(res, 200, issued.tokens);
       return true;
     }
     if (grant === "refresh_token") {
-      const taken = this.store.takeRefresh(params.get("refresh_token") ?? "", clientId);
-      if (!taken) {
+      const rotated = this.store.rotate(params.get("refresh_token") ?? "", clientId);
+      if (rotated.kind === "limited") return tokenLimited(res);
+      if (rotated.kind !== "ok") {
         json(res, 400, { error: "invalid_grant", error_description: "Refresh token is invalid, expired or already used. Reconnect Bitdrum." });
         return true;
       }
-      json(res, 200, this.store.issue(clientId, taken.userId, taken.family));
+      json(res, 200, rotated.tokens);
       return true;
     }
     json(res, 400, { error: "unsupported_grant_type" });
@@ -433,6 +580,12 @@ async function formOrJson(req: http.IncomingMessage): Promise<URLSearchParams> {
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...CORS }).end(JSON.stringify(body));
+}
+
+function tokenLimited(res: http.ServerResponse): true {
+  res.setHeader("Retry-After", "3600");
+  json(res, 429, { error: "slow_down", error_description: "Too many token requests. Try again in an hour." });
+  return true;
 }
 
 function validRedirect(uri: string): boolean {
@@ -504,7 +657,7 @@ function consentPage(app: ReturnType<typeof appFor>, claimedName: string | null,
   return `<!doctype html><html lang="en"><head>${HEAD}
 <title>Connect Bitdrum</title></head><body><main>${BRAND}
 <h1>Connect Bitdrum to ${esc(app.name)}</h1>
-<p>It will be able to check your balance and prepare payments. Every payment still needs your Face ID.</p>
+<p>It can check your balance and request payments. Your existing limits and trusted-payee settings apply: if you enabled auto-approval, it can pay those payees within your limits. Other payments need your passkey.</p>
 ${where}
 <form method="post" action="/authorize">${hidden}
 <button class="btn btn-block btn-primary" name="choice" value="signup">Create my wallet</button>

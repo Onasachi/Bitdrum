@@ -1,5 +1,6 @@
 import dns from "node:dns/promises";
 import net from "node:net";
+import { Agent, buildConnector, type Dispatcher } from "undici";
 import { UserError } from "./errors.js";
 
 /**
@@ -10,9 +11,9 @@ import { UserError } from "./errors.js";
  *
  * The Breez SDK makes its requests through the global `fetch`, so
  * `installEgressGuard` wraps it: every request, and every redirect hop, must
- * go to a host whose addresses are all public. DNS is resolved here and
- * again when connecting, so a rebinding name with a very short TTL could
- * still slip between the two; an egress proxy closes that last gap.
+ * go to a host whose addresses are all public. The connector resolves and
+ * validates every address, then connects to a validated IP directly while
+ * retaining the original hostname for TLS certificate verification.
  */
 
 const BLOCKED = new net.BlockList();
@@ -97,19 +98,19 @@ export class BlockedHostError extends Error {
   }
 }
 
-const verdicts = new Map<string, number>();
-const VERDICT_TTL_MS = 60_000;
-
 /** Throws `BlockedHostError` unless every address `hostname` resolves to is public. */
 export async function assertPublicHost(hostname: string): Promise<void> {
+  await publicAddresses(hostname);
+}
+
+async function publicAddresses(hostname: string): Promise<Array<{ address: string; family: number }>> {
   const host = hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
   if (net.isIP(host)) {
     if (!isPublicAddress(host)) throw new BlockedHostError(host);
-    return;
+    return [{ address: host, family: net.isIP(host) }];
   }
   if (!host || host === "localhost" || /\.(localhost|local|internal|home\.arpa)$/.test(host)) throw new BlockedHostError(host || hostname);
-  if ((verdicts.get(host) ?? 0) > Date.now()) return;
-  let addresses: Array<{ address: string }>;
+  let addresses: Array<{ address: string; family: number }>;
   try {
     addresses = await dns.lookup(host, { all: true, verbatim: true });
   } catch (err) {
@@ -117,8 +118,19 @@ export async function assertPublicHost(hostname: string): Promise<void> {
     throw new Error(`Couldn't resolve ${host}.`, { cause: err });
   }
   if (addresses.length === 0 || addresses.some((a) => !isPublicAddress(a.address))) throw new BlockedHostError(host);
-  if (verdicts.size > 1_000) verdicts.clear();
-  verdicts.set(host, Date.now() + VERDICT_TTL_MS);
+  return addresses;
+}
+
+/** The transport never resolves a hostname a second time after validation. */
+export function createPublicConnector(connect: buildConnector.connector = buildConnector({ timeout: 10_000 })): buildConnector.connector {
+  return (options, callback) => {
+    if (options.protocol !== "https:") return callback(new Error("Outbound requests require https."), null);
+    void publicAddresses(options.hostname).then((addresses) => {
+      const ip = addresses.find((a) => a.family === 4) ?? addresses[0]!;
+      const host = options.hostname.replace(/^\[|\]$/g, "");
+      connect({ ...options, hostname: ip.address, servername: net.isIP(host) ? undefined : host }, callback);
+    }, (err: unknown) => callback(err instanceof Error ? err : new Error(String(err)), null));
+  };
 }
 
 /**
@@ -144,23 +156,24 @@ const MAX_REDIRECTS = 5;
 export function installEgressGuard(): void {
   const original = globalThis.fetch as typeof fetch & { egressGuarded?: true };
   if (original.egressGuarded) return;
-  globalThis.fetch = Object.assign(guardFetch(original.bind(globalThis), assertPublicHost), { egressGuarded: true as const });
+  const dispatcher = new Agent({ connect: createPublicConnector(), maxOrigins: 1_000 });
+  globalThis.fetch = Object.assign(guardFetch(original.bind(globalThis), assertPublicHost, dispatcher), { egressGuarded: true as const });
 }
 
 /** `fetch` that checks the host of every request and redirect hop with `check`, following redirects itself. */
-export function guardFetch(original: typeof fetch, check: (hostname: string) => Promise<void>): typeof fetch {
+export function guardFetch(original: typeof fetch, check: (hostname: string) => Promise<void>, dispatcher?: Dispatcher): typeof fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     let request = new Request(input, init);
     const mode = request.redirect;
     for (let hop = 0; ; hop++) {
       const url = new URL(request.url);
-      if (url.protocol !== "https:" && url.protocol !== "http:") throw new TypeError(`fetch failed: unsupported protocol ${url.protocol}`);
+      if (url.protocol !== "https:") throw new TypeError(`fetch failed: outbound requests require https (${url.protocol})`);
       try {
         await check(url.hostname);
       } catch (err) {
         throw new TypeError("fetch failed", { cause: err });
       }
-      const res = await original(request, { redirect: "manual" });
+      const res = await original(request, { redirect: "manual", ...(dispatcher ? { dispatcher } : {}) } as RequestInit);
       const location = res.headers.get("location");
       if (!REDIRECTS.has(res.status) || !location || mode === "manual") return res;
       if (mode === "error") throw new TypeError("fetch failed: unexpected redirect");
@@ -169,7 +182,12 @@ export function guardFetch(original: typeof fetch, check: (hostname: string) => 
       const asGet = res.status === 303 || ((res.status === 301 || res.status === 302) && request.method === "POST");
       // A body can only be sent once; leave redirects that must repeat it unfollowed.
       if (!asGet && request.method !== "GET" && request.method !== "HEAD") return res;
+      await res.body?.cancel();
       const headers = new Headers(request.headers);
+      if (asGet) {
+        headers.delete("content-length");
+        headers.delete("content-type");
+      }
       if (next.origin !== url.origin) {
         headers.delete("authorization");
         headers.delete("cookie");

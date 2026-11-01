@@ -33,7 +33,7 @@ const MENU: Record<string, MenuOption> = {
   pay: {
     option: "Pay someone",
     say: "Send Amaka 1,000 sats for the logo",
-    what_happens: "Claude quotes it and gives you a link; you approve with Face ID and it arrives in seconds. Dollar amounts work too: \"Pay Amaka $2\".",
+    what_happens: "Claude quotes it and asks for Face ID when approval is needed. Payments covered by your approved automatic-payment settings can go out without another prompt. Dollar amounts work too: \"Pay Amaka $2\".",
   },
   usd: {
     option: "Hold Bitcoin USD instead of sats",
@@ -88,7 +88,7 @@ export async function buildGuide(service: PaymentService) {
   const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", "history", "limits"];
   return {
     welcome:
-      "Bitdrum is your Bitcoin wallet inside Claude. Pay people in sats or Bitcoin USD over Lightning; nothing moves without your Face ID.",
+      "Bitdrum is your Bitcoin wallet inside Claude. Pay people in sats or Bitcoin USD over Lightning, following your approved limits and trusted-payee settings.",
     wallet: state,
     ...(notice ? { notice } : {}),
     suggested_next_step: next,
@@ -107,7 +107,7 @@ export const PROMPTS = {
   topUp: (amount: string) =>
     `Create a Bitdrum Lightning invoice so I can top up ${amount}. Show the invoice so I can copy it, and tell me when it's paid if I ask.`,
   pay: (who: string, amount: string, note?: string) =>
-    `Pay ${who} ${amount} with Bitdrum${note ? ` for "${note}"` : ""}. If ${who} isn't a saved payee, ask me for their Lightning address first. Quote it, then start the payment and give me the approval link.`,
+    `Pay ${who} ${amount} with Bitdrum${note ? ` for "${note}"` : ""}. If ${who} isn't a saved payee, ask me for their Lightning address first. Quote it, then start the payment and give me the approval link if one is needed.`,
   history: "Show my recent Bitdrum payments, and offer a receipt for any of them.",
   bitcoinUsd: "Explain Bitdrum's Bitcoin USD (USDB) balance in two sentences, then ask if I want to switch my balance to it.",
 };

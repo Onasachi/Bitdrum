@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { checkEnvNames, loadConfig, loadEnvFiles, positiveInt, type AppConfig } from "./config.js";
 import { PasskeyKeys } from "./passkey/index.js";
-import { serveHttp } from "./http.js";
+import { serveHttp, trustedProxyIps } from "./http.js";
 import { installEgressGuard } from "./net.js";
 import { createRuntime, log } from "./runtime.js";
 import { createServer } from "./server.js";
@@ -39,6 +39,7 @@ Hosted mode (serve --http): anyone can create a wallet at the public URL.
   PORT                 Port to listen on (default 8787)
   BITDRUM_MAX_ACTIVE_WALLETS  Wallets open at once (default 20)
   BITDRUM_IDLE_MINUTES        Close a wallet after this long unused (default 20)
+  BITDRUM_TRUSTED_PROXY_IPS   Exact proxy peer IPs allowed to set CF-Connecting-IP (default none)
 
 Variables can also go in a .env file in the package root or src/.
 `;
@@ -71,6 +72,7 @@ async function serveRemote(config: AppConfig): Promise<void> {
     idleMs: positiveInt("BITDRUM_IDLE_MINUTES", process.env.BITDRUM_IDLE_MINUTES, 20) * 60_000,
     // An explicit public URL (a custom domain) is canonical; send the platform address there.
     canonicalRedirect: Boolean(process.env.BITDRUM_PUBLIC_URL),
+    trustedProxyIps: trustedProxyIps(process.env.BITDRUM_TRUSTED_PROXY_IPS),
   });
   log(`hosted mode ready (${config.network}, passkey domain: ${new URL(origin).hostname}, ${hub.stats.users} users)`);
   const shutdown = async () => {

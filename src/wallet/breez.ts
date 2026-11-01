@@ -94,6 +94,7 @@ export class BreezWallet implements WalletProvider {
     const update: WalletPaymentUpdate = {
       walletPaymentId: e.payment.id,
       status: e.payment.status as WalletPaymentStatus,
+      amountSats: sourceAmount(e.payment),
       preimage: preimageOf(e.payment),
       feeSats: Number(e.payment.fees),
       payout: payoutOf(e.payment),
@@ -124,6 +125,9 @@ export class BreezWallet implements WalletProvider {
     const { rates } = await this.sdk.listFiatRates();
     const usd = rates.find((r) => r.coin === "USD");
     if (!usd) throw new Error("The Breez fiat rate service returned no USD rate.");
+    if (!Number.isFinite(usd.value) || usd.value <= 0) {
+      throw new Error("The Breez fiat rate service returned an invalid USD rate.");
+    }
     this.rateCache = { value: usd.value, at: Date.now() };
     return usd.value;
   }
@@ -155,8 +159,10 @@ export class BreezWallet implements WalletProvider {
           description: parsed.description,
         };
       case "sparkAddress":
-      case "sparkInvoice":
         return { type, value };
+      case "sparkInvoice":
+        if (parsed.tokenIdentifier) throw new UserError("Spark token invoices are not supported. Ask for a Bitcoin invoice or Spark address.");
+        return { type, value, amountSats: parsed.amount === undefined ? undefined : Number(parsed.amount), expiresAt: parsed.expiryTime };
       default:
         throw new UserError(`"${value}" resolved to an unsupported payment type (${parsed.type}).`);
     }
@@ -216,6 +222,7 @@ export class BreezWallet implements WalletProvider {
       amount: isBolt11 && dest.amountSats !== undefined ? undefined : BigInt(amountSats),
     });
     const handle: Handle = { kind: "send", prepared, isBolt11 };
+    assertBitcoinSend(prepared);
     const m = prepared.paymentMethod;
     return { destination: dest, amountSats: Number(prepared.amount), feeSats: sendFee(prepared), paymentHash: m.type === "bolt11Invoice" ? m.invoiceDetails.paymentHash : undefined, handle };
   }
@@ -256,6 +263,7 @@ export class BreezWallet implements WalletProvider {
 
   async send(prepared: PreparedSend, idempotencyKey: string): Promise<SentPayment> {
     const handle = prepared.handle as Handle;
+    if (handle.kind === "send" && handle.prepared.paymentMethod.type !== "crossChainAddress") assertBitcoinSend(handle.prepared);
     const payment =
       handle.kind === "lnurl"
         ? (await this.sdk.lnurlPay({ prepareResponse: handle.prepared, idempotencyKey })).payment
@@ -271,18 +279,34 @@ export class BreezWallet implements WalletProvider {
 
   async findPayment(ref: PaymentRef): Promise<SentPayment | undefined> {
     // The SDK uses the idempotency key as the Spark transfer id, which is usually the payment id.
+    let lookupError: unknown;
     try {
-      return toSent((await this.sdk.getPayment({ paymentId: ref.idempotencyKey })).payment);
-    } catch {
+      return toSent((await this.sdk.getPayment({ paymentId: ref.walletPaymentId ?? ref.idempotencyKey })).payment);
+    } catch (err) {
+      lookupError = err;
       // Not under that id; look for the Lightning payment hash instead.
     }
-    if (!ref.paymentHash) return undefined;
-    const { payments } = await this.sdk.listPayments({ typeFilter: ["send"], fromTimestamp: ref.since, limit: 500 });
-    const match = payments.find((p) => {
-      const d = p.details;
-      return (d?.type === "lightning" ? d.htlcDetails.paymentHash : d?.type === "spark" ? d.htlcDetails?.paymentHash : undefined) === ref.paymentHash;
-    });
-    return match ? toSent(match) : undefined;
+    if (ref.paymentHash) {
+      for (let offset = 0; ; offset += 500) {
+        const { payments } = await this.sdk.listPayments({ typeFilter: ["send"], assetFilter: { type: "bitcoin" }, fromTimestamp: ref.since, limit: 500, offset });
+        const match = payments.find((p) => {
+          const d = p.details;
+          const hash = d?.type === "lightning" ? d.htlcDetails.paymentHash : d?.type === "spark" ? d.htlcDetails?.paymentHash : undefined;
+          if (hash !== ref.paymentHash) return false;
+          if (p.id === (ref.walletPaymentId ?? ref.idempotencyKey)) return true;
+          // The same invoice can have several failed/pending attempts. Their
+          // status says nothing about this send, so it must remain reserved.
+          // A completed hash match proves payment only while its SDK id is
+          // unknown; never replace an already recorded id with another attempt.
+          return !ref.walletPaymentId && p.status === "completed";
+        });
+        if (match) return toSent(match);
+        if (payments.length < 500) break;
+      }
+    }
+    // This SDK exposes no typed not-found error. A failed lookup cannot prove
+    // absence, even if a second, possibly stale, listing found no payment.
+    throw new Error("The wallet could not confirm this payment's outcome.", { cause: lookupError });
   }
 
   async receive(method: FundingMethod, amountSats?: number, description = "Bitdrum wallet top-up"): Promise<FundingRequest> {
@@ -342,14 +366,28 @@ export class BreezWallet implements WalletProvider {
   }
 }
 
+function assertBitcoinSend(prepared: PrepareSendPaymentResponse): void {
+  const method = prepared.paymentMethod;
+  if (prepared.tokenIdentifier || ("tokenIdentifier" in method && method.tokenIdentifier) ||
+      (method.type === "sparkInvoice" && method.sparkInvoiceDetails.tokenIdentifier)) {
+    throw new UserError("Spark token payments are not supported by the sats payment flow. Nothing was sent.");
+  }
+}
+
 function toSent(payment: Payment): SentPayment {
   return {
     walletPaymentId: payment.id,
     status: payment.status as WalletPaymentStatus,
+    amountSats: sourceAmount(payment),
     feeSats: Number(payment.fees),
     preimage: preimageOf(payment),
     payout: payoutOf(payment),
   };
+}
+
+function sourceAmount(payment: Payment): number | undefined {
+  const amount = Number(payment.amount);
+  return Number.isSafeInteger(amount) && amount >= 0 ? amount : undefined;
 }
 
 function lnurlRange(req: LnurlPayRequestDetails): Pick<ParsedDestination, "minSats" | "maxSats" | "description"> {

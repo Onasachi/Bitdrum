@@ -65,7 +65,7 @@ function check(ok: unknown, what: string): void {
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-e2e-"));
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-e2e-chrome-"));
-const wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+let wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false });
 const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "about:blank"], {
   stdio: ["ignore", "ignore", "pipe"],
 });
@@ -117,6 +117,12 @@ try {
   })();
 
   const meta = () => JSON.parse(fs.readFileSync(path.join(dir, "passkey.json"), "utf8"));
+  const restartWallet = async () => {
+    await wallet.close();
+    wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+    await wallet.bridge.start();
+    await page("Page.navigate", { url: wallet.bridge.url });
+  };
   const seed = await wallet.register();
   check(seed.type === "mnemonic", `registration created a wallet (${presses.join(" → ")})`);
   const { credentials } = await page("WebAuthn.getCredentials", { authenticatorId });
@@ -129,9 +135,10 @@ try {
   presses.length = 0;
   check(JSON.stringify(await wallet.unlock()) === JSON.stringify(seed), "unlock derived the registered wallet");
 
-  // A wallet from before the unlock commitment: the next unlock adds a one-time second prompt on the same page.
+  // A wallet from before the unlock commitment: the next grouped unlock records it.
   const { walletCheck, ...older } = meta();
   fs.writeFileSync(path.join(dir, "passkey.json"), JSON.stringify(older));
+  await restartWallet();
   presses.length = 0;
   check(JSON.stringify(await wallet.unlock()) === JSON.stringify(seed), `an older wallet unlocked (${presses.join(" → ")})`);
   check(meta().walletCheck === walletCheck, "and its commitment was recorded");
@@ -139,10 +146,12 @@ try {
   await wallet.approve({ title: "Approve payment", rows: [{ label: "Amount", value: "5,000 sats" }], action: "Approve with passkey", tone: "pay" });
   check(true, "an approval from the page verified: same PRF approval key as enrolled, signature checked against the recorded key");
 
-  // An older wallet: no recorded key. The first signed approval recovers it, the second pins it down.
+  // An older wallet: prove the committed seed before enrolling its missing key.
   fs.writeFileSync(path.join(dir, "passkey.json"), JSON.stringify({ ...meta(), publicKeys: undefined, publicKeyAlg: undefined }));
+  await restartWallet();
+  await wallet.unlock();
   await wallet.approve({ title: "Approve payment", rows: [{ label: "Amount", value: "1 sat" }], action: "Approve with passkey", tone: "pay" });
-  check(meta().publicKeys.includes(realKey), `the first approval recovered the key (${meta().publicKeys.length} candidates)`);
+  check(meta().publicKeys.includes(realKey), `the migrated key verifies approvals (${meta().publicKeys.length} candidates)`);
   await wallet.approve({ title: "Raise spending limits?", action: "Approve with passkey" });
   check(JSON.stringify(meta().publicKeys) === JSON.stringify([realKey]), "the second approval narrowed it to the real key");
 

@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import type { DestinationType, PayoutStatus } from "../wallet/types.js";
+import type { DestinationType, PayoutStatus, WalletPaymentStatus } from "../wallet/types.js";
 
 export type Currency = "sats" | "usd";
 export type QuoteStatus = "open" | "used" | "expired";
@@ -60,6 +60,10 @@ export interface PaymentRow {
   status: PaymentStatus;
   approval: "auto" | "passkey" | "passphrase" | "elicitation" | "code" | null;
   wallet_payment_id: string | null;
+  /** Source-wallet transfer status, independent of delivery on the destination chain. */
+  source_status: WalletPaymentStatus | null;
+  /** Actual source-wallet principal; a cross-chain provider's debit can exceed the quoted recipient principal. */
+  source_amount_sats: number | null;
   preimage: string | null;
   fee_sats: number | null;
   error: string | null;
@@ -126,6 +130,8 @@ CREATE TABLE IF NOT EXISTS payments (
   status            TEXT NOT NULL,
   approval          TEXT,
   wallet_payment_id TEXT,
+  source_status     TEXT,
+  source_amount_sats INTEGER,
   preimage          TEXT,
   fee_sats          INTEGER,
   error             TEXT,
@@ -151,6 +157,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
   result     TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tool_calls (
+  created_at_ms INTEGER NOT NULL,
+  costly        INTEGER NOT NULL CHECK (costly IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS tool_calls_created_at ON tool_calls(created_at_ms);
 `;
 
 export const now = (): number => Math.floor(Date.now() / 1000);
@@ -172,6 +183,34 @@ export class Store {
     if (!payeeColumns.some((c) => c.name === "approved_at")) this.db.exec("ALTER TABLE payees ADD COLUMN approved_at INTEGER");
     const paymentColumns = this.db.prepare("PRAGMA table_info(payments)").all() as Array<{ name: string }>;
     if (!paymentColumns.some((c) => c.name === "payment_hash")) this.db.exec("ALTER TABLE payments ADD COLUMN payment_hash TEXT");
+    if (!paymentColumns.some((c) => c.name === "source_status")) {
+      this.db.transaction(() => {
+        this.db.exec("ALTER TABLE payments ADD COLUMN source_status TEXT");
+        // Older rows conflated a failed destination-chain payout with a
+        // failed source transfer. Keep every possibly submitted source debit
+        // reserved; only the wallet's explicit refund can return principal.
+        this.db.exec(`UPDATE payments SET source_status = CASE
+          WHEN status = 'sent' THEN 'completed'
+          WHEN status IN ('sending', 'pending') THEN 'pending'
+          WHEN status = 'failed' AND quote_id IN (SELECT id FROM quotes WHERE dest_type = 'crosschain_address')
+            AND (sent_at IS NOT NULL OR wallet_payment_id IS NOT NULL OR payout_status IS NOT NULL) THEN 'completed'
+          ELSE NULL END`);
+      })();
+    }
+    if (!paymentColumns.some((c) => c.name === "source_amount_sats")) {
+      this.db.transaction(() => {
+        this.db.exec("ALTER TABLE payments ADD COLUMN source_amount_sats INTEGER");
+        // Earlier adapters discarded the provider's actual source principal
+        // and could overwrite its fees with just the Spark transfer fee.
+        // Reserve the approved fee ceiling until the SDK supplies the amount.
+        this.db.exec(`UPDATE payments SET fee_sats = MAX(COALESCE(fee_sats, 0),
+          (SELECT fee_sats + MAX(5, (fee_sats + 9) / 10) FROM quotes WHERE id = payments.quote_id))
+          WHERE quote_id IN (SELECT id FROM quotes WHERE dest_type = 'crosschain_address')
+            AND (source_status IN ('pending', 'completed') OR status IN ('sending', 'pending', 'sent'))`);
+      })();
+    }
+    const limitColumns = this.db.prepare("PRAGMA table_info(limits)").all() as Array<{ name: string }>;
+    if (!limitColumns.some((c) => c.name === "revision")) this.db.exec("ALTER TABLE limits ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     this.db
       .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
       .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);
@@ -277,9 +316,13 @@ export class Store {
     this.db.prepare(`UPDATE payments SET ${set} WHERE id = @id`).run({ ...fields, id });
   }
 
-  /** Payments that started sending but whose outcome the wallet never reported back. */
+  /** Unresolved sends and debited cross-chain failures that may subsequently be refunded. */
   unsettledPayments(): PaymentRow[] {
-    return this.db.prepare("SELECT * FROM payments WHERE status IN ('sending', 'pending') AND wallet_payment_id IS NULL").all() as PaymentRow[];
+    return this.db.prepare(`SELECT * FROM payments WHERE status IN ('sending', 'pending')
+      OR (status IN ('sent', 'failed') AND source_status = 'completed' AND source_amount_sats IS NULL
+        AND quote_id IN (SELECT id FROM quotes WHERE dest_type = 'crosschain_address'))
+      OR (status = 'failed' AND source_status IN ('pending', 'completed') AND COALESCE(payout_status, '') != 'refunded'
+        AND quote_id IN (SELECT id FROM quotes WHERE dest_type = 'crosschain_address'))`).all() as PaymentRow[];
   }
 
   getPaymentByWalletId(walletPaymentId: string): PaymentRow | undefined {
@@ -299,15 +342,18 @@ export class Store {
     return rows.map((r) => ({ ...r, quote: this.getQuote(r.quote_id)! }));
   }
 
-  /** Sats committed (amount + fee) by payments that left, or are leaving, the wallet since `since`. */
-  spentSince(since: number): number {
+  /** Source debits/reservations, less explicitly refunded principal; network fees remain spent. */
+  spentSince(since: number, excludePaymentId = ""): number {
     const row = this.db
       .prepare(
-        `SELECT COALESCE(SUM(q.amount_sats + COALESCE(p.fee_sats, q.fee_sats)), 0) AS total
+        `SELECT COALESCE(SUM(CASE
+           WHEN p.payout_status = 'refunded' AND p.source_status IN ('pending', 'completed') THEN COALESCE(p.fee_sats, q.fee_sats)
+           ELSE q.amount_sats + COALESCE(p.fee_sats, q.fee_sats) END), 0) AS total
          FROM payments p JOIN quotes q ON q.id = p.quote_id
-         WHERE p.status IN ('sending', 'pending', 'sent') AND COALESCE(p.sent_at, p.created_at) >= ?`,
+         WHERE (p.source_status IN ('pending', 'completed') OR p.status IN ('sending', 'pending', 'sent'))
+           AND COALESCE(p.sent_at, p.created_at) >= ? AND p.id != ?`,
       )
-      .get(since) as { total: number };
+      .get(since, excludePaymentId) as { total: number };
     return row.total;
   }
 
@@ -323,10 +369,36 @@ export class Store {
     return { per_tx_sats: clamp("per_tx_sats"), daily_sats: clamp("daily_sats"), require_confirm_above_sats: clamp("require_confirm_above_sats") };
   }
 
-  setLimits(l: LimitsRow): void {
-    this.db
-      .prepare("UPDATE limits SET per_tx_sats = @per_tx_sats, daily_sats = @daily_sats, require_confirm_above_sats = @require_confirm_above_sats WHERE id = 1")
-      .run(l);
+  limitsRevision(): number {
+    return (this.db.prepare("SELECT revision FROM limits WHERE id = 1").get() as { revision: number }).revision;
+  }
+
+  setLimits(l: LimitsRow, expectedRevision?: number): boolean {
+    for (const key of Object.keys(LIMIT_CAPS) as Array<keyof LimitsRow>) {
+      if (!Number.isSafeInteger(l[key]) || l[key] < 0 || l[key] > LIMIT_CAPS[key]) {
+        throw new RangeError("Spending limits must be non-negative whole sats within the hard ceilings.");
+      }
+    }
+    if (l.per_tx_sats > l.daily_sats || l.require_confirm_above_sats > l.per_tx_sats) {
+      throw new RangeError("Spending limits must keep the confirmation threshold within the per-payment and daily limits.");
+    }
+    return this.db
+      .prepare("UPDATE limits SET per_tx_sats = @per_tx_sats, daily_sats = @daily_sats, require_confirm_above_sats = @require_confirm_above_sats, revision = revision + 1 WHERE id = 1 AND (@revision IS NULL OR revision = @revision)")
+      .run({ ...l, revision: expectedRevision ?? null }).changes === 1;
+  }
+
+  /** Admit a tool call against persistent wallet-wide rolling-minute limits. */
+  admitToolCall(costly: boolean, allLimit: number, costlyLimit: number, atMs = Date.now()): boolean {
+    return this.db.transaction(() => {
+      // Expired entries never increase storage; rejected calls add no rows.
+      // Keeping admission and insertion in one write transaction also covers
+      // independently opened sessions that share the wallet database.
+      this.db.prepare("DELETE FROM tool_calls WHERE created_at_ms <= ?").run(atMs - 60_000);
+      const counts = this.db.prepare("SELECT COUNT(*) AS total, COALESCE(SUM(costly), 0) AS costly FROM tool_calls").get() as { total: number; costly: number };
+      if (counts.total >= allLimit || (costly && counts.costly >= costlyLimit)) return false;
+      this.db.prepare("INSERT INTO tool_calls (created_at_ms, costly) VALUES (?, ?)").run(atMs, costly ? 1 : 0);
+      return true;
+    }).immediate();
   }
 
   // audit

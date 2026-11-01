@@ -6,7 +6,7 @@ import type { AppConfig } from "./config.js";
 import { now } from "./db/index.js";
 import { errorMessage } from "./errors.js";
 import { PasskeyBridge, type Prompt } from "./passkey/bridge.js";
-import { checkApproval, identifyPasskey, readPasskeyRecord, updatePasskeyRecord } from "./passkey/index.js";
+import { PasskeyKeys, checkApproval, identifyPasskey, readPasskeyRecord, updatePasskeyRecord } from "./passkey/index.js";
 import { createRuntime, log, type Runtime } from "./runtime.js";
 
 /** The wallet that existed before multi-user mode: reached with BITDRUM_SECRET, stored in the network data dir. */
@@ -105,9 +105,14 @@ export class Hub {
   readonly registry: UserRegistry;
   private active = new Map<string, Active>();
   private opening = new Map<string, Promise<Runtime>>();
+  private closing = new Set<Promise<void>>();
   /** Session token -> bridge, for routing passkey page requests. */
   private bridges = new Map<string, PasskeyBridge>();
   private pendingSignups = 0;
+  /** Includes runtimes still opening or closing; reserved before any await. */
+  private slots = 0;
+  private stopping = false;
+  private shutdownWork?: Promise<void>;
   private timer: NodeJS.Timeout;
 
   constructor(
@@ -136,7 +141,8 @@ export class Hub {
    * The user's runtime, opening it if needed. `onEvict` runs if it's closed
    * later. Only sign-up opens one that may create a wallet.
    */
-  async runtime(id: string, onEvict?: () => void, opts: { signup?: { client?: string } } = {}): Promise<Runtime> {
+  async runtime(id: string, onEvict?: () => void, opts: { signup?: { client?: string; group?: string } } = {}): Promise<Runtime> {
+    if (this.stopping) throw new Error("Bitdrum is shutting down.");
     const entry = this.active.get(id);
     if (entry) {
       entry.lastUsed = Date.now();
@@ -153,16 +159,28 @@ export class Hub {
     return rt;
   }
 
-  private async open(id: string, signup?: { client?: string }): Promise<Runtime> {
-    if (this.active.size >= this.opts.maxActive) await this.evictOne();
-    const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id) }, { origin: this.opts.origin, signup });
-    if (rt.passkeys) this.bridges.set(rt.passkeys.bridge.sessionToken, rt.passkeys.bridge);
-    this.active.set(id, { rt, lastUsed: Date.now(), onEvict: new Set() });
-    return rt;
+  private async open(id: string, signup?: { client?: string; group?: string }): Promise<Runtime> {
+    if (this.slots >= this.opts.maxActive) await this.evictOne();
+    if (this.slots >= this.opts.maxActive) throw new Error("Bitdrum is at capacity right now. Try again in a few minutes.");
+    this.slots++;
+    try {
+      const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id) }, { origin: this.opts.origin, signup });
+      if (rt.passkeys) this.bridges.set(rt.passkeys.bridge.sessionToken, rt.passkeys.bridge);
+      this.active.set(id, { rt, lastUsed: Date.now(), onEvict: new Set() });
+      return rt;
+    } catch (err) {
+      this.slots--;
+      throw err;
+    }
   }
 
   bridgeFor(token: string): PasskeyBridge | undefined {
     return this.bridges.get(token);
+  }
+
+  /** A connector that closed normally no longer needs an eviction callback. */
+  removeEvictionListener(id: string, listener: () => void): void {
+    this.active.get(id)?.onEvict.delete(listener);
   }
 
   private async close(id: string): Promise<void> {
@@ -170,13 +188,22 @@ export class Hub {
     if (!entry) return;
     this.active.delete(id);
     if (entry.rt.passkeys) this.bridges.delete(entry.rt.passkeys.bridge.sessionToken);
-    for (const fn of entry.onEvict) fn();
-    await entry.rt.close().catch((err) => log(`closing wallet ${id}: ${errorMessage(err)}`));
+    for (const fn of entry.onEvict) {
+      try { fn(); } catch (err) { log(`closing connector for ${id}: ${errorMessage(err)}`); }
+    }
+    const closing = entry.rt.close().catch((err) => log(`closing wallet ${id}: ${errorMessage(err)}`));
+    this.closing.add(closing);
+    try {
+      await closing;
+    } finally {
+      this.closing.delete(closing);
+      this.slots--;
+    }
   }
 
-  /** Don't close a wallet while its owner is in the middle of a passkey prompt. */
+  /** Approval, send, reconciliation and tool bookkeeping must finish before eviction. */
   private busy(entry: Active): boolean {
-    return entry.rt.passkeys?.bridge.busy ?? false;
+    return entry.rt.activity.busy || entry.rt.session.status().unlocking || !!entry.rt.passkeys?.bridge.busy || !!entry.rt.passphrases?.bridge.busy;
   }
 
   private async evictOne(): Promise<void> {
@@ -201,10 +228,17 @@ export class Hub {
    */
   async signup(finish: (userId: string, connectorToken: string) => Finish | Promise<Finish>, client?: string): Promise<string> {
     if (this.pendingSignups >= 20) throw new Error("Too many sign-ups in progress. Try again in a minute.");
-    const id = `u_${crypto.randomBytes(9).toString("base64url")}`;
-    const rt = await this.runtime(id, undefined, { signup: { client } });
-    const bridge = rt.passkeys!.bridge;
     this.pendingSignups += 1;
+    const group = crypto.randomUUID();
+    const id = `u_${crypto.randomBytes(9).toString("base64url")}`;
+    let rt: Runtime;
+    try {
+      rt = await this.runtime(id, undefined, { signup: { client, group } });
+    } catch (err) {
+      this.pendingSignups -= 1;
+      throw err;
+    }
+    const bridge = rt.passkeys!.bridge;
 
     void (async () => {
       let token: string;
@@ -222,7 +256,13 @@ export class Hub {
         this.pendingSignups -= 1;
       }
       // The account exists now. If they close the tab before this, signing in again picks it up.
-      await present(bridge, await finish(id, token)).catch(() => {});
+      try {
+        await present(bridge, await finish(id, token), group);
+      } catch {
+        // Signing in again recovers an account whose page closed early.
+      } finally {
+        bridge.release(group);
+      }
     })();
     return bridge.url;
   }
@@ -234,6 +274,7 @@ export class Hub {
    */
   async signin(finish: (userId: string) => Finish | Promise<Finish>, client?: string): Promise<string> {
     const bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", origin: this.opts.origin });
+    const group = crypto.randomUUID();
     this.bridges.set(bridge.sessionToken, bridge);
     const done = () => setTimeout(() => this.bridges.delete(bridge.sessionToken), 5 * 60_000).unref();
 
@@ -247,13 +288,21 @@ export class Hub {
               : "Use the passkey you created for Bitdrum. You'll get a new connector URL; the old one stops working.",
           ],
           action: "Sign in with passkey",
-        });
+        }, group);
         const user = this.registry.findByCredential(who.credentialId);
-        const record = user && readPasskeyRecord(this.userDir(user.id));
+        let record = user && readPasskeyRecord(this.userDir(user.id));
         // The approval key, and once recorded the signature: a leaked approval key alone can't sign in (audit M10).
         let verified = false;
         if (user && record) {
           try {
+            if (!record.publicKeys?.length) {
+              // Prove the committed wallet seed on this same page before
+              // enrolling a legacy ES256 key. The initial assertion alone
+              // (which includes only a reusable PRF secret) is insufficient.
+              const migration = new PasskeyKeys({ dataDir: this.userDir(user.id), apiKey: this.config.breezApiKey, bridge });
+              await migration.unlock(group);
+              record = readPasskeyRecord(this.userDir(user.id))!;
+            }
             const update = checkApproval(record, who.answer, who.expected);
             if (update) updatePasskeyRecord(this.userDir(user.id), update);
             verified = true;
@@ -266,29 +315,38 @@ export class Hub {
             title: "No Bitdrum wallet for that passkey",
             detail: ["Create a wallet first, or pick the passkey you used when you signed up."],
             action: "",
-          });
+          }, { group });
           return;
         }
-        await present(bridge, await finish(user.id));
+        await present(bridge, await finish(user.id), group);
       } catch (err) {
         log(`sign-in not completed: ${errorMessage(err)}`);
       } finally {
+        bridge.release(group);
         done();
       }
     })();
     return bridge.url;
   }
 
-  async shutdown(): Promise<void> {
+  shutdown(): Promise<void> {
+    if (this.shutdownWork) return this.shutdownWork;
+    this.stopping = true;
     clearInterval(this.timer);
-    for (const id of [...this.active.keys()]) await this.close(id);
-    this.registry.close();
+    return (this.shutdownWork = (async () => {
+      await Promise.allSettled(this.opening.values());
+      await Promise.all([...this.active.keys()].map((id) => this.close(id)));
+      await Promise.allSettled(this.closing);
+      await Promise.allSettled([...this.bridges.values()].map((bridge) => bridge.stop()));
+      this.bridges.clear();
+      this.registry.close();
+    })());
   }
 }
 
-function present(bridge: PasskeyBridge, f: Finish): Promise<unknown> {
-  if ("redirect" in f) return bridge.call("redirect", [f.redirect], { title: "Connected", detail: [`Returning you to ${f.to}…`], action: "" });
-  return bridge.call("show", [], f.show);
+function present(bridge: PasskeyBridge, f: Finish, group: string): Promise<unknown> {
+  if ("redirect" in f) return bridge.call("redirect", [f.redirect], { title: "Connected", detail: [`Returning you to ${f.to}…`], action: "" }, { group });
+  return bridge.call("show", [], f.show, { group });
 }
 
 export function connectorPrompt(title: string, url: string, signedOut = false): Prompt {
@@ -300,7 +358,7 @@ export function connectorPrompt(title: string, url: string, signedOut = false): 
       ...(signedOut ? ["Your old connector URL stopped working, and every app connected to your wallet was signed out. Connect again where you use Bitdrum."] : []),
       "On claude.ai (web or desktop): Settings → Connectors → Add custom connector → paste it.",
       "Then ask Claude in any chat, including the iPhone app: \"What's my Bitdrum balance?\"",
-      "Payments always need your Face ID / passkey.",
+      "Payments follow your approved limits and trusted-payee settings. Other payments need your Face ID / passkey.",
     ],
     action: "",
   };

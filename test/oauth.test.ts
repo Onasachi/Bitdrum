@@ -82,6 +82,15 @@ describe("OAuth consent (audit H5, M13)", () => {
     expect(phish.html).toContain("gives <b>evil.example</b> access to your wallet");
   });
 
+  it("discloses existing automatic-payment authority before a new connector signs in", async () => {
+    const { client_id } = (await (await register({ client_name: "Claude", redirect_uris: [CLAUDE] })).json()) as { client_id: string };
+    const page = await consent(authorizeParams(client_id, CLAUDE));
+    expect(page.html).toContain("existing limits and trusted-payee settings apply");
+    expect(page.html).toContain("if you enabled auto-approval, it can pay those payees within your limits");
+    expect(page.html).toContain("Other payments need your passkey");
+    expect(page.html).not.toContain("Every payment still needs your Face ID");
+  });
+
   it("only accepts the choice from Bitdrum's own consent page", async () => {
     const { client_id } = (await (await register({ client_name: "Claude", redirect_uris: [CLAUDE] })).json()) as { client_id: string };
     const params = authorizeParams(client_id, CLAUDE);
