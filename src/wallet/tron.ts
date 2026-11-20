@@ -337,10 +337,18 @@ export class TronUsdt {
     return { status: "pending" };
   }
 
-  /** The fee cap and GasFree's own rejections return before submitting; the nonce proves nothing was queued. */
+  /**
+   * WDK's own fee cap and token check throw before submitting, and GasFree's
+   * documented validation rejections mean the authorization was refused, not
+   * queued. Anything else (a 5xx, a timeout) may have been accepted. Either
+   * way the nonce must be unchanged: a queued authorization advances it.
+   */
   private async provablyNotSubmitted(nonce: number, err: unknown): Promise<boolean> {
-    const msg = errorMessage(err);
-    const refused = /exceeds the transfer max fee|Exception|insufficient|not supported/i.test(msg);
+    const refused = new RegExp(
+      "exceeds the transfer max fee|is not supported by the gasfree provider|" +
+        "\\b(ProviderAddressNotMatch|DeadlineExceeded|InvalidSignature|UnsupportedToken|TooManyPendingTransfer|" +
+        "VersionNotSupported|NonceNotMatch|MaxFeeExceeded|InsufficientBalance)Exception\\b",
+    ).test(errorMessage(err));
     if (!refused) return false;
     try {
       return (await this.info()).nonce === nonce;

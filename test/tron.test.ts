@@ -39,7 +39,7 @@ function fakeGasFree(opts: { balance?: bigint; fee?: number } = {}) {
     async transfer({ recipient, amount }, { transferMaxFee }) {
       if (BigInt(fee) > transferMaxFee) throw new Error("The transfer operation exceeds the transfer max fee.");
       const outcome = state.submit(state.nonce);
-      if (outcome === "rejected") throw new Error("InsufficientBalanceException");
+      if (outcome === "rejected") throw new Error("Gas free provider error (InsufficientBalanceException): insufficient balance.");
       state.transfers.push({ recipient, amount, maxFee: transferMaxFee });
       const n = state.nonce++;
       const id = `trace-${n}`;
@@ -117,6 +117,21 @@ describe("Tron USDT (GasFree)", () => {
     // Nothing went out, so trying again is allowed.
     g.state.submit = () => "ok";
     expect((await tron.send("pay_1", TO, 5, 1)).status).toBe("pending");
+  });
+
+  it("keeps a payment reserved after an ambiguous provider error", async () => {
+    const g = fakeGasFree();
+    const tron = makeTron(g);
+    const realTransfer = g.account.transfer;
+    g.account.transfer = async () => {
+      throw new Error("Gas free provider error (InternalServerException): try later.");
+    };
+    await expect(tron.send("pay_1", TO, 5, 1)).rejects.toThrow(/InternalServerException/);
+    expect(tron.notSent("pay_1")).toBe(false);
+    g.account.transfer = realTransfer;
+    // Not provably refused: never signed again.
+    expect((await tron.send("pay_1", TO, 5, 1)).status).toBe("pending");
+    expect(g.state.transfers).toHaveLength(0);
   });
 
   it("refuses while another transfer is pending, and without enough USDT", async () => {
