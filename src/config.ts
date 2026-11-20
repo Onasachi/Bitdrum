@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export type Network = "mainnet" | "regtest";
-export type WalletBackend = "breez" | "fake";
+export type WalletBackend = "breez" | "wdk" | "fake";
 export type KeyMode = "passkey" | "mnemonic";
 export type ApprovalMode = "auto" | "passkey" | "elicit" | "code";
 
@@ -95,10 +95,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   if (env.BITDRUM_NTFY_TOPIC && env.BITDRUM_NTFY_TOPIC.length < 20) {
     throw new Error("BITDRUM_NTFY_TOPIC must be at least 20 characters: anyone who guesses an ntfy topic can read its codes. Use a long random one.");
   }
+  const walletBackend = oneOf("BITDRUM_WALLET", env.BITDRUM_WALLET, ["breez", "wdk", "fake"] as const, "breez");
   return {
     network,
-    walletBackend: oneOf("BITDRUM_WALLET", env.BITDRUM_WALLET, ["breez", "fake"] as const, "breez"),
-    dataDir: path.join(home, network),
+    walletBackend,
+    // The same seed derives a different wallet under WDK, so its wallets live apart from Breez ones.
+    dataDir: path.join(home, walletBackend === "wdk" ? `${network}-wdk` : network),
     keyMode: oneOf("BITDRUM_KEYS", env.BITDRUM_KEYS, ["passkey", "mnemonic"] as const, "passkey"),
     passphrase: env.BITDRUM_PASSPHRASE || undefined,
     breezApiKey: env.BREEZ_API_KEY || env.Breez_SDK || undefined,

@@ -17,6 +17,11 @@ export async function createWallet(config: AppConfig, seed: WalletSeed | undefin
       const { BreezWallet } = await import("./breez.js");
       return BreezWallet.connect({ network: config.network, seed, dataDir: config.dataDir, apiKey: config.breezApiKey, log });
     }
+    case "wdk": {
+      if (!seed) throw new Error("The WDK wallet needs a seed.");
+      const { WdkWallet } = await import("./wdk.js");
+      return WdkWallet.connect({ network: config.network, seed, log });
+    }
   }
 }
 

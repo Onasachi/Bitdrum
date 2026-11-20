@@ -9,7 +9,7 @@ import { serveHttp, trustedProxyIps } from "./http.js";
 import { installEgressGuard } from "./net.js";
 import { createRuntime, log } from "./runtime.js";
 import { createServer } from "./server.js";
-import { createWallet } from "./wallet/index.js";
+import { createWallet, needsKeys } from "./wallet/index.js";
 import { createSeed, hasSeed, importSeed } from "./wallet/seed.js";
 
 const HELP = `bitdrum-mcp: self-custodial Lightning payments for AI agents
@@ -29,7 +29,8 @@ Environment:
                       machine's files or this server's environment)
   BITDRUM_PASSPHRASE  setup --mnemonic only (scripted setups); the server asks for it in your browser
   BITDRUM_APPROVAL    auto (default: passkey, else code) | passkey | code | elicit (the client's own dialog)
-  BITDRUM_WALLET      breez (default) | fake (offline demo, no real money)
+  BITDRUM_WALLET      breez (default) | wdk (experimental, Tether WDK Spark, regtest only)
+                      | fake (offline demo, no real money)
   BITDRUM_NTFY_TOPIC  ntfy.sh topic for confirmation codes (code mode)
   BITDRUM_HOME        Data directory (default ~/.bitdrum)
 
@@ -46,7 +47,7 @@ Variables can also go in a .env file in the package root or src/.
 
 async function serveRemote(config: AppConfig): Promise<void> {
   // Approval codes would land in the platform's logs, and an MCP client's own dialog is no check on that client.
-  if (config.walletBackend === "breez" && (config.keyMode !== "passkey" || (config.approvalMode !== "auto" && config.approvalMode !== "passkey"))) {
+  if (needsKeys(config) && (config.keyMode !== "passkey" || (config.approvalMode !== "auto" && config.approvalMode !== "passkey"))) {
     throw new Error("Hosted mode (serve --http) only runs passkey wallets with passkey approvals: unset BITDRUM_KEYS and BITDRUM_APPROVAL.");
   }
   const secret = process.env.BITDRUM_SECRET || undefined;
@@ -95,7 +96,7 @@ const MNEMONIC_WARNING =
 const MIN_NEW_PASSPHRASE = 12;
 
 async function serve(config: AppConfig): Promise<void> {
-  if (config.walletBackend === "breez" && config.keyMode === "mnemonic") log(MNEMONIC_WARNING);
+  if (needsKeys(config) && config.keyMode === "mnemonic") log(MNEMONIC_WARNING);
   if (config.approvalMode === "elicit") {
     log("Elicit approvals: your MCP client shows the approval dialog, so a compromised or buggy client could approve payments by itself. Prefer passkey approvals for real money.");
   }
@@ -238,7 +239,7 @@ function printClientConfig(config: AppConfig, out: (m?: string) => void): void {
   const command = isTs ? "npx" : "node";
   const cmdArgs = isTs ? ["tsx", self] : [self];
   const env: Record<string, string> = { BITDRUM_NETWORK: config.network };
-  if (config.walletBackend === "fake") env.BITDRUM_WALLET = "fake";
+  if (config.walletBackend !== "breez") env.BITDRUM_WALLET = config.walletBackend;
   if (config.keyMode === "mnemonic") env.BITDRUM_KEYS = "mnemonic";
   out("Add Bitdrum to Claude Code:");
   out(`  claude mcp add bitdrum ${Object.entries(env).map(([k, v]) => `-e ${k}=${v}`).join(" ")} -- ${command} ${cmdArgs.join(" ")}`);
