@@ -36,6 +36,7 @@ Environment:
   GASFREE_API_KEY     With GASFREE_API_SECRET (developer.gasfree.io): a Tron USDT balance
   GASFREE_API_SECRET  that pays USDT on Tron with no TRX (mainnet: Tron; regtest: Nile)
   TESTNET_GASFREE_API_KEY, TESTNET_GASFREE_API_SECRET   The same, for regtest (Nile)
+  WDK_API_KEY         Optional Tether WDK Indexer key: mainnet Tron USDT lookups (TronGrid fallback)
   TRONGRID_API_KEY    Optional TronGrid key for the Tron USDT balance's lookups
 
 Hosted mode (serve --http): anyone can create a wallet at the public URL.

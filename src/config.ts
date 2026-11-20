@@ -33,7 +33,7 @@ export interface AppConfig {
    * Tron USDT balance (Tether WDK + GasFree), on when GASFREE_API_KEY and
    * GASFREE_API_SECRET are set. Mainnet pays on Tron; regtest on Nile.
    */
-  tronUsdt?: { apiKey: string; apiSecret: string; tronGridKey?: string };
+  tronUsdt?: { apiKey: string; apiSecret: string; tronGridKey?: string; indexerKey?: string };
 }
 
 function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], fallback: T): T {
@@ -134,5 +134,5 @@ function tronUsdtConfig(env: NodeJS.ProcessEnv, network: Network): AppConfig["tr
   const apiSecret = env[`${prefix}GASFREE_API_SECRET`] || undefined;
   if (!apiKey && !apiSecret) return undefined;
   if (!apiKey || !apiSecret) throw new Error(`Set both ${prefix}GASFREE_API_KEY and ${prefix}GASFREE_API_SECRET to enable the Tron USDT balance, or neither.`);
-  return { apiKey, apiSecret, tronGridKey: env.TRONGRID_API_KEY || undefined };
+  return { apiKey, apiSecret, tronGridKey: env.TRONGRID_API_KEY || undefined, indexerKey: env.WDK_API_KEY || undefined };
 }

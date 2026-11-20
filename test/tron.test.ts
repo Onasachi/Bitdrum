@@ -7,7 +7,7 @@ import { loadConfig } from "../src/config.js";
 import { Store } from "../src/db/index.js";
 import { PaymentService } from "../src/payments.js";
 import { FakeWallet } from "../src/wallet/fake.js";
-import { TRON_USDT_PROVIDER, TronUsdt, isTronAddress, type GasFreeAccount, type GasFreeRequest, type Trc20Lookup } from "../src/wallet/tron.js";
+import { TRON_USDT_PROVIDER, TronUsdt, decimalToUnits, isTronAddress, type GasFreeAccount, type GasFreeRequest, type Trc20Lookup } from "../src/wallet/tron.js";
 import { WithTronUsdt } from "../src/wallet/with-tron.js";
 
 const USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
@@ -126,6 +126,14 @@ describe("Tron USDT (GasFree)", () => {
     g.state.allowSubmit = false;
     await expect(tron.send("pay_1", TO, 1, 1)).rejects.toThrow(/still being processed/);
     expect(tron.has("pay_1")).toBe(false);
+  });
+
+  it("reads the WDK Indexer's whole-USDT amounts exactly", () => {
+    expect(decimalToUnits("255")).toBe("255000000");
+    expect(decimalToUnits("0.000001")).toBe("1");
+    expect(decimalToUnits("12.5")).toBe("12500000");
+    expect(() => decimalToUnits("1.0000001")).toThrow(/decimals/);
+    expect(() => decimalToUnits("-1")).toThrow();
   });
 
   it("is off unless both GasFree credentials are set", () => {

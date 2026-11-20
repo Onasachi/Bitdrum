@@ -22,6 +22,7 @@ export async function createWallet(config: AppConfig, seed: WalletSeed | undefin
       mnemonic: seed.mnemonic,
       credentials: config.tronUsdt,
       tronGridKey: config.tronUsdt.tronGridKey,
+      indexerKey: config.tronUsdt.indexerKey,
       dataDir: config.dataDir,
       log,
     });

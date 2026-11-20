@@ -155,6 +155,39 @@ export function tronGridLookup(net: TronNet, apiKey?: string): Trc20Lookup {
   };
 }
 
+/**
+ * USDT decimal string to base units, exactly. The WDK Indexer reports
+ * amounts in whole USDT ("255" is 255 USDT, checked against TronGrid's
+ * 255000000), although its docs say base units.
+ */
+export function decimalToUnits(amount: string, decimals = USDT_DECIMALS): string {
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(amount.trim());
+  if (!m) throw new Error(`Unexpected amount "${amount}".`);
+  const frac = (m[2] ?? "").padEnd(decimals, "0");
+  if (frac.length > decimals && /[1-9]/.test(frac.slice(decimals))) throw new Error(`Amount "${amount}" has more than ${decimals} decimals.`);
+  return (BigInt(m[1]!) * 10n ** BigInt(decimals) + BigInt(frac.slice(0, decimals) || "0")).toString();
+}
+
+/** TRC-20 USDT transfers out of an address from Tether's WDK Indexer (mainnet only; it has no Nile). */
+export function wdkIndexerLookup(apiKey: string, fallback?: Trc20Lookup): Trc20Lookup {
+  return async (address, token, sinceMs) => {
+    try {
+      const url = new URL(`https://wdk-api.tether.io/api/v1/tron/usdt/${address}/token-transfers`);
+      url.searchParams.set("fromTs", String(sinceMs));
+      url.searchParams.set("limit", "1000");
+      const res = await fetch(url, { headers: { "x-api-key": apiKey }, signal: AbortSignal.timeout(15_000) });
+      if (!res.ok) throw new Error(`WDK Indexer answered ${res.status}`);
+      const body = (await res.json()) as { transfers?: Array<{ transactionHash: string; from: string | null; to: string | null; amount: string; timestamp: number }> };
+      return (body.transfers ?? [])
+        .filter((t) => t.from === address && t.to)
+        .map((t) => ({ txId: t.transactionHash, to: t.to!, value: decimalToUnits(t.amount), timestampMs: t.timestamp }));
+    } catch (err) {
+      if (fallback) return fallback(address, token, sinceMs);
+      throw err;
+    }
+  };
+}
+
 export interface TronUsdtOptions {
   account: GasFreeAccount;
   request: GasFreeRequest;
@@ -185,7 +218,9 @@ export class TronUsdt {
   }
 
   /** Derives the Tron account from the wallet's mnemonic (m/44'/195'/0'/0/0) and checks the provider supports USDT. */
-  static async connect(o: { network: Network; mnemonic: string; credentials: GasFreeCredentials; dataDir: string; tronGridKey?: string; log?: (m: string) => void }): Promise<TronUsdt> {
+  static async connect(o: {
+    network: Network; mnemonic: string; credentials: GasFreeCredentials; dataDir: string; tronGridKey?: string; indexerKey?: string; log?: (m: string) => void;
+  }): Promise<TronUsdt> {
     const net = TRON_NETWORKS[o.network];
     const request = gasFreeRequester(net, o.credentials);
     const [providers, tokens] = (await Promise.all([request("GET", "/api/v1/config/provider/all"), request("GET", "/api/v1/config/token/all")])) as [
@@ -209,7 +244,10 @@ export class TronUsdt {
     const account = (await manager.getAccount(0)) as unknown as GasFreeAccount;
     if (typeof account._ownerAccount?.getAddress !== "function") throw new Error("This WDK Tron version isn't supported.");
     o.log?.(`Tron USDT (GasFree) connected (${o.network === "mainnet" ? "mainnet" : "Nile testnet"})`);
-    return new TronUsdt({ account, request, trc20: tronGridLookup(net, o.tronGridKey), usdt: listed.tokenAddress, dataDir: o.dataDir });
+    const tronGrid = tronGridLookup(net, o.tronGridKey);
+    // Mainnet lookups go through Tether's WDK Indexer when a key is set, with TronGrid behind it.
+    const trc20 = o.network === "mainnet" && o.indexerKey ? wdkIndexerLookup(o.indexerKey, tronGrid) : tronGrid;
+    return new TronUsdt({ account, request, trc20, usdt: listed.tokenAddress, dataDir: o.dataDir });
   }
 
   private async ownerAddress(): Promise<string> {
