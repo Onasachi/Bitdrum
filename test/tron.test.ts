@@ -130,8 +130,11 @@ describe("Tron USDT (GasFree)", () => {
 
   it("is off unless both GasFree credentials are set", () => {
     expect(loadConfig({}).tronUsdt).toBeUndefined();
-    expect(loadConfig({ GASFREE_API_KEY: "k", GASFREE_API_SECRET: "s" }).tronUsdt).toMatchObject({ apiKey: "k", apiSecret: "s" });
-    expect(() => loadConfig({ GASFREE_API_KEY: "k" })).toThrow(/both/);
+    const keys = { GASFREE_API_KEY: "k", GASFREE_API_SECRET: "s", TESTNET_GASFREE_API_KEY: "tk", TESTNET_GASFREE_API_SECRET: "ts" };
+    expect(loadConfig({ ...keys, BITDRUM_NETWORK: "mainnet" }).tronUsdt).toMatchObject({ apiKey: "k", apiSecret: "s" });
+    expect(loadConfig(keys).tronUsdt).toMatchObject({ apiKey: "tk", apiSecret: "ts" });
+    expect(loadConfig({ GASFREE_API_KEY: "k", GASFREE_API_SECRET: "s" }).tronUsdt).toBeUndefined();
+    expect(() => loadConfig({ BITDRUM_NETWORK: "mainnet", GASFREE_API_KEY: "k" })).toThrow(/both/);
   });
 });
 

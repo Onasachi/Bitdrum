@@ -115,7 +115,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     quoteTtlSecs: positiveInt("BITDRUM_QUOTE_TTL_SECS", env.BITDRUM_QUOTE_TTL_SECS, 300),
     approvalTtlSecs: positiveInt("BITDRUM_APPROVAL_TTL_SECS", env.BITDRUM_APPROVAL_TTL_SECS, 600),
     partnerFeePct: percent("BITDRUM_PARTNER_FEE_PCT", env.BITDRUM_PARTNER_FEE_PCT, 0.5),
-    tronUsdt: tronUsdtConfig(env),
+    tronUsdt: tronUsdtConfig(env, network),
   };
 }
 
@@ -127,10 +127,12 @@ function percent(name: string, value: string | undefined, fallback: number): num
   return n;
 }
 
-function tronUsdtConfig(env: NodeJS.ProcessEnv): AppConfig["tronUsdt"] {
-  const apiKey = env.GASFREE_API_KEY || undefined;
-  const apiSecret = env.GASFREE_API_SECRET || undefined;
+function tronUsdtConfig(env: NodeJS.ProcessEnv, network: Network): AppConfig["tronUsdt"] {
+  // GasFree issues separate testnet credentials; regtest runs on Tron's Nile testnet.
+  const prefix = network === "mainnet" ? "" : "TESTNET_";
+  const apiKey = env[`${prefix}GASFREE_API_KEY`] || undefined;
+  const apiSecret = env[`${prefix}GASFREE_API_SECRET`] || undefined;
   if (!apiKey && !apiSecret) return undefined;
-  if (!apiKey || !apiSecret) throw new Error("Set both GASFREE_API_KEY and GASFREE_API_SECRET to enable the Tron USDT balance, or neither.");
+  if (!apiKey || !apiSecret) throw new Error(`Set both ${prefix}GASFREE_API_KEY and ${prefix}GASFREE_API_SECRET to enable the Tron USDT balance, or neither.`);
   return { apiKey, apiSecret, tronGridKey: env.TRONGRID_API_KEY || undefined };
 }
