@@ -1,18 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Seed } from "breez-types";
 import { ApprovalCodes, MacNotificationChannel, NtfyChannel, StderrChannel, type CodeChannel } from "./approvals.js";
 import type { AppConfig } from "./config.js";
 import { Store } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import { PasskeyKeys } from "./passkey/index.js";
 import { PaymentService } from "./payments.js";
-import { BreezWallet } from "./wallet/breez.js";
-import { FakeWallet } from "./wallet/fake.js";
+import { createWallet, needsKeys } from "./wallet/index.js";
 import { PassphraseKeys } from "./wallet/passphrase.js";
 import { hasSeed } from "./wallet/seed.js";
-import type { WalletProvider } from "./wallet/types.js";
+import type { WalletProvider, WalletSeed } from "./wallet/types.js";
 
 /** How long a tool call waits for the wallet to unlock before telling the agent to retry. */
 const UNLOCK_WAIT_MS = 45_000;
@@ -164,7 +162,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
   const remote = opts.origin !== undefined;
   const activity = new RuntimeActivity();
 
-  const usePasskey = config.walletBackend === "breez" && config.keyMode === "passkey";
+  const usePasskey = needsKeys(config) && config.keyMode === "passkey";
   const passkeys = usePasskey
     ? new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, origin: opts.origin, openBrowser: opts.openBrowser ?? !remote, log })
     : undefined;
@@ -173,7 +171,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     await passkeys.bridge.start();
   }
   // Mnemonic wallets get their passphrase from the human, never from the environment (audit C2).
-  const passphrases = config.walletBackend === "breez" && config.keyMode === "mnemonic" ? new PassphraseKeys({ dataDir: config.dataDir, openBrowser: opts.openBrowser ?? !remote, log }) : undefined;
+  const passphrases = needsKeys(config) && config.keyMode === "mnemonic" ? new PassphraseKeys({ dataDir: config.dataDir, openBrowser: opts.openBrowser ?? !remote, log }) : undefined;
   if (passphrases) {
     if (config.passphrase) {
       throw new Error(
@@ -188,21 +186,16 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
   let service: PaymentService;
   const session = new WalletSession(
     () => activity.run(async () => {
-      let wallet: WalletProvider;
-      if (config.walletBackend === "fake") {
-        wallet = new FakeWallet();
-      } else {
-        let seed: Seed;
-        if (passkeys) {
-          // Hosted sign-up: the first wallet use creates the wallet from the user's phone.
-          if (passkeys.registered) seed = await passkeys.unlock();
-          else if (opts.signup) seed = await passkeys.register(opts.signup.client, opts.signup.group);
-          else throw new UserError(`There's no Bitdrum wallet here yet. Create one at ${opts.origin ?? "the Bitdrum home page"}.`);
-        } else {
-          seed = { type: "mnemonic", mnemonic: await passphrases!.unlock() };
-        }
-        wallet = await BreezWallet.connect({ network: config.network, seed, dataDir: config.dataDir, apiKey: config.breezApiKey, log });
+      let seed: WalletSeed | undefined;
+      if (passkeys) {
+        // Hosted sign-up: the first wallet use creates the wallet from the user's phone.
+        if (passkeys.registered) seed = await passkeys.unlock();
+        else if (opts.signup) seed = await passkeys.register(opts.signup.client, opts.signup.group);
+        else throw new UserError(`There's no Bitdrum wallet here yet. Create one at ${opts.origin ?? "the Bitdrum home page"}.`);
+      } else if (passphrases) {
+        seed = { type: "mnemonic", mnemonic: await passphrases.unlock() };
       }
+      const wallet = await createWallet(config, seed, log);
       service.attachWallet(wallet);
       log(`wallet unlocked (${wallet.name}, ${config.network})`);
       return wallet;

@@ -4,6 +4,7 @@ import path from "node:path";
 import { PasskeyClient } from "@breeztech/breez-sdk-spark";
 import type { CreatePasskeyOutput, DeriveSeedOptions, DeriveSeedsResult, PrfProvider, Seed } from "breez-types";
 import { UserError, errorMessage } from "../errors.js";
+import type { WalletSeed } from "../wallet/types.js";
 import { PasskeyBridge, type Prompt } from "./bridge.js";
 import { ES256, acceptablePublicKey, approvalChallenge, checkCeremony, recoverP256Keys, verifySignature, type Assertion, type Expected } from "./webauthn.js";
 
@@ -211,7 +212,7 @@ export class PasskeyKeys {
    * Creates a new passkey, derives the wallet from it and enrolls the
    * approval key. `client` names the app the wallet is being connected to.
    */
-  async register(client?: string, pinnedGroup?: string): Promise<Seed> {
+  async register(client?: string, pinnedGroup?: string): Promise<WalletSeed> {
     if (fs.existsSync(this.metaPath)) throw new Error(`A passkey wallet already exists at ${this.metaPath}; refusing to overwrite it.`);
     const group = pinnedGroup ?? crypto.randomUUID();
     try {
@@ -263,7 +264,7 @@ export class PasskeyKeys {
    * the page link can answer the ceremony, so the derived wallet must match
    * the commitment made at registration.
    */
-  async unlock(pinnedGroup?: string): Promise<Seed> {
+  async unlock(pinnedGroup?: string): Promise<WalletSeed> {
     const meta = this.authority ?? this.readMeta();
     const prompt = { title: "Unlock your Bitdrum wallet", detail: ["Your agent asked to use your payments wallet."], action: "Unlock with passkey" };
     const signIn = () => this.client.signIn({ label: meta.label, allowCredentials: [credentialBytes(meta)] });

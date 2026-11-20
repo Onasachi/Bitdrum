@@ -9,7 +9,7 @@ import { serveHttp, trustedProxyIps } from "./http.js";
 import { installEgressGuard } from "./net.js";
 import { createRuntime, log } from "./runtime.js";
 import { createServer } from "./server.js";
-import { BreezWallet } from "./wallet/breez.js";
+import { createWallet } from "./wallet/index.js";
 import { createSeed, hasSeed, importSeed } from "./wallet/seed.js";
 
 const HELP = `bitdrum-mcp: self-custodial Lightning payments for AI agents
@@ -184,8 +184,8 @@ async function setup(config: AppConfig, args: string[]): Promise<void> {
   }
 
   out();
-  out("Connecting to Breez to check the wallet…");
-  const wallet = await BreezWallet.connect({ network: config.network, seed, dataDir: config.dataDir, apiKey: config.breezApiKey });
+  out(`Connecting to ${config.walletBackend} to check the wallet…`);
+  const wallet = await createWallet(config, seed);
   try {
     const bal = await wallet.getBalance();
     const spark = await wallet.receive("spark");

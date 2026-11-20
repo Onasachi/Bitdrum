@@ -1,3 +1,10 @@
+/**
+ * Wallet key material, from a passkey or the encrypted mnemonic. Same shape
+ * as the Breez SDK's `Seed`, defined here so no backend's types leak into the
+ * runtime: `entropy` is the raw seed bytes a passkey's PRF derives.
+ */
+export type WalletSeed = { type: "mnemonic"; mnemonic: string; passphrase?: string } | ({ type: "entropy" } & number[]);
+
 export type DestinationType = "lightning_address" | "lnurl" | "bolt11" | "spark_address" | "crosschain_address";
 
 /** Address family of a cross-chain (stablecoin) payout address. */
