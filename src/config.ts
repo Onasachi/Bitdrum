@@ -29,6 +29,11 @@ export interface AppConfig {
    * partner portal setting; this value is only used to label quotes and receipts.
    */
   partnerFeePct: number;
+  /**
+   * Tron USDT balance (Tether WDK + GasFree), on when GASFREE_API_KEY and
+   * GASFREE_API_SECRET are set. Mainnet pays on Tron; regtest on Nile.
+   */
+  tronUsdt?: { apiKey: string; apiSecret: string; tronGridKey?: string };
 }
 
 function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], fallback: T): T {
@@ -110,6 +115,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     quoteTtlSecs: positiveInt("BITDRUM_QUOTE_TTL_SECS", env.BITDRUM_QUOTE_TTL_SECS, 300),
     approvalTtlSecs: positiveInt("BITDRUM_APPROVAL_TTL_SECS", env.BITDRUM_APPROVAL_TTL_SECS, 600),
     partnerFeePct: percent("BITDRUM_PARTNER_FEE_PCT", env.BITDRUM_PARTNER_FEE_PCT, 0.5),
+    tronUsdt: tronUsdtConfig(env),
   };
 }
 
@@ -119,4 +125,12 @@ function percent(name: string, value: string | undefined, fallback: number): num
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error(`${name} must be a percentage from 0 to 10 (got "${value}")`);
   return n;
+}
+
+function tronUsdtConfig(env: NodeJS.ProcessEnv): AppConfig["tronUsdt"] {
+  const apiKey = env.GASFREE_API_KEY || undefined;
+  const apiSecret = env.GASFREE_API_SECRET || undefined;
+  if (!apiKey && !apiSecret) return undefined;
+  if (!apiKey || !apiSecret) throw new Error("Set both GASFREE_API_KEY and GASFREE_API_SECRET to enable the Tron USDT balance, or neither.");
+  return { apiKey, apiSecret, tronGridKey: env.TRONGRID_API_KEY || undefined };
 }

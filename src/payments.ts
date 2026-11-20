@@ -6,6 +6,7 @@ import { UserError, errorMessage } from "./errors.js";
 import type { Prompt, PromptRow } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
 import { fmtSats, fmtUsd, satsToUsd, usdToSats } from "./units.js";
+import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
 import type { PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
@@ -71,6 +72,8 @@ export interface QuoteInput {
   amount?: number;
   currency: Currency;
   memo?: string;
+  /** What funds the payment: the sats balance (default) or, for Tron addresses, the Tron USDT balance. */
+  pay_from?: "sats" | "tron_usdt";
 }
 
 export interface LimitsInput {
@@ -321,8 +324,19 @@ export class PaymentService {
       return {
         destination: dest.value,
         address_family: dest.family ?? null,
-        routes: routes.map((r) => ({ chain: r.chain, asset: r.asset, provider: r.provider, min_usd: r.minUsd ?? null, max_usd: r.maxUsd ?? null })),
-        note: `Funded from your sats balance. The service fee includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee.`,
+        routes: routes.map((r) => ({
+          chain: r.chain,
+          asset: r.asset,
+          provider: r.provider,
+          pay_from: r.provider === TRON_USDT_PROVIDER ? "tron_usdt" : "sats",
+          min_usd: r.minUsd ?? null,
+          max_usd: r.maxUsd ?? null,
+        })),
+        note:
+          `Routes with pay_from "sats" are funded from your sats balance; their service fee includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee.` +
+          (routes.some((r) => r.provider === TRON_USDT_PROVIDER)
+            ? ' The "tron_usdt" route pays USDT from your Tron USDT balance: quote it with pay_from "tron_usdt" and a usd amount. Its only fee is the GasFree network fee, in USDT.'
+            : ""),
       };
     });
   }
@@ -356,13 +370,26 @@ export class PaymentService {
         btc_usd_rate: rate,
         total_usd: rate === null ? null : round2(satsToUsd(bal.sats, rate) + bal.stableUsd),
         total_sats_equivalent: rate === null ? bal.sats : bal.sats + usdToSats(bal.stableUsd, rate),
+        // A separate balance, spent only by pay_from "tron_usdt"; not in the totals above.
+        ...(bal.tronUsdt !== undefined ? { tron_usdt: bal.tronUsdt } : {}),
       };
     });
   }
 
-  async fund(method: "lightning" | "onchain" | "spark", amountSats?: number, amountUsd?: number) {
+  async fund(method: "lightning" | "onchain" | "spark" | "tron_usdt", amountSats?: number, amountUsd?: number) {
     return this.operation(async () => {
       const wallet = await this.deps.wallet();
+      if (method === "tron_usdt") {
+        if (amountSats !== undefined || amountUsd !== undefined) throw new UserError("A Tron USDT deposit address takes no amount.");
+        const req = await wallet.receive("tron_usdt");
+        return {
+          method,
+          payment_request: req.paymentRequest,
+          instructions:
+            "Send USDT on Tron (TRC-20) to this address. Only USDT on Tron: other tokens or networks sent here are lost. " +
+            "It's spendable with pay_from \"tron_usdt\" once confirmed. The first payment from it also pays a one-time GasFree activation fee.",
+        };
+      }
       let sats = amountSats;
       if (amountUsd !== undefined) sats = usdToSats(amountUsd, await this.btcUsdRate(wallet));
       // An invoice for 0 sats would read as "any amount".
@@ -522,12 +549,17 @@ export class PaymentService {
       if (dest.minSats !== undefined && amountSats < dest.minSats) throw new UserError(`The recipient accepts at least ${fmtSats(dest.minSats)}.`);
       if (dest.maxSats !== undefined && amountSats > dest.maxSats) throw new UserError(`The recipient accepts at most ${fmtSats(dest.maxSats)}.`);
 
+      const fromTron = input.pay_from === "tron_usdt";
+      if (fromTron) {
+        if (dest.type !== "crosschain_address" || dest.family !== "tron") throw new UserError("pay_from tron_usdt pays Tron addresses only.");
+        if (input.currency !== "usd" || amountUsd === null) throw new UserError("Paying from the Tron USDT balance takes a dollar amount: set currency to usd (1 USDT = $1).");
+      }
       let target: PayoutTarget | undefined;
       if (dest.type === "crosschain_address") {
-        const chain = input.chain ?? payee?.payout_chain ?? undefined;
-        const asset = input.asset ?? payee?.payout_asset ?? undefined;
+        const chain = input.chain ?? payee?.payout_chain ?? (fromTron ? "tron" : undefined);
+        const asset = input.asset ?? payee?.payout_asset ?? (fromTron ? "USDT" : undefined);
         if (!chain || !asset) throw new UserError("Paying a stablecoin address needs `chain` and `asset` (e.g. base + USDC). See list_payout_routes.");
-        target = { chain, asset };
+        target = fromTron ? { chain, asset, provider: TRON_USDT_PROVIDER, amountOut: amountUsd! } : { chain, asset };
       }
       const prepared = await wallet.prepareSend(dest, amountSats, memo, target);
       // Without an estimate there is no floor to hold the payout to at send time (audit M12).
@@ -692,16 +724,23 @@ export class PaymentService {
       "------------------------",
       `Payment ID : ${p.id}`,
       `Paid to    : ${name ? `${name} <${q.destination}>` : q.destination}`,
-      `Amount     : ${fmtSats(q.amount_sats)}${q.amount_usd !== null ? ` (${fmtUsd(q.amount_usd)}${q.btc_usd_rate ? ` @ ${fmtUsd(q.btc_usd_rate)}/BTC` : ""})` : ""}`,
-      `Network fee: ${fmtSats(fee)}`,
-      `Total      : ${fmtSats(q.amount_sats + fee)}`,
+      ...(isTronSource(q)
+        ? [
+            `Amount     : ${q.payout_estimated_out} USDT from the Tron USDT balance (counted as ${fmtSats(q.amount_sats)} toward limits)`,
+            `Network fee: ${q.payout_service_fee} USDT (GasFree)`,
+          ]
+        : [
+            `Amount     : ${fmtSats(q.amount_sats)}${q.amount_usd !== null ? ` (${fmtUsd(q.amount_usd)}${q.btc_usd_rate ? ` @ ${fmtUsd(q.btc_usd_rate)}/BTC` : ""})` : ""}`,
+            `Network fee: ${fmtSats(fee)}`,
+            `Total      : ${fmtSats(q.amount_sats + fee)}`,
+          ]),
       ...(q.memo ? [`Memo       : ${q.memo}`] : []),
       `Sent at    : ${p.sent_at ? iso(p.sent_at) : "unknown"}`,
       `Approved by: ${p.approval === "auto" ? "policy (saved payee under auto-approve threshold)" : `human (${p.approval})`}`,
       ...(q.payout_chain
         ? [
             `Delivered  : ${p.payout_delivered ?? q.payout_estimated_out} ${q.payout_asset} on ${q.payout_chain}${p.payout_delivered === null ? " (estimated)" : ""}`,
-            `Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee)`,
+            ...(isTronSource(q) ? [] : [`Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee)`]),
             ...(p.payout_tx_hash ? [`Chain tx   : ${p.payout_tx_hash}`] : []),
           ]
         : []),
@@ -945,9 +984,13 @@ export class PaymentService {
       try {
         const wallet = await this.deps.wallet();
         const dest = await wallet.parseDestination(quote.destination);
-        const target = quote.payout_chain && quote.payout_asset ? { chain: quote.payout_chain, asset: quote.payout_asset } : undefined;
-        const prepared = await wallet.prepareSend(dest, quote.amount_sats, quote.memo ?? undefined, target);
+        const tronSource = isTronSource(quote);
+        const target = quote.payout_chain && quote.payout_asset
+          ? { chain: quote.payout_chain, asset: quote.payout_asset, ...(tronSource ? { provider: TRON_USDT_PROVIDER, amountOut: quote.payout_estimated_out ?? undefined } : {}) }
+          : undefined;
+        let prepared = await wallet.prepareSend(dest, quote.amount_sats, quote.memo ?? undefined, target);
         if (!!prepared.payout !== !!quote.payout_chain) return fail("the payout route changed since the quote; quote again");
+        if (tronSource !== (prepared.payout?.provider === TRON_USDT_PROVIDER)) return fail("the payout route changed since the quote; quote again");
         if (prepared.payout) {
           if (prepared.payout.chain !== quote.payout_chain || prepared.payout.asset !== quote.payout_asset) return fail("the payout route changed since the quote; quote again");
           // Fail closed: no estimate, no floor, no payout (audit M12).
@@ -958,14 +1001,23 @@ export class PaymentService {
           }
         }
         if (prepared.amountSats !== quote.amount_sats) return fail(`amount changed from ${fmtSats(quote.amount_sats)} to ${fmtSats(prepared.amountSats)}; quote again`);
-        if (prepared.feeSats > maxFee(quote.fee_sats)) {
-          return fail(`network fee rose from ${fmtSats(quote.fee_sats)} to ${fmtSats(prepared.feeSats)}, above the approved ${fmtSats(maxFee(quote.fee_sats))}; quote again`);
+        if (tronSource) {
+          // The fee is in USDT: hold it to the USDT fee the human approved, not to a sats value that moves with BTC.
+          if (!(prepared.payout!.serviceFee <= (quote.payout_service_fee ?? -1))) {
+            return fail(`the Tron network fee rose from ${quote.payout_service_fee} to ${prepared.payout!.serviceFee} USDT; quote again`);
+          }
+          // Spending is counted at the quote's sats value, as approved. The USDT balance was checked in prepareSend.
+          prepared = { ...prepared, feeSats: quote.fee_sats };
+        } else {
+          if (prepared.feeSats > maxFee(quote.fee_sats)) {
+            return fail(`network fee rose from ${fmtSats(quote.fee_sats)} to ${fmtSats(prepared.feeSats)}, above the approved ${fmtSats(maxFee(quote.fee_sats))}; quote again`);
+          }
+          const bal = await wallet.getBalance();
+          const rate = bal.stableBalanceActive ? await this.btcUsdRate(wallet) : 0;
+          const available = bal.sats + (bal.stableBalanceActive ? usdToSats(bal.stableUsd, rate) : 0);
+          const need = prepared.amountSats + prepared.feeSats;
+          if (need > available) return fail(`insufficient balance: need ${fmtSats(need)}, have ${fmtSats(available)}. Top up with fund_wallet.`);
         }
-        const bal = await wallet.getBalance();
-        const rate = bal.stableBalanceActive ? await this.btcUsdRate(wallet) : 0;
-        const available = bal.sats + (bal.stableBalanceActive ? usdToSats(bal.stableUsd, rate) : 0);
-        const need = prepared.amountSats + prepared.feeSats;
-        if (need > available) return fail(`insufficient balance: need ${fmtSats(need)}, have ${fmtSats(available)}. Top up with fund_wallet.`);
 
         // No await between this check, reserving the actual fee, and invoking
         // send. Concurrent payments see the reservation; a policy change during
@@ -1064,6 +1116,16 @@ export class PaymentService {
 
   /** A payment's fields, each in its own row. Agent-written values (payee name, memo) only ever fill a value. */
   private paymentRows(q: QuoteRow, payeeName?: string): PromptRow[] {
+    if (isTronSource(q)) {
+      return [
+        { label: "Amount", value: `${q.payout_estimated_out} USDT from your Tron USDT balance` },
+        { label: "To", value: payeeName ? `${payeeName} (saved payee)` : "Not a saved payee" },
+        { label: "Address", value: `${q.destination} (Tron)` },
+        { label: "Network fee", value: `${q.payout_service_fee} USDT (GasFree, at most this)` },
+        { label: "Counts toward limits", value: `≈ ${fmtSats(q.amount_sats + q.fee_sats)}` },
+        ...(q.memo ? [{ label: "Memo", value: q.memo }] : []),
+      ];
+    }
     const usd = q.amount_usd !== null ? ` (≈ ${fmtUsd(q.amount_usd)})` : "";
     return [
       { label: "Amount", value: `${fmtSats(q.amount_sats)}${usd}` },
@@ -1120,7 +1182,8 @@ export class PaymentService {
       estimated_out: q.payout_estimated_out,
       service_fee: q.payout_service_fee,
       service_fee_asset: q.payout_fee_asset,
-      partner_fee_pct: this.deps.partnerFeePct ?? 0.5,
+      partner_fee_pct: isTronSource(q) ? 0 : this.deps.partnerFeePct ?? 0.5,
+      paid_from: isTronSource(q) ? "tron_usdt" : "sats",
       ...(p ? { status: p.payout_status, delivered: p.payout_delivered, chain_tx: p.payout_tx_hash } : {}),
     };
   }
@@ -1212,4 +1275,9 @@ function payoutStatus(payout?: PayoutUpdate): PaymentStatus {
     default:
       return "pending";
   }
+}
+
+/** Paid from the Tron USDT balance rather than converted from sats. */
+function isTronSource(q: QuoteRow): boolean {
+  return q.payout_provider === TRON_USDT_PROVIDER;
 }

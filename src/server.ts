@@ -167,13 +167,13 @@ export function createServer(rt: Runtime): McpServer {
     { readOnlyHint: true },
   );
 
-  tool("get_balance", "Wallet balance in sats and Bitcoin USD, with the BTC/USD rate and the total in both units.", {}, () => s.balance(), { readOnlyHint: true });
+  tool("get_balance", "Wallet balance in sats and Bitcoin USD, with the BTC/USD rate and the total in both units, plus the separate Tron USDT balance when enabled.", {}, () => s.balance(), { readOnlyHint: true });
 
   tool(
     "fund_wallet",
     "Get a Lightning invoice, Bitcoin address or Spark address the human can pay to top up the wallet. Lightning is mainnet only.",
     {
-      method: z.enum(["lightning", "onchain", "spark"]).default("lightning"),
+      method: z.enum(["lightning", "onchain", "spark", "tron_usdt"]).default("lightning").describe("tron_usdt: a Tron address to deposit USDT (TRC-20) into the Tron USDT balance, when enabled"),
       amount_sats: z.number().int().positive().optional().describe("Invoice amount in sats (Lightning only)"),
       amount_usd: z.number().positive().optional().describe("Invoice amount in USD, converted at the live rate (Lightning only)"),
     },
@@ -238,6 +238,7 @@ export function createServer(rt: Runtime): McpServer {
       amount: z.number().positive().optional().describe("Amount in `currency`. Optional for invoices that include an amount"),
       currency,
       memo: z.string().max(140).optional().describe("Note for the receipt; sent as the LNURL comment when supported"),
+      pay_from: z.enum(["sats", "tron_usdt"]).optional().describe('Tron addresses only: "tron_usdt" pays USDT from the Tron USDT balance (needs currency usd). Default: the sats balance'),
     },
     (a) => s.quote(a),
   );

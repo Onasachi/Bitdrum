@@ -14,6 +14,13 @@ export type ChainFamily = "evm" | "solana" | "tron";
 export interface PayoutTarget {
   chain: string;
   asset: string;
+  /**
+   * Set to pay from a specific route's own balance, e.g. TRON_USDT_PROVIDER
+   * for the Tron USDT balance. Unset: the default route, funded from sats.
+   */
+  provider?: string;
+  /** Exact amount the recipient gets, in the asset, for routes that pay a set amount. */
+  amountOut?: number;
 }
 
 export interface PayoutRoute extends PayoutTarget {
@@ -69,6 +76,8 @@ export interface Balance {
   stableUsd: number;
   stableBalanceActive: boolean;
   stableBalanceSupported: boolean;
+  /** Spendable USDT on Tron (GasFree), when that balance is enabled. Null: enabled but couldn't be read. */
+  tronUsdt?: number | null;
 }
 
 export interface PreparedSend {
@@ -116,7 +125,7 @@ export interface WalletPaymentUpdate {
   payout?: PayoutUpdate;
 }
 
-export type FundingMethod = "lightning" | "onchain" | "spark";
+export type FundingMethod = "lightning" | "onchain" | "spark" | "tron_usdt";
 
 /** An on-chain deposit the wallet hasn't claimed into its balance yet. */
 export interface PendingDeposit {

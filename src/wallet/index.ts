@@ -8,6 +8,32 @@ import type { WalletProvider, WalletSeed } from "./types.js";
  * Backends are imported lazily so one backend's SDK never loads for another.
  */
 export async function createWallet(config: AppConfig, seed: WalletSeed | undefined, log?: (msg: string) => void): Promise<WalletProvider> {
+  const base = await createBaseWallet(config, seed, log);
+  if (!config.tronUsdt || !seed) return base;
+  if (seed.type !== "mnemonic" || seed.passphrase) {
+    log?.("Tron USDT balance not available for this wallet: it needs a plain BIP39 mnemonic seed.");
+    return base;
+  }
+  try {
+    const { TronUsdt } = await import("./tron.js");
+    const { WithTronUsdt } = await import("./with-tron.js");
+    const tron = await TronUsdt.connect({
+      network: config.network,
+      mnemonic: seed.mnemonic,
+      credentials: config.tronUsdt,
+      tronGridKey: config.tronUsdt.tronGridKey,
+      dataDir: config.dataDir,
+      log,
+    });
+    return new WithTronUsdt(base, tron);
+  } catch (err) {
+    // The sats wallet must still open when GasFree or TronGrid is unreachable.
+    log?.(`Tron USDT balance unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    return base;
+  }
+}
+
+async function createBaseWallet(config: AppConfig, seed: WalletSeed | undefined, log?: (msg: string) => void): Promise<WalletProvider> {
   switch (config.walletBackend) {
     case "fake": {
       const { FakeWallet } = await import("./fake.js");

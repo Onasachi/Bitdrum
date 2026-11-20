@@ -288,6 +288,8 @@ export class WdkWallet implements WalletProvider {
         const req = await this.account.createLightningInvoice({ amountSats: amountSats ?? 0, memo: description });
         return { method, paymentRequest: req.invoice.encodedInvoice, feeSats: 0 };
       }
+      case "tron_usdt":
+        throw new UserError("The Tron USDT balance isn't enabled on this server.");
       case "onchain":
         // See listDeposits: an on-chain deposit couldn't be claimed from here yet.
         throw new UserError("On-chain funding isn't supported on the WDK backend yet. Fund over Spark (method \"spark\") instead.");
