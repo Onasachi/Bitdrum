@@ -155,6 +155,32 @@ try {
   await wallet.approve({ title: "Raise spending limits?", action: "Approve with passkey" });
   check(JSON.stringify(meta().publicKeys) === JSON.stringify([realKey]), "the second approval narrowed it to the real key");
 
+  // Native derivation (WDK wallets): plain WebAuthn on the same page, no Breez module involved.
+  const nativeDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-e2e-native-"));
+  await wallet.close();
+  wallet = new PasskeyKeys({ dataDir: nativeDir, openBrowser: false, derivation: "native" });
+  await wallet.bridge.start();
+  await page("Page.navigate", { url: wallet.bridge.url });
+  presses.length = 0;
+  const nativeSeed = await wallet.register();
+  const nativeMeta = JSON.parse(fs.readFileSync(path.join(nativeDir, "passkey.json"), "utf8"));
+  check(nativeSeed.type === "mnemonic" && nativeSeed.mnemonic.split(" ").length === 24 && nativeMeta.derivation === "native", `native registration made a 24-word wallet (${presses.join(" → ")})`);
+  const nativeCreds = (await page("WebAuthn.getCredentials", { authenticatorId })).credentials;
+  const nativeKey = crypto
+    .createPublicKey(crypto.createPrivateKey({ key: Buffer.from(nativeCreds.at(-1).privateKey, "base64"), format: "der", type: "pkcs8" }))
+    .export({ format: "der", type: "spki" })
+    .toString("base64");
+  check(nativeMeta.publicKeys?.includes(nativeKey), "and recorded the passkey's public key");
+  await wallet.close();
+  wallet = new PasskeyKeys({ dataDir: nativeDir, openBrowser: false });
+  await wallet.bridge.start();
+  await page("Page.navigate", { url: wallet.bridge.url });
+  presses.length = 0;
+  check(JSON.stringify(await wallet.unlock()) === JSON.stringify(nativeSeed), `native unlock re-derived the same wallet in one ceremony (${presses.join(" → ")})`);
+  await wallet.approve({ title: "Approve payment", rows: [{ label: "Amount", value: "2,000 sats" }], action: "Approve with passkey", tone: "pay" });
+  check(true, "a native wallet's approval verified (PRF approval key + signature)");
+  fs.rmSync(nativeDir, { recursive: true, force: true });
+
   // Mnemonic wallets: the same page asks for the passphrase instead of a passkey.
   const phraseDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-e2e-phrase-"));
   const words = createSeed(phraseDir, "correct horse battery staple");

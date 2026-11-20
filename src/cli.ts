@@ -9,7 +9,7 @@ import { serveHttp, trustedProxyIps } from "./http.js";
 import { installEgressGuard } from "./net.js";
 import { createRuntime, log } from "./runtime.js";
 import { createServer } from "./server.js";
-import { createWallet, needsKeys } from "./wallet/index.js";
+import { createWallet, needsKeys, passkeyDerivation } from "./wallet/index.js";
 import { createSeed, hasSeed, importSeed } from "./wallet/seed.js";
 
 const HELP = `bitdrum-mcp: self-custodial Lightning payments for AI agents
@@ -169,7 +169,7 @@ async function setup(config: AppConfig, args: string[]): Promise<void> {
       out(`A wallet already exists in ${config.dataDir}. Nothing to do.`);
       return printClientConfig(config, out);
     }
-    const keys = new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, log });
+    const keys = new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, derivation: passkeyDerivation(config), log });
     await keys.bridge.start();
     out("Opening your browser to create a passkey for this wallet.");
     out(`If it doesn't open, visit: ${keys.bridge.url}`);

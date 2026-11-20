@@ -2,7 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { PasskeyClient } from "@breeztech/breez-sdk-spark";
-import type { CreatePasskeyOutput, DeriveSeedOptions, DeriveSeedsResult, PrfProvider, Seed } from "breez-types";
+import { entropyToMnemonic } from "@scure/bip39";
+import { wordlist } from "@scure/bip39/wordlists/english.js";
+import type { CreatePasskeyOutput, DeriveSeedOptions, DeriveSeedsResult, PrfProvider } from "breez-types";
 import { UserError, errorMessage } from "../errors.js";
 import type { WalletSeed } from "../wallet/types.js";
 import { PasskeyBridge, type Prompt } from "./bridge.js";
@@ -12,7 +14,26 @@ const META_FILE = "passkey.json";
 /** PRF salt for payment approvals. Distinct from the SDK's wallet-derivation salts. */
 // Predates the Bitdrum rename. Never change it: enrolled approval keys are derived from it.
 const APPROVAL_SALT = "lightpay/payment-approval/v1";
+/**
+ * PRF salt Bitdrum-native wallets derive their key from. Never change it: it
+ * is the wallet. The PRF output is used directly as BIP39 entropy, so the
+ * wallet is also 24 ordinary words any BIP39 wallet can restore.
+ */
+export const WALLET_SALT = "bitdrum/passkey-wallet/v1";
 export const DEFAULT_LABEL = "Bitdrum";
+
+/**
+ * How a passkey becomes a wallet key. `breez`: Breez's PasskeyClient (every
+ * wallet created before this option existed). `native`: Bitdrum's own, one
+ * PRF evaluation of WALLET_SALT, independent of any wallet SDK.
+ */
+export type PasskeyDerivation = "breez" | "native";
+
+/** The wallet a native passkey derives: the 32-byte PRF output as BIP39 entropy, 24 words. */
+export function passkeyMnemonic(walletPrf: Uint8Array): string {
+  if (walletPrf.length !== 32) throw new Error("A passkey wallet key must be 32 bytes.");
+  return entropyToMnemonic(walletPrf, wordlist);
+}
 const DEFAULT_PROMPT: Prompt = { title: "Unlock your Bitdrum wallet", action: "Continue with passkey" };
 
 interface PasskeyMeta {
@@ -38,6 +59,8 @@ interface PasskeyMeta {
   publicKeys?: string[];
   /** COSE algorithm of `publicKeys` (-7 ES256, -8 EdDSA, -257 RS256). */
   publicKeyAlg?: number;
+  /** Missing on every wallet from before native derivation: those are `breez`. */
+  derivation?: PasskeyDerivation;
   createdAt: string;
 }
 
@@ -129,15 +152,31 @@ class BridgePrfProvider implements PrfProvider {
    * signature over `challenge`. `allow` limits it to known passkeys; empty
    * lets the human pick any passkey for this site.
    */
-  async assert(challenge: Uint8Array, allow: Uint8Array[]): Promise<Assertion> {
-    const res = decode(
-      await this.bridge.call("approve", [encode(challenge), encode(allow), APPROVAL_SALT], this.prompt, { group: this.group }),
-    ) as Partial<Assertion>;
+  async assert(challenge: Uint8Array, allow: Uint8Array[], walletSalt?: string): Promise<Assertion & { walletPrf?: Uint8Array }> {
+    const args = [encode(challenge), encode(allow), APPROVAL_SALT, ...(walletSalt ? [walletSalt] : [])];
+    const res = decode(await this.bridge.call("approve", args, this.prompt, { group: this.group })) as Partial<Assertion> & { walletPrf?: unknown };
     const bytes = (v: unknown) => v instanceof Uint8Array && v.length > 0;
     if (!bytes(res?.prf) || res.prf!.length !== 32 || ![res.credentialId, res.authenticatorData, res.clientDataJSON, res.signature].every(bytes)) {
       throw new UserError("The passkey page sent back a malformed answer. Nothing was approved.");
     }
-    return res as Assertion;
+    if (walletSalt && !(res.walletPrf instanceof Uint8Array && res.walletPrf.length === 32)) {
+      throw new UserError("The passkey page sent back a malformed answer. Nothing was unlocked.");
+    }
+    return res as Assertion & { walletPrf?: Uint8Array };
+  }
+
+  /** A plain WebAuthn registration (native derivation): the credential id and, when the browser reports it, the public key. */
+  async createNative(): Promise<{ credentialId: Uint8Array; spki?: string; alg?: number }> {
+    const res = decode(await this.bridge.call("createNative", [[]], this.prompt, { group: this.group })) as {
+      credentialId?: unknown;
+      publicKey?: Uint8Array;
+      publicKeyAlg?: number;
+    };
+    if (!(res?.credentialId instanceof Uint8Array) || res.credentialId.length === 0) {
+      throw new UserError("The passkey page sent back a malformed answer. Nothing was created.");
+    }
+    const spki = acceptablePublicKey(res.publicKey, res.publicKeyAlg);
+    return { credentialId: res.credentialId, ...(spki ? { spki, alg: res.publicKeyAlg! } : {}) };
   }
 
   // The page checks real PRF support during the ceremony; asking up front would need a browser round trip.
@@ -154,6 +193,8 @@ export interface PasskeyKeysOptions {
   log?: (msg: string) => void;
   /** Existing authenticated sign-in page, for securely migrating a legacy key. */
   bridge?: PasskeyBridge;
+  /** For new wallets (default `breez`). An existing wallet always unlocks the way it was created. */
+  derivation?: PasskeyDerivation;
 }
 
 /**
@@ -214,6 +255,7 @@ export class PasskeyKeys {
    */
   async register(client?: string, pinnedGroup?: string): Promise<WalletSeed> {
     if (fs.existsSync(this.metaPath)) throw new Error(`A passkey wallet already exists at ${this.metaPath}; refusing to overwrite it.`);
+    if (this.opts.derivation === "native") return this.registerNative(client, pinnedGroup);
     const group = pinnedGroup ?? crypto.randomUUID();
     try {
       const label = this.opts.label ?? DEFAULT_LABEL;
@@ -266,6 +308,7 @@ export class PasskeyKeys {
    */
   async unlock(pinnedGroup?: string): Promise<WalletSeed> {
     const meta = this.authority ?? this.readMeta();
+    if (meta.derivation === "native") return this.unlockNative(meta, pinnedGroup);
     const prompt = { title: "Unlock your Bitdrum wallet", detail: ["Your agent asked to use your payments wallet."], action: "Unlock with passkey" };
     const signIn = () => this.client.signIn({ label: meta.label, allowCredentials: [credentialBytes(meta)] });
     // Always prove the approval authority on the page that derived the seed.
@@ -291,6 +334,80 @@ export class PasskeyKeys {
       this.writeMeta(trusted);
       this.authority = trusted;
       return res.wallet.seed;
+    } finally {
+      if (!pinnedGroup) this.bridge.release(group);
+    }
+  }
+
+  /**
+   * Native registration: a plain WebAuthn passkey, then one assertion that
+   * evaluates both salts. The wallet key and the approval key come from the
+   * same signed ceremony, and no wallet SDK or service is involved.
+   */
+  private async registerNative(client?: string, pinnedGroup?: string): Promise<WalletSeed> {
+    const group = pinnedGroup ?? crypto.randomUUID();
+    try {
+      const label = this.opts.label ?? DEFAULT_LABEL;
+      const created = await this.provider.withPrompt(
+        {
+          title: "Create your Bitdrum wallet",
+          detail: [
+            "Your passkey becomes your wallet key. There is no seed phrase to write down.",
+            ...(client ? [`When it's ready, you go back to ${client}, which can then use this wallet.`] : []),
+          ],
+          action: "Create passkey",
+        },
+        () => this.provider.createNative(),
+        group,
+      );
+      const proof = await this.assertFor(created.credentialId, {
+        title: "Set up your wallet key",
+        detail: ["One more passkey check: it derives your wallet and enables payment approvals."],
+        action: "Continue with passkey",
+      }, group, WALLET_SALT);
+      const seed: WalletSeed = { type: "mnemonic", mnemonic: passkeyMnemonic(proof.answer.walletPrf!) };
+      const meta: PasskeyMeta = {
+        version: 1,
+        rpId: this.bridge.rpId,
+        label,
+        credentialId: Buffer.from(created.credentialId).toString("base64url"),
+        approvalKeyHash: sha256(proof.answer.prf).toString("hex"),
+        walletCheck: walletCheck(seed),
+        ...(created.spki ? { publicKeys: [created.spki], publicKeyAlg: created.alg } : {}),
+        derivation: "native",
+        createdAt: new Date().toISOString(),
+      };
+      Object.assign(meta, meta.publicKeys?.length ? checkApproval(meta, proof.answer, proof.expected) : enrollPublicKeys(meta, proof.answer, proof.expected));
+      fs.mkdirSync(this.opts.dataDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(this.metaPath, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
+      this.authority = meta;
+      return seed;
+    } finally {
+      if (!pinnedGroup) this.bridge.release(group);
+    }
+  }
+
+  /** Native unlock: one ceremony derives the wallet and proves the approval authority. */
+  private async unlockNative(meta: PasskeyMeta, pinnedGroup?: string): Promise<WalletSeed> {
+    if (!meta.walletCheck) throw new UserError("This wallet's record has no wallet commitment. Nothing was unlocked.");
+    const group = pinnedGroup ?? crypto.randomUUID();
+    try {
+      const proof = await this.assertFor(
+        credentialBytes(meta),
+        { title: "Unlock your Bitdrum wallet", detail: ["Your agent asked to use your payments wallet."], action: "Unlock with passkey" },
+        group,
+        WALLET_SALT,
+      );
+      const seed: WalletSeed = { type: "mnemonic", mnemonic: passkeyMnemonic(proof.answer.walletPrf!) };
+      if (!sameHex(walletCheck(seed), meta.walletCheck)) {
+        throw new UserError("Passkey unlock failed: the answer derived a different wallet than this one. Nothing was unlocked.");
+      }
+      // The wallet commitment just checked out in this same signed ceremony, so a missing key may be enrolled.
+      const update = meta.publicKeys?.length ? checkApproval(meta, proof.answer, proof.expected) : enrollPublicKeys(meta, proof.answer, proof.expected);
+      const trusted = { ...meta, ...update };
+      if (update) this.writeMeta(trusted);
+      this.authority = trusted;
+      return seed;
     } finally {
       if (!pinnedGroup) this.bridge.release(group);
     }
@@ -326,9 +443,9 @@ export class PasskeyKeys {
     }
   }
 
-  private async assertFor(credentialId: Uint8Array, prompt: Prompt, group?: string) {
+  private async assertFor(credentialId: Uint8Array, prompt: Prompt, group?: string, walletSalt?: string) {
     const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
-    const answer = await this.provider.withPrompt(prompt, () => this.provider.assert(challenge, [credentialId]), group);
+    const answer = await this.provider.withPrompt(prompt, () => this.provider.assert(challenge, [credentialId], walletSalt), group);
     return { answer, expected: { challenge, origin: this.bridge.origin, rpId: this.bridge.rpId } };
   }
 
@@ -347,7 +464,7 @@ function sha256(data: Uint8Array): Buffer {
 }
 
 /** Commitment to a derived wallet seed. The 12 words carry 128 bits of entropy, so the hash reveals nothing usable. */
-function walletCheck(seed: Seed): string {
+function walletCheck(seed: WalletSeed): string {
   const material =
     seed.type === "mnemonic" ? `mnemonic\n${seed.mnemonic}\n${seed.passphrase ?? ""}` : `entropy\n${Buffer.from(Array.from(seed as unknown as number[])).toString("hex")}`;
   return crypto.createHash("sha256").update(`bitdrum/wallet-check/v1\n${material}`).digest("hex");

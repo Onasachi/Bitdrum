@@ -1,4 +1,5 @@
 import type { AppConfig } from "../config.js";
+import type { PasskeyDerivation } from "../passkey/index.js";
 import type { WalletProvider, WalletSeed } from "./types.js";
 
 /**
@@ -23,6 +24,15 @@ export async function createWallet(config: AppConfig, seed: WalletSeed | undefin
       return WdkWallet.connect({ network: config.network, seed, log });
     }
   }
+}
+
+/**
+ * How a new passkey wallet derives its key. Breez wallets keep Breez's
+ * derivation (changing it would change existing users' wallets); WDK wallets
+ * use Bitdrum's own, so they need nothing from Breez.
+ */
+export function passkeyDerivation(config: AppConfig): PasskeyDerivation {
+  return config.walletBackend === "wdk" ? "native" : "breez";
 }
 
 /** Backends that hold real keys: they need a passkey or a passphrase to open. */

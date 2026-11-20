@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
-import { PasskeyKeys, checkApproval, identifyPasskey } from "../src/passkey/index.js";
+import { PasskeyKeys, WALLET_SALT, checkApproval, identifyPasskey, passkeyMnemonic } from "../src/passkey/index.js";
+import { validateMnemonic } from "@scure/bip39";
+import { wordlist } from "@scure/bip39/wordlists/english.js";
 import { PasskeyBridge } from "../src/passkey/bridge.js";
 import { createRuntime } from "../src/runtime.js";
 
@@ -40,7 +42,7 @@ interface Options {
 }
 
 /** An assertion as a browser returns it: authenticator data, client data, and the signature over both. */
-function assertion(bridge: PasskeyBridge, secret: string, challenge: Uint8Array, salt: string, opts: Options = {}) {
+function assertion(bridge: PasskeyBridge, secret: string, challenge: Uint8Array, salt: string, opts: Options = {}, walletSalt?: string) {
   const authenticatorData = Buffer.concat([crypto.createHash("sha256").update(bridge.rpId).digest(), Buffer.from([0x05, 0, 0, 0, 0])]);
   const clientData: Record<string, unknown> = { type: "webauthn.get", challenge: Buffer.from(challenge).toString("base64url"), origin: bridge.origin };
   opts.tamper?.({ authenticatorData, clientData });
@@ -48,6 +50,7 @@ function assertion(bridge: PasskeyBridge, secret: string, challenge: Uint8Array,
   const signed = Buffer.concat([authenticatorData, crypto.createHash("sha256").update(clientDataJSON).digest()]);
   return {
     prf: b64(prf(secret, salt)),
+    ...(walletSalt ? { walletPrf: b64(prf(secret, walletSalt)) } : {}),
     credentialId: b64(CREDENTIAL),
     authenticatorData: b64(authenticatorData),
     clientDataJSON: b64(clientDataJSON),
@@ -77,7 +80,9 @@ async function answer(bridge: PasskeyBridge, secret: string, check?: (job: Job) 
   check?.(job);
   let value: unknown;
   if (job.method === "approve") {
-    value = assertion(bridge, secret, unb64(job.args[0]), job.args[2] as string, opts);
+    value = assertion(bridge, secret, unb64(job.args[0]), job.args[2] as string, opts, job.args[3] as string | undefined);
+  } else if (job.method === "createNative") {
+    value = { credentialId: b64(CREDENTIAL), ...(opts.legacy ? {} : { publicKey: { $b64: spkiOf(secret, opts.kind) }, publicKeyAlg: -7 }) };
   } else {
     const salts = (job.method === "createPasskey" ? job.args[1] : job.args[0]) as string[];
     const seeds = salts.map((s) => b64(prf(secret, s)));
@@ -347,5 +352,72 @@ describe("hosted wallets", () => {
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe("native passkey derivation (no wallet SDK)", () => {
+  let dir: string;
+  let wallet: PasskeyKeys;
+
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-native-"));
+    wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false, derivation: "native" });
+    await wallet.bridge.start();
+  });
+
+  afterEach(async () => {
+    await wallet.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function register(opts: Options = {}) {
+    const methods: string[] = [];
+    const registering = wallet.register();
+    await answer(wallet.bridge, "human", (j) => methods.push(j.method), opts);
+    await answer(wallet.bridge, "human", (j) => { methods.push(j.method); expect(j.args[3]).toBe(WALLET_SALT); }, opts);
+    return { seed: await registering, methods };
+  }
+
+  it("derives a 24-word BIP39 wallet straight from the passkey's PRF", async () => {
+    const { seed, methods } = await register();
+    expect(methods).toEqual(["createNative", "approve"]);
+    expect(seed).toEqual({ type: "mnemonic", mnemonic: passkeyMnemonic(prf("human", WALLET_SALT)) });
+    const words = (seed as { mnemonic: string }).mnemonic;
+    expect(words.split(" ")).toHaveLength(24);
+    expect(validateMnemonic(words, wordlist)).toBe(true);
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, "passkey.json"), "utf8"));
+    expect(meta.derivation).toBe("native");
+    expect(meta.publicKeys).toEqual([spkiOf("human")]);
+  });
+
+  it("unlocks in one ceremony and refuses another authenticator's wallet", async () => {
+    const { seed } = await register();
+    await wallet.close();
+    wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false }); // the record, not the option, decides how it unlocks
+    await wallet.bridge.start();
+    const unlocking = wallet.unlock();
+    await answer(wallet.bridge, "human", (j) => expect([j.method, j.args[3]]).toEqual(["approve", WALLET_SALT]));
+    expect(await unlocking).toEqual(seed);
+
+    const forged = expect(wallet.unlock()).rejects.toThrow(/different wallet/);
+    await answer(wallet.bridge, "attacker");
+    await forged;
+  });
+
+  it("approves payments with the same approval key and signature checks", async () => {
+    await register();
+    const approving = wallet.approve({ title: "Approve payment", action: "Approve with passkey" });
+    await answer(wallet.bridge, "human", (j) => expect(j.args[3]).toBeUndefined());
+    await expect(approving).resolves.toBeUndefined();
+
+    const forged = expect(wallet.approve({ title: "Approve payment", action: "Approve" })).rejects.toThrow(/Passkey approval failed/);
+    await answer(wallet.bridge, "attacker");
+    await forged;
+  });
+
+  it("recovers the public key when the browser doesn't report it", async () => {
+    await register({ legacy: true });
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, "passkey.json"), "utf8"));
+    expect(meta.publicKeys).toContain(spkiOf("human"));
   });
 });

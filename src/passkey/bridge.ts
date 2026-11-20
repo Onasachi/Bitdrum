@@ -48,7 +48,7 @@ export interface Prompt {
  * `approve` runs an assertion over a challenge from Node and returns it signed, with the PRF output.
  * `passphrase` asks the human to type their wallet passphrase (mnemonic mode) and returns it.
  */
-export type BridgeMethod = "deriveSeeds" | "createPasskey" | "approve" | "passphrase" | "isSupported" | "show" | "redirect";
+export type BridgeMethod = "deriveSeeds" | "createPasskey" | "createNative" | "approve" | "passphrase" | "isSupported" | "show" | "redirect";
 
 interface Job {
   id: string;

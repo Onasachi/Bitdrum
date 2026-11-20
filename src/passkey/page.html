@@ -145,7 +145,11 @@
 
   // An approval: the same PRF evaluation the wallet's approval key came from, over a challenge from the
   // server that covers what is shown here, returned with the authenticator's signature.
-  async function approve(challenge, allow, salt) {
+  // `walletSalt`, when given, is evaluated as PRF "second" in the same ceremony: Bitdrum-native
+  // wallets derive their key from it, so one signed assertion both unlocks and proves approval authority.
+  async function approve(challenge, allow, salt, walletSalt) {
+    const evalSalts = { first: new TextEncoder().encode(salt) };
+    if (walletSalt) evalSalts.second = new TextEncoder().encode(walletSalt);
     let credential;
     try {
       credential = await navigator.credentials.get({
@@ -155,7 +159,7 @@
           allowCredentials: allow.map((id) => ({ type: "public-key", id })),
           userVerification: "required",
           hints: ["client-device"],
-          extensions: { prf: { eval: { first: new TextEncoder().encode(salt) } } },
+          extensions: { prf: { eval: evalSalts } },
         },
       });
     } catch (e) {
@@ -165,13 +169,46 @@
     if (!credential) throw new Error("No passkey answered");
     const prf = credential.getClientExtensionResults().prf;
     if (!prf || !prf.results || !prf.results.first) throw new Error("PRF not supported by authenticator");
+    if (walletSalt && !prf.results.second) throw new Error("PRF not supported by authenticator");
     const r = credential.response;
     return {
       prf: new Uint8Array(prf.results.first),
+      ...(walletSalt ? { walletPrf: new Uint8Array(prf.results.second) } : {}),
       credentialId: new Uint8Array(credential.rawId),
       authenticatorData: new Uint8Array(r.authenticatorData),
       clientDataJSON: new Uint8Array(r.clientDataJSON),
       signature: new Uint8Array(r.signature),
+    };
+  }
+
+  // A plain WebAuthn registration with PRF, for Bitdrum-native wallets: no wallet SDK in the loop.
+  async function createNative(exclude) {
+    let credential;
+    try {
+      credential = await navigator.credentials.create({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          rp: { id: CONFIG.rpId, name: CONFIG.rpName },
+          user: { id: crypto.getRandomValues(new Uint8Array(16)), name: CONFIG.userName, displayName: CONFIG.userName },
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -8 }, { type: "public-key", alg: -257 }],
+          authenticatorSelection: { residentKey: "required", userVerification: "required" },
+          excludeCredentials: exclude.map((id) => ({ type: "public-key", id })),
+          hints: ["client-device"],
+          extensions: { prf: {} },
+        },
+      });
+    } catch (e) {
+      if (e && e.name === "NotAllowedError") throw Object.assign(new Error("Declined or timed out"), { name: "PasskeyUserCancelledError" });
+      throw e;
+    }
+    if (!credential) throw new Error("No passkey was created");
+    const prf = credential.getClientExtensionResults().prf;
+    if (!prf || !prf.enabled) throw new Error("PRF not supported by authenticator");
+    const r = credential.response;
+    const key = typeof r.getPublicKey === "function" ? r.getPublicKey() : null;
+    return {
+      credentialId: new Uint8Array(credential.rawId),
+      ...(key ? { publicKey: new Uint8Array(key), publicKeyAlg: r.getPublicKeyAlgorithm() } : {}),
     };
   }
 
@@ -180,7 +217,8 @@
     if (job.method === "isSupported") return provider.isSupported();
     if (job.method === "deriveSeeds") return provider.deriveSeeds(args[0], args[1] ?? {});
     if (job.method === "createPasskey") return createPasskey(args[0] ?? [], args[1] ?? []);
-    if (job.method === "approve") return approve(args[0], args[1] ?? [], args[2]);
+    if (job.method === "approve") return approve(args[0], args[1] ?? [], args[2], args[3]);
+    if (job.method === "createNative") return createNative(args[0] ?? []);
     throw new Error(`unknown method ${job.method}`);
   }
 

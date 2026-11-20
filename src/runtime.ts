@@ -7,7 +7,7 @@ import { Store } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import { PasskeyKeys } from "./passkey/index.js";
 import { PaymentService } from "./payments.js";
-import { createWallet, needsKeys } from "./wallet/index.js";
+import { createWallet, needsKeys, passkeyDerivation } from "./wallet/index.js";
 import { PassphraseKeys } from "./wallet/passphrase.js";
 import { hasSeed } from "./wallet/seed.js";
 import type { WalletProvider, WalletSeed } from "./wallet/types.js";
@@ -164,7 +164,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
 
   const usePasskey = needsKeys(config) && config.keyMode === "passkey";
   const passkeys = usePasskey
-    ? new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, origin: opts.origin, openBrowser: opts.openBrowser ?? !remote, log })
+    ? new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, derivation: passkeyDerivation(config), origin: opts.origin, openBrowser: opts.openBrowser ?? !remote, log })
     : undefined;
   if (passkeys && !remote) {
     if (!passkeys.registered) throw new Error(`No passkey wallet in ${config.dataDir}. Run \`bitdrum-mcp setup\` first.`);
