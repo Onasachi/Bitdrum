@@ -4,7 +4,7 @@ import { mnemonicToSeedSync } from "@scure/bip39";
 import { Interface, Transaction, formatUnits, getAddress, parseUnits } from "ethers";
 import { UserError, errorMessage } from "../errors.js";
 import { CIP64_TYPE, cip64Unsigned, parseCip64, signCip64, type Cip64Tx } from "./celo-tx.js";
-import { EVM_CHAINS, OP_GAS_PRICE_ORACLE, type EvmChain } from "./evm-chains.js";
+import { EVM_CHAINS, OP_GAS_PRICE_ORACLE, withVariants, type EvmChain } from "./evm-chains.js";
 import type { EvmUsdtChainBalance, FeeChoice, WalletSeed } from "./types.js";
 
 /**
@@ -31,7 +31,8 @@ const NONCE_TAKEN_GRACE_SECS = 120;
 const JOURNAL_DIR = "evm-usdt-sends";
 /** A pending transaction is rebroadcast at most this often while its status is polled. */
 const REBROADCAST_SECS = 30;
-const BALANCE_CONCURRENCY = 6;
+/** Each chain is its own host, so this only needs to keep one hung endpoint from holding up the rest. */
+const BALANCE_CONCURRENCY = 12;
 /** How long a balance read waits for all chains together: get_balance must not wait on the slowest public RPC. */
 const BALANCE_TIMEOUT_MS = 8_000;
 
@@ -354,18 +355,20 @@ export class EvmUsdt {
 
   /** Derives the EVM account from the wallet seed with WDK; touches no network. */
   static async connect(o: { seed: WalletSeed; chains: readonly string[]; rpc?: Record<string, string>; dataDir: string; log?: (m: string) => void }): Promise<EvmUsdt> {
-    const chains = o.chains.map((id) => {
+    const chains = withVariants(o.chains).map((id) => {
       const c = EVM_CHAINS[id];
       if (!c) throw new Error(`Unknown EVM chain "${id}".`);
-      return o.rpc?.[id] ? { ...c, rpc: o.rpc[id]! } : c;
+      const url = o.rpc?.[c.variantOf ?? id];
+      return url ? { ...c, rpc: url } : c;
     });
     const signer = await wdkSigner(o.seed);
     const clients = new Map<string, EvmRpc>();
     const rpc = (c: EvmChain) => {
-      if (!clients.has(c.id)) clients.set(c.id, jsonRpc(c.rpc));
-      return clients.get(c.id)!;
+      if (!clients.has(c.rpc)) clients.set(c.rpc, jsonRpc(c.rpc));
+      return clients.get(c.rpc)!;
     };
-    o.log?.(`EVM USDT (WDK) ready on ${chains.length} chain${chains.length === 1 ? "" : "s"}`);
+    const networks = chains.filter((c) => !c.variantOf).length;
+    o.log?.(`EVM USDT (WDK) ready on ${networks} chain${networks === 1 ? "" : "s"}`);
     return new EvmUsdt({ signer, chains, rpc, dataDir: o.dataDir });
   }
 
@@ -387,32 +390,55 @@ export class EvmUsdt {
       }, BALANCE_TIMEOUT_MS);
     });
     deadline.catch(() => {}); // Nothing may be racing it when it fires.
-    const one = async (c: EvmChain): Promise<EvmChainBalance> => {
+    const one = async (c: EvmChain, readGas: boolean): Promise<EvmChainBalance> => {
       const rpc = this.rpcFor(c);
-      const flag = c.gasIsUsdt ? { gasFromUsdt: true } : c.feeCurrency ? { gasOrUsdt: true } : {};
+      const flag = { ...(c.gasIsUsdt ? { gasFromUsdt: true } : c.feeCurrency ? { gasOrUsdt: true } : {}), ...(c.variantOf ? { variantOf: c.variantOf } : {}) };
+      const gasToo = readGas && !c.gasIsUsdt;
       try {
         if (expired) throw new Error("timeout");
-        const [usdt, gas] = await Promise.race([Promise.all([rpc.tokenBalance(c.usdt, this.address), c.gasIsUsdt ? Promise.resolve(0n) : rpc.balance(this.address)]), deadline]);
-        return { chain: c.id, name: c.name, usdt: unitsToNumber(usdt, c.decimals), gas: c.gasIsUsdt ? null : unitsToNumber(gas, GAS_DECIMALS), gasAsset: c.gas, ...flag };
+        const [usdt, gas] = await Promise.race([Promise.all([rpc.tokenBalance(c.usdt, this.address), gasToo ? rpc.balance(this.address) : Promise.resolve(0n)]), deadline]);
+        return { chain: c.id, name: c.name, usdt: unitsToNumber(usdt, c.decimals), gas: gasToo ? unitsToNumber(gas, GAS_DECIMALS) : null, gasAsset: c.gas, ...flag };
       } catch {
         return { chain: c.id, name: c.name, usdt: null, gas: null, gasAsset: c.gas, ...flag };
       }
     };
-    // A pool, not fixed batches: one slow chain holds up only its own slot.
-    const out = new Array<EvmChainBalance>(this.chains.length);
+    // A network's second USDT contract is read together with it: it takes no slot of its own, so it can't crowd out another chain.
+    const networks = this.chains.filter((c) => !c.variantOf || !this.chains.some((x) => x.id === c.variantOf));
+    const rows = new Array<EvmChainBalance[]>(networks.length);
     let next = 0;
+    // A pool, not fixed batches: one slow chain holds up only its own slot.
     const worker = async () => {
-      while (next < this.chains.length) {
+      while (next < networks.length) {
         const i = next++;
-        out[i] = await one(this.chains[i]!);
+        const c = networks[i]!;
+        const seconds = this.chains.filter((x) => x.variantOf === c.id);
+        rows[i] = await Promise.all([one(c, !c.variantOf), ...seconds.map((v) => one(v, false))]);
       }
     };
     try {
-      await Promise.all(Array.from({ length: Math.min(BALANCE_CONCURRENCY, this.chains.length) }, worker));
+      await Promise.all(Array.from({ length: Math.min(BALANCE_CONCURRENCY, networks.length) }, worker));
     } finally {
       clearTimeout(timer);
     }
-    return out;
+    return rows.flat();
+  }
+
+  /** The bridged USDT contracts this wallet holds a balance in, within the balance deadline. Offered as routes only then. */
+  async heldVariants(): Promise<EvmChain[]> {
+    const variants = this.chains.filter((c) => c.variantOf);
+    if (variants.length === 0) return [];
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), BALANCE_TIMEOUT_MS);
+    });
+    try {
+      const held = await Promise.all(
+        variants.map((c) => Promise.race([this.rpcFor(c).tokenBalance(c.usdt, this.address).catch(() => null), deadline]).then((units) => (units !== null && units > 0n ? c : null))),
+      );
+      return held.filter((c): c is EvmChain => c !== null);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
@@ -433,7 +459,11 @@ export class EvmUsdt {
     const rpc = this.rpcFor(c);
     const [usdt, native] = await Promise.all([rpc.tokenBalance(c.usdt, this.address), rpc.balance(this.address)]);
     if (usdt < units) {
-      throw new UserError(`Not enough USDT on ${c.name}: need ${unitsToNumber(units, c.decimals)}, have ${unitsToNumber(usdt, c.decimals)}. Top up with fund_wallet method evm_usdt.`);
+      // Exchanges may have sent the network's other USDT: say where it is rather than "you have nothing".
+      const other = this.chains.find((x) => x.variantOf === c.id);
+      const held = other ? await this.rpcFor(other).tokenBalance(other.usdt, this.address).catch(() => 0n) : 0n;
+      const hint = other && held > 0n ? ` This wallet holds ${unitsToNumber(held, other.decimals)} of ${c.name}'s bridged USDT: quote with chain "${other.id}" to pay from it.` : " Top up with fund_wallet method evm_usdt.";
+      throw new UserError(`Not enough USDT on ${c.name}: need ${unitsToNumber(units, c.decimals)}, have ${unitsToNumber(usdt, c.decimals)}.${hint}`);
     }
     const data = ERC20.encodeFunctionData("transfer", [to, units]);
     const quoted = ({ gasNeed: _, ...p }: EvmPrice, feeCurrency?: string): EvmQuote => ({

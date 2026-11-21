@@ -380,6 +380,7 @@ export class PaymentService {
         btc_usd_rate: rate,
         total_usd: rate === null ? null : round2(satsToUsd(bal.sats, rate) + bal.stableUsd),
         total_sats_equivalent: rate === null ? bal.sats : bal.sats + usdToSats(bal.stableUsd, rate),
+        ...(bal.syncing ? { still_syncing: "This wallet is still reading its balance from the network, so these amounts may be too low. Check again in a minute." } : {}),
         // Separate balances, spent only by pay_from "tron_usdt" / "evm_usdt"; not in the totals above.
         ...(bal.tronUsdt !== undefined ? { tron_usdt: bal.tronUsdt } : {}),
         ...(bal.evmUsdt !== undefined ? { evm_usdt: evmBalanceView(bal.evmUsdt) } : {}),
@@ -403,7 +404,8 @@ export class PaymentService {
             "Send USDT to this address on any of the listed chains; each chain keeps its own balance. " +
             "Also send a little of that chain's gas coin (e.g. ETH on Arbitrum, POL on Polygon, XPL on Plasma) to the same address: it pays the network fee. " +
             (usdtGas.length ? `No gas coin needed on ${usdtGas.join(" and ")}: fees there can come out of the USDT. ` : "") +
-            "Only USDT on the listed chains shows here. The same key controls this address on every EVM chain.",
+            "Only send USDT on the listed chains. An exchange's older \"bridged\" USDT on those chains also shows up, and can be paid out. " +
+            "Anything else sent here (another token, or a network not listed, like Base) isn't shown or spendable in Bitdrum, but isn't lost: this is a standard address, and the human can reach it by restoring their recovery phrase in a wallet like MetaMask.",
         };
       }
       if (method === "tron_usdt") {
@@ -1378,8 +1380,12 @@ function evmBalanceView(b: Balance["evmUsdt"]) {
   return {
     address: b.address,
     total_usdt: Math.round(total * 1e6) / 1e6,
-    chains: held.map((c) => ({ chain: c.chain, usdt: c.usdt, gas: c.gasFromUsdt ? `paid from ${c.gasAsset}` : c.gas, gas_coin: c.gasAsset, ...(c.gasOrUsdt ? { fee_also_payable_in: "USDT" } : {}) })),
+    chains: held.map((c) => {
+      // A bridged contract spends the gas coin its network's own row reports.
+      const gas = c.variantOf ? (b.chains.find((x) => x.chain === c.variantOf)?.gas ?? null) : c.gas;
+      return { chain: c.chain, usdt: c.usdt, gas: c.gasFromUsdt ? `paid from ${c.gasAsset}` : gas, gas_coin: c.gasAsset, ...(c.gasOrUsdt ? { fee_also_payable_in: "USDT" } : {}), ...(c.variantOf ? { kind: "bridged USDT" } : {}) };
+    }),
     unreachable: b.chains.filter((c) => c.usdt === null).map((c) => c.chain),
-    note: 'One address on every chain, each chain with its own balance. Chains not listed hold nothing, except any under unreachable, which didn\'t answer. Pay with pay_from "evm_usdt" and the chain.',
+    note: 'One address on every chain, each chain with its own balance. Chains not listed hold nothing, except any under unreachable, which didn\'t answer. Pay with pay_from "evm_usdt" and the chain. A chain ending in -bridged is that network\'s older USDT contract: pay from it under that name.',
   };
 }

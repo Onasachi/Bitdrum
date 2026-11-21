@@ -10,6 +10,11 @@
  * (Binance-Peg), with 18 decimals. Corn and Morph are left out: their RPCs
  * didn't answer, or their L1 fee can't be bounded the way the others' are.
  *
+ * Nine of these networks also carry an older bridged USDT, a separate token
+ * that exchanges may still send. Each is listed as `<chain>-bridged`, so the
+ * wallet can see it and pay it out. They were read on-chain the same way on
+ * 2026-11-21. Deposits are never directed to them.
+ *
  * Kept free of heavy imports: the payment service and config read it.
  */
 
@@ -42,6 +47,8 @@ export interface EvmChain {
   l1Fee?: boolean;
   /** Said to the human when the token isn't Tether's own. */
   note?: string;
+  /** Set on a second USDT contract: the chain id it shares a network with. */
+  variantOf?: string;
 }
 
 const chains: EvmChain[] = [
@@ -74,5 +81,36 @@ const chains: EvmChain[] = [
   { id: "xlayer", name: "X Layer", chainId: 196, rpc: "https://rpc.xlayer.tech", usdt: "0x779Ded0c9e1022225f8E0630b35a9b54bE713736", decimals: 6, gas: "OKB", gasPriceId: "okb", l1Fee: true },
 ];
 
-export const EVM_CHAINS: Readonly<Record<string, EvmChain>> = Object.freeze(Object.fromEntries(chains.map((c) => [c.id, Object.freeze(c)])));
+/** The older bridged USDT on a network. Some have 18 decimals: never assume 6. */
+const bridged: Array<{ of: string; usdt: string; decimals: number }> = [
+  { of: "optimism", usdt: "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", decimals: 6 },
+  { of: "avalanche", usdt: "0xc7198437980c041c805A1EDcbA50c1Ce5db95118", decimals: 6 },
+  { of: "mantle", usdt: "0x201EBa5CC46D216Ce6DC03F6a759e8E766e956aE", decimals: 6 },
+  { of: "xlayer", usdt: "0x1E4a5963aBFD975d8c9021ce480b42188849D41d", decimals: 6 },
+  { of: "conflux", usdt: "0xfe97E85d13ABD9c1c33384E796F10B73905637cE", decimals: 18 },
+  { of: "flare", usdt: "0x0B38e83B86d491735fEaa0a791F65c2B99535396", decimals: 6 },
+  { of: "rootstock", usdt: "0xef213441A85dF4d7ACbDaE0Cf78004e1E486bB96", decimals: 18 },
+  { of: "sei", usdt: "0xB75D0B03c06A926e488e2659DF1A861F860bD3d1", decimals: 6 },
+  { of: "celo", usdt: "0x617f3112bf5397D0467D315cC709EF968D9ba546", decimals: 6 },
+];
+
+const variants: EvmChain[] = bridged.map(({ of, usdt, decimals }) => {
+  // A fee adapter is tied to the main USDT, so a variant pays its fee in the gas coin.
+  const { feeCurrency: _, ...base } = chains.find((c) => c.id === of)!;
+  return {
+    ...base,
+    id: `${of}-bridged`,
+    name: `${base.name} (bridged USDT)`,
+    usdt,
+    decimals,
+    variantOf: of,
+    note: `This is bridged USDT on ${base.name}, a separate token from its main USDT.`,
+  };
+});
+
+export const EVM_CHAINS: Readonly<Record<string, EvmChain>> = Object.freeze(Object.fromEntries([...chains, ...variants].map((c) => [c.id, Object.freeze(c)])));
+/** The networks, by Bitdrum name. Their `-bridged` contracts come along with them. */
 export const EVM_CHAIN_IDS: readonly string[] = chains.map((c) => c.id);
+
+/** These chains plus the second USDT contract of each that has one. */
+export const withVariants = (ids: readonly string[]): string[] => ids.flatMap((id) => [id, ...variants.filter((v) => v.variantOf === id).map((v) => v.id)]);

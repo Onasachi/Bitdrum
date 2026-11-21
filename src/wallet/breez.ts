@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { connect, defaultConfig } from "@breeztech/breez-sdk-spark";
 import type {
@@ -64,6 +65,8 @@ export class BreezWallet implements WalletProvider {
   private constructor(
     private readonly sdk: BreezSdk,
     private readonly network: Network,
+    /** Storage was empty at connect (a new or reconnected wallet): it reads 0 until its first sync, which took 10 to 30 seconds when measured. */
+    private awaitingFirstSync = false,
   ) {}
 
   static async connect(opts: BreezWalletOptions): Promise<BreezWallet> {
@@ -78,18 +81,17 @@ export class BreezWallet implements WalletProvider {
       // Stablecoin payouts to other chains. Partner fees are set in the Breez partner portal, not here.
       config.crossChainConfig = { defaultSlippageBps: PAYOUT_SLIPPAGE_BPS };
     }
-    const sdk = (await connect({
-      config,
-      seed: opts.seed,
-      storageDir: path.join(opts.dataDir, "breez"),
-    })) as BreezSdk;
-    const wallet = new BreezWallet(sdk, opts.network);
+    const storageDir = path.join(opts.dataDir, "breez");
+    const emptyStorage = !fs.existsSync(storageDir);
+    const sdk = (await connect({ config, seed: opts.seed, storageDir })) as BreezSdk;
+    const wallet = new BreezWallet(sdk, opts.network, emptyStorage);
     await sdk.addEventListener({ onEvent: (e: SdkEvent) => wallet.handleEvent(e) });
     opts.log?.(`Breez SDK connected (${opts.network})`);
     return wallet;
   }
 
   private handleEvent(e: SdkEvent): void {
+    if (e.type === "synced") this.awaitingFirstSync = false;
     if (e.type !== "paymentSucceeded" && e.type !== "paymentPending" && e.type !== "paymentFailed" && e.type !== "paymentMetadataUpdated") return;
     const update: WalletPaymentUpdate = {
       walletPaymentId: e.payment.id,
@@ -117,7 +119,7 @@ export class BreezWallet implements WalletProvider {
       const settings = await this.sdk.getUserSettings();
       active = settings.stableBalanceActiveLabel !== undefined;
     }
-    return { sats: info.balanceSats, stableUsd, stableBalanceActive: active, stableBalanceSupported: supported };
+    return { sats: info.balanceSats, stableUsd, stableBalanceActive: active, stableBalanceSupported: supported, ...(this.awaitingFirstSync ? { syncing: true } : {}) };
   }
 
   async btcUsdRate(): Promise<number> {

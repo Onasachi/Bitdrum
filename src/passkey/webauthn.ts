@@ -82,7 +82,8 @@ export function verifySignature(spki: string, alg: number, signed: Uint8Array, s
 
 /** A public key from registration (`getPublicKey()`), if it's one we can check signatures with. */
 export function acceptablePublicKey(spki: Uint8Array | undefined, alg: number | undefined): string | undefined {
-  if (!spki || (alg !== ES256 && alg !== EDDSA && alg !== RS256)) return undefined;
+  // The largest key WebAuthn uses here (RSA-4096) is well under this. These get stored.
+  if (!spki || spki.length > 2048 || (alg !== ES256 && alg !== EDDSA && alg !== RS256)) return undefined;
   try {
     crypto.createPublicKey({ key: Buffer.from(spki), format: "der", type: "spki" });
     return Buffer.from(spki).toString("base64");

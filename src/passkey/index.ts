@@ -8,6 +8,7 @@ import type { CreatePasskeyOutput, DeriveSeedOptions, DeriveSeedsResult, PrfProv
 import { UserError, errorMessage } from "../errors.js";
 import type { WalletSeed } from "../wallet/types.js";
 import { PasskeyBridge, type Prompt } from "./bridge.js";
+import type { RecoveryParams, StoredRecovery } from "./recovery.js";
 import { ES256, acceptablePublicKey, approvalChallenge, checkCeremony, recoverP256Keys, verifySignature, type Assertion, type Expected } from "./webauthn.js";
 
 const META_FILE = "passkey.json";
@@ -21,6 +22,10 @@ const APPROVAL_SALT = "lightpay/payment-approval/v1";
  */
 export const WALLET_SALT = "bitdrum/passkey-wallet/v1";
 export const DEFAULT_LABEL = "Bitdrum";
+/** Labels the earliest wallets were created under. The same passkey under another label is another wallet. */
+export const OLDER_LABELS = ["LightPay"];
+/** WebAuthn's limit on a credential id. Anything longer is a made-up answer, and these get stored. */
+const MAX_CREDENTIAL_ID = 1023;
 
 /**
  * How a passkey becomes a wallet key. `breez`: Breez's PasskeyClient (every
@@ -34,6 +39,37 @@ export function passkeyMnemonic(walletPrf: Uint8Array): string {
   if (walletPrf.length !== 32) throw new Error("A passkey wallet key must be 32 bytes.");
   return entropyToMnemonic(walletPrf, wordlist);
 }
+
+/**
+ * How a wallet's words come from its passkey, for the recovery page. Breez:
+ * the first 16 bytes of the PRF of the wallet's label, 12 words. Native: all
+ * 32 bytes of the PRF of WALLET_SALT, 24 words. A test holds Breez to this.
+ */
+export function recoveryParams(derivation: PasskeyDerivation = "breez", label: string = DEFAULT_LABEL): RecoveryParams {
+  return derivation === "native" ? { salt: WALLET_SALT, bytes: 32 } : { salt: label, bytes: 16 };
+}
+
+/** How the earliest wallets derived, for a passkey whose record is gone. */
+export function olderRecoveryParams(derivation: PasskeyDerivation = "breez", label: string = DEFAULT_LABEL): RecoveryParams[] {
+  return derivation === "native" ? [] : OLDER_LABELS.filter((l) => l !== label).map((l) => recoveryParams("breez", l));
+}
+
+/** The record of the wallet in `dataDir`, if `credentialId` is its passkey. The recovery page reads it only after a signature from that passkey. */
+export function recoveryRecord(dataDir: string, credentialId: string): StoredRecovery | undefined {
+  const file = path.join(dataDir, META_FILE);
+  if (!fs.existsSync(file)) return undefined;
+  const meta = JSON.parse(fs.readFileSync(file, "utf8")) as PasskeyMeta;
+  if (meta.credentialId !== credentialId) return undefined;
+  return {
+    ...recoveryParams(meta.derivation, meta.label),
+    walletCheck: meta.walletCheck ?? null,
+    createdAt: meta.createdAt,
+    ...(meta.rebuilt ? { rebuilt: true } : {}),
+    publicKeys: meta.publicKeys,
+    publicKeyAlg: meta.publicKeyAlg,
+  };
+}
+
 const DEFAULT_PROMPT: Prompt = { title: "Unlock your Bitdrum wallet", action: "Continue with passkey" };
 
 interface PasskeyMeta {
@@ -61,6 +97,12 @@ interface PasskeyMeta {
   publicKeyAlg?: number;
   /** Missing on every wallet from before native derivation: those are `breez`. */
   derivation?: PasskeyDerivation;
+  /**
+   * Rebuilt from the passkey after the original record was lost. Its
+   * commitment came from the same passkey, so unlike an original one it can't
+   * confirm this is the wallet the passkey was first used for.
+   */
+  rebuilt?: boolean;
   createdAt: string;
 }
 
@@ -135,6 +177,7 @@ class BridgePrfProvider implements PrfProvider {
     };
     // The SDK gets exactly what it expects; the public key is ours.
     const { publicKey, publicKeyAlg, ...output } = res;
+    if ((output.credential?.credentialId?.length ?? 0) > MAX_CREDENTIAL_ID) throw new UserError("The passkey page sent back a malformed answer. Nothing was created.");
     const spki = acceptablePublicKey(publicKey, publicKeyAlg);
     this.created = spki ? { spki, alg: publicKeyAlg! } : undefined;
     return output;
@@ -172,7 +215,7 @@ class BridgePrfProvider implements PrfProvider {
       publicKey?: Uint8Array;
       publicKeyAlg?: number;
     };
-    if (!(res?.credentialId instanceof Uint8Array) || res.credentialId.length === 0) {
+    if (!(res?.credentialId instanceof Uint8Array) || res.credentialId.length === 0 || res.credentialId.length > MAX_CREDENTIAL_ID) {
       throw new UserError("The passkey page sent back a malformed answer. Nothing was created.");
     }
     const spki = acceptablePublicKey(res.publicKey, res.publicKeyAlg);
@@ -207,6 +250,7 @@ export class PasskeyKeys {
   private readonly client: PasskeyClient;
   /** Verified against the passkey used to derive this session's wallet. Never reload approval authority from writable files. */
   private authority?: PasskeyMeta;
+  private backedUp?: boolean;
 
   constructor(private readonly opts: PasskeyKeysOptions) {
     this.bridge = opts.bridge ?? new PasskeyBridge({
@@ -215,6 +259,20 @@ export class PasskeyKeys {
       openBrowser: opts.openBrowser,
       origin: opts.origin,
       log: opts.log,
+      // Local mode only: a hosted server answers /recovery itself, for all its users.
+      ...(opts.origin
+        ? {}
+        : {
+            recovery: {
+              rpId: "localhost",
+              fallback: recoveryParams(opts.derivation, opts.label),
+              older: olderRecoveryParams(opts.derivation, opts.label),
+              records: (id: string) => {
+                const record = recoveryRecord(opts.dataDir, id);
+                return record ? [record] : [];
+              },
+            },
+          }),
     });
     this.provider = new BridgePrfProvider(this.bridge);
     this.client = new PasskeyClient(this.provider, opts.apiKey ?? null, { defaultLabel: opts.label ?? DEFAULT_LABEL });
@@ -230,6 +288,11 @@ export class PasskeyKeys {
 
   get registered(): boolean {
     return fs.existsSync(this.metaPath);
+  }
+
+  /** Whether the passkey just registered syncs to a cloud account. Unset until a registration has reported it. */
+  get synced(): boolean | undefined {
+    return this.backedUp;
   }
 
   /** base64url credential id of the registered passkey. */
@@ -262,10 +325,7 @@ export class PasskeyKeys {
       const res = await this.provider.withPrompt(
         {
           title: "Create your Bitdrum wallet",
-          detail: [
-            "Your passkey becomes your wallet key. There is no seed phrase to write down.",
-            ...(client ? [`When it's ready, you go back to ${client}, which can then use this wallet.`] : []),
-          ],
+          detail: createDetail(client),
           action: "Create passkey",
         },
         () => this.client.register({ label }),
@@ -295,10 +355,71 @@ export class PasskeyKeys {
       Object.assign(meta, update);
       fs.writeFileSync(this.metaPath, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
       this.authority = meta;
+      this.backedUp = isSynced(proof.answer.authenticatorData);
       return res.wallet.seed;
     } finally {
       if (!pinnedGroup) this.bridge.release(group);
     }
+  }
+
+  /**
+   * Rebuilds this directory's record for a passkey the server lost track of,
+   * e.g. after restoring a disk snapshot. The wallet is whatever this passkey
+   * derives, so like a sign-up it can only ever open the presenter's own
+   * wallet: it creates a new record and never touches an existing one.
+   *
+   * The earliest wallets used another label, so this passkey may have been
+   * used for a different wallet than the one rebuilt here. Nothing on the
+   * server can tell any more, so the record says it was rebuilt, and the
+   * recovery page won't certify its words.
+   */
+  async adopt(who: PasskeyIdentity, group: string): Promise<void> {
+    if (fs.existsSync(this.metaPath)) throw new Error(`A passkey wallet already exists at ${this.metaPath}; refusing to overwrite it.`);
+    const credentialId = new Uint8Array(Buffer.from(who.credentialId, "base64url"));
+    const label = this.opts.label ?? DEFAULT_LABEL;
+    const native = this.opts.derivation === "native";
+    const prompt: Prompt = {
+      title: "Reconnect your wallet",
+      detail: [
+        "Bitdrum has no record of this passkey, which can happen after a server restore. Your wallet isn't stored on the server, so this passkey can rebuild it.",
+        "Your balance comes back from the network. Saved payees, limits and payment history may not.",
+        "If this passkey never had a wallet, this gives it a new, empty one.",
+      ],
+      action: "Reconnect with passkey",
+    };
+    let seed: WalletSeed;
+    let proof: Awaited<ReturnType<PasskeyKeys["assertFor"]>>;
+    if (native) {
+      proof = await this.assertFor(credentialId, prompt, group, WALLET_SALT);
+      seed = { type: "mnemonic", mnemonic: passkeyMnemonic(proof.answer.walletPrf!) };
+    } else {
+      const res = await this.provider.withPrompt(prompt, () => this.client.signIn({ label, allowCredentials: [credentialId] }), group);
+      seed = res.wallet.seed;
+      proof = await this.assertFor(credentialId, { title: "Confirm it's your wallet", detail: ["One more passkey check to enable payment approvals."], action: "Continue with passkey" }, group);
+    }
+    // Every ceremony of this reconnect must be the passkey that signed in.
+    if (Buffer.from(proof.answer.credentialId).toString("base64url") !== who.credentialId || !sameHex(sha256(proof.answer.prf).toString("hex"), sha256(who.answer.prf).toString("hex"))) {
+      throw new UserError("Those passkey answers came from different passkeys. Nothing was reconnected.");
+    }
+    const meta: PasskeyMeta = {
+      version: 1,
+      rpId: this.bridge.rpId,
+      label,
+      credentialId: who.credentialId,
+      approvalKeyHash: sha256(proof.answer.prf).toString("hex"),
+      walletCheck: walletCheck(seed),
+      ...(native ? { derivation: "native" as const } : {}),
+      rebuilt: true,
+      createdAt: new Date().toISOString(),
+    };
+    // A signature can only reveal the public key of an ES256 passkey.
+    if (!recoverP256Keys(proof.answer.signature, checkCeremony(proof.answer, proof.expected)).length) {
+      throw new UserError("This type of passkey can't be reconnected, because the server no longer has its public key. Your recovery phrase still restores the wallet: open the recovery page and use this passkey.");
+    }
+    Object.assign(meta, enrollPublicKeys(meta, proof.answer, proof.expected));
+    fs.mkdirSync(this.opts.dataDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(this.metaPath, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
+    this.backedUp = isSynced(proof.answer.authenticatorData);
   }
 
   /**
@@ -351,10 +472,7 @@ export class PasskeyKeys {
       const created = await this.provider.withPrompt(
         {
           title: "Create your Bitdrum wallet",
-          detail: [
-            "Your passkey becomes your wallet key. There is no seed phrase to write down.",
-            ...(client ? [`When it's ready, you go back to ${client}, which can then use this wallet.`] : []),
-          ],
+          detail: createDetail(client),
           action: "Create passkey",
         },
         () => this.provider.createNative(),
@@ -381,6 +499,7 @@ export class PasskeyKeys {
       fs.mkdirSync(this.opts.dataDir, { recursive: true, mode: 0o700 });
       fs.writeFileSync(this.metaPath, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
       this.authority = meta;
+      this.backedUp = isSynced(proof.answer.authenticatorData);
       return seed;
     } finally {
       if (!pinnedGroup) this.bridge.release(group);
@@ -459,6 +578,17 @@ function credentialBytes(meta: PasskeyMeta): Uint8Array {
   return new Uint8Array(Buffer.from(meta.credentialId, "base64url"));
 }
 
+/** WebAuthn's backup-state flag: the credential is currently synced off this device. */
+const isSynced = (authenticatorData: Uint8Array) => ((authenticatorData[32] ?? 0) & 0x10) !== 0;
+
+function createDetail(client?: string): string[] {
+  return [
+    "Your passkey becomes your wallet key.",
+    "Already have a Bitdrum wallet? Stop here and sign in instead: a new passkey makes a new, empty wallet.",
+    ...(client ? [`When it's ready, you go back to ${client}, which can then use this wallet.`] : []),
+  ];
+}
+
 function sha256(data: Uint8Array): Buffer {
   return crypto.createHash("sha256").update(data).digest();
 }
@@ -531,7 +661,7 @@ export async function identifyPasskey(bridge: PasskeyBridge, prompt: Prompt, gro
   const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
   const answer = decode(await bridge.call("approve", [encode(challenge), [], APPROVAL_SALT], prompt, { group })) as Partial<Assertion>;
   const bytes = (v: unknown) => v instanceof Uint8Array && v.length > 0;
-  if (!bytes(answer?.prf) || answer.prf!.length !== 32 || ![answer.credentialId, answer.authenticatorData, answer.clientDataJSON, answer.signature].every(bytes)) {
+  if (!bytes(answer?.prf) || answer.prf!.length !== 32 || ![answer.credentialId, answer.authenticatorData, answer.clientDataJSON, answer.signature].every(bytes) || answer.credentialId!.length > MAX_CREDENTIAL_ID) {
     throw new UserError("The passkey didn't return a usable answer. Try again.");
   }
   return {
@@ -542,12 +672,20 @@ export async function identifyPasskey(bridge: PasskeyBridge, prompt: Prompt, gro
 }
 
 /** Reads the non-secret passkey record of a wallet directory, if any. */
-export function readPasskeyRecord(dataDir: string): (ApprovalRecord & Pick<PasskeyMeta, "credentialId">) | undefined {
+export function readPasskeyRecord(dataDir: string): (ApprovalRecord & Pick<PasskeyMeta, "credentialId"> & Partial<Pick<PasskeyMeta, "label" | "createdAt">>) | undefined {
   const file = path.join(dataDir, META_FILE);
   if (!fs.existsSync(file)) return undefined;
   const meta = JSON.parse(fs.readFileSync(file, "utf8")) as PasskeyMeta;
-  return { credentialId: meta.credentialId, approvalKeyHash: meta.approvalKeyHash, publicKeys: meta.publicKeys, publicKeyAlg: meta.publicKeyAlg };
+  return { credentialId: meta.credentialId, approvalKeyHash: meta.approvalKeyHash, publicKeys: meta.publicKeys, publicKeyAlg: meta.publicKeyAlg, label: meta.label, createdAt: meta.createdAt };
 }
+
+/** True if this sign-in's answer carries the approval key `record` was enrolled with. Doesn't check its signature. */
+export function sameApprovalKey(record: ApprovalRecord, answer: Assertion): boolean {
+  return sameHex(sha256(answer.prf).toString("hex"), record.approvalKeyHash);
+}
+
+/** The approval key's hash, as a record would store it. */
+export const approvalKeyHash = (answer: Assertion): string => sha256(answer.prf).toString("hex");
 
 /** Saves public-key fields returned by `checkApproval` into a wallet directory's record. */
 export function updatePasskeyRecord(dataDir: string, update: Pick<PasskeyMeta, "publicKeys" | "publicKeyAlg">): void {

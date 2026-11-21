@@ -9,7 +9,8 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { AppConfig } from "./config.js";
 import { errorMessage } from "./errors.js";
 import { Hub, OWNER_ID, connectorPrompt } from "./hosted.js";
-import { readBody, requestToken, serveSdkFile } from "./passkey/bridge.js";
+import { markBrowser, readBody, requestToken, serveSdkFile } from "./passkey/bridge.js";
+import { RecoveryPage } from "./passkey/recovery.js";
 import { OAuthServer } from "./oauth.js";
 import { log } from "./runtime.js";
 import { createServer } from "./server.js";
@@ -149,6 +150,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     allowToken: hourlyLimiter(1_200, 12_000, opts.trustedProxyIps) });
 
   const landing = landingPage(opts.origin);
+  const recovery = new RecoveryPage(hub.recoverySource());
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
     // Reading a request body and opening a wallet can both wait on another
@@ -261,20 +263,22 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     if (p.startsWith("/sdk/")) return serveSdkFile(p.slice("/sdk/".length), res);
     // Brand stylesheet, fonts and mark: no session token, since subresource requests carry none.
     if (p.startsWith("/assets/")) return serveAsset(p.slice("/assets/".length), res);
+    if (await recovery.handle(req, res)) return;
 
     if ((p === "/start" || p === "/signin") && req.method === "POST") {
       if (!allow(req)) {
         sendNotice(res, 429, "Too many attempts", "That is a lot of attempts from your network. Try again in an hour.");
         return;
       }
+      const browser = markBrowser(req, res, opts.origin);
       const next =
         p === "/start"
-          ? await hub.signup((_id, token) => ({ show: connectorPrompt("Your Bitdrum wallet is ready", mcpUrl(token)) }))
+          ? await hub.signup((_id, token) => ({ show: connectorPrompt("Your Bitdrum wallet is ready", mcpUrl(token)) }), undefined, browser)
           : await hub.signin((id) => {
               // Recovering the link also signs every connected app out: the way to cut off a leaked token (audit M1).
               const apps = oauth.revokeUser(id);
               return { show: connectorPrompt("Welcome back", mcpUrl(hub.registry.rotateToken(id)), apps > 0) };
-            });
+            }, undefined, browser);
       res.writeHead(303, { Location: next }).end();
       return;
     }

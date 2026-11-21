@@ -4,6 +4,22 @@ Bitdrum treats the AI agent as untrusted: it may be prompt-injected, run command
 
 Report a vulnerability privately to the maintainers through Bitbucket rather than in a public issue.
 
+## Sign-in links (21 November 2026)
+
+A sign-in page used to work for anyone holding its link. An attacker could pass the consent screen, including its unknown-app warning, and send a victim only the link; one passkey tap then sent an authorization code to the attacker's app. A sign-in or sign-up is now bound to the browser that started it with a private `HttpOnly` cookie. Any other browser is refused the page and its API until the flow ends. Approval and unlock links stay unbound, because an agent relays those to the human's device, and each is checked against the passkey.
+
+## Wallet recovery (21 November 2026)
+
+A passkey wallet is an ordinary BIP39 phrase, so people can keep a copy that outlives their passkey and this domain.
+
+- **The page keeps the phrase in the browser.** `/recovery` derives it there from the passkey's PRF and sends it nowhere. It is its own page because the agent knows the passkey bridge's session token and can read that bridge's jobs, so the words must never be a bridge job. No MCP tool returns them. The hosted server still holds the same key in memory while a wallet is unlocked.
+- **It only shows this wallet's words.** The page compares them with the commitment recorded at registration (`walletCheck`) and refuses a mismatch. The server releases that commitment only to a fresh, single-use signature from the wallet's own passkey, because the hash would otherwise let someone who glimpsed most of a phrase test the rest offline. A backup link names its wallet's passkey, so the page can't confirm a different one.
+- **It doesn't certify what it can't know.** The first wallets used another label, which derives a different wallet from the same passkey. An original record says which. Once a record is lost nothing on the server can, so the page never calls those words checked: it offers both sets and tells the human to use the one with a balance.
+- **Reconnecting can't take an account.** A passkey with no record can rebuild an account after a disk restore. It always creates a new record, marked as rebuilt, for the wallet that passkey itself derives, and never touches an existing one. Rebuilt accounts are filed under the passkey id plus its approval key, because a passkey id isn't secret and could otherwise be claimed first to lock its owner out.
+- **Nobody can lock people out of it.** The page's lookups have no shared allowance to exhaust, and their challenges are signed rather than stored.
+
+Known limits: someone who has the phrase has the wallet, and no server-side control can change that. A browser extension or AI assistant that can read the page can read the words, which the page warns about. Losing both the passkey and the phrase is unrecoverable. A disk restore can lose saved payees, limits and history from after the snapshot, including the record of spending against daily limits. A passkey that isn't ES256 can't be reconnected, because its public key can't be recovered from a signature; it still gets its words.
+
 ## Follow-up audit fixes (31 October 2026)
 
 All twelve application findings from the follow-up audit have regression coverage. The `security-audit*.test.ts` files now assert safe behavior; they no longer pass by demonstrating a vulnerability. All credentials and transfers in these tests are synthetic. The test runner is upgraded to Vitest 4.1.12, clearing the previously reported development dependency advisories.

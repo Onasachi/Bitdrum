@@ -191,7 +191,7 @@ async function setup(config: AppConfig, args: string[]): Promise<void> {
     }
     out();
     out("Passkey created. Your passkey is your wallet key: no seed phrase is stored on disk.");
-    out("If your passkey syncs (iCloud Keychain, Google Password Manager), it is also your backup.");
+    out("Save a recovery phrase too, in case you lose it: while Bitdrum runs, the wallet_status tool gives the link to its page.");
   }
 
   out();

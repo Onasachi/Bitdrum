@@ -92,6 +92,8 @@ export interface Balance {
   tronUsdt?: number | null;
   /** USDT on EVM chains, one address on all of them, when that balance is enabled. Null: couldn't be read. */
   evmUsdt?: { address: string; chains: EvmUsdtChainBalance[] } | null;
+  /** Opened on empty storage and hasn't finished its first sync: these amounts may be too low. */
+  syncing?: boolean;
 }
 
 export interface EvmUsdtChainBalance {
@@ -106,6 +108,8 @@ export interface EvmUsdtChainBalance {
   gasFromUsdt?: boolean;
   /** Fees can be paid in the gas coin or in USDT (Celo). */
   gasOrUsdt?: boolean;
+  /** A second USDT contract: the chain whose network and gas coin it shares. */
+  variantOf?: string;
 }
 
 export interface PreparedSend {

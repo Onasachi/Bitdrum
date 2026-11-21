@@ -4,14 +4,24 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import type { AppConfig } from "./config.js";
 import { now } from "./db/index.js";
-import { errorMessage } from "./errors.js";
+import { UserError, errorMessage } from "./errors.js";
 import { PasskeyBridge, type Prompt } from "./passkey/bridge.js";
-import { PasskeyKeys, checkApproval, identifyPasskey, readPasskeyRecord, updatePasskeyRecord } from "./passkey/index.js";
+import { PasskeyKeys, approvalKeyHash, checkApproval, identifyPasskey, olderRecoveryParams, readPasskeyRecord, recoveryParams, recoveryRecord, sameApprovalKey, updatePasskeyRecord, type PasskeyIdentity } from "./passkey/index.js";
+import type { RecoverySource } from "./passkey/recovery.js";
 import { createRuntime, log, type Runtime } from "./runtime.js";
+import { passkeyDerivation } from "./wallet/index.js";
 
 /** The wallet that existed before multi-user mode: reached with BITDRUM_SECRET, stored in the network data dir. */
 export const OWNER_ID = "owner";
 const SIGNUP_TIMEOUT_MS = 10 * 60_000;
+/** An OAuth code lives ten minutes: the backup step stops offering a redirect a little before that. */
+const REDIRECT_VALID_MS = 9 * 60_000;
+/**
+ * Accounts the recovery page reads for one passkey id. Anyone can file claims
+ * on an id, so this bounds the work: the original account sorts first, and a
+ * rebuilt one crowded out only falls back to the page's unconfirmed screen.
+ */
+const RECOVERY_ROWS = 8;
 
 interface UserRow {
   id: string;
@@ -23,6 +33,14 @@ interface UserRow {
 
 const hashToken = (token: string) => crypto.createHash("sha256").update(token).digest("hex");
 const newToken = () => crypto.randomBytes(24).toString("base64url");
+const newUserId = () => `u_${crypto.randomBytes(9).toString("base64url")}`;
+
+/**
+ * Where a rebuilt account is filed: its passkey id together with its approval
+ * key. A passkey id isn't secret, so alone it could be claimed first with a
+ * made-up answer, locking the real owner out of reconnecting.
+ */
+const rebuiltKey = (credentialId: string, approvalHash: string) => `${credentialId}.${approvalHash.slice(0, 32)}`;
 
 /**
  * Who exists, and which connector token belongs to whom. Tokens are stored
@@ -58,6 +76,14 @@ export class UserRegistry {
 
   findByCredential(credentialId: string): UserRow | undefined {
     return this.db.prepare("SELECT * FROM users WHERE credential_id = ?").get(credentialId) as UserRow | undefined;
+  }
+
+  /** The first accounts filed under a passkey id: its own, then any rebuilt after a restore (see `rebuiltKey`). */
+  credentialRows(credentialId: string, limit: number): UserRow[] {
+    // "." and "/" are adjacent in ASCII, and a base64url id contains neither.
+    return this.db
+      .prepare("SELECT * FROM users WHERE credential_id = ? OR (credential_id >= ? AND credential_id < ?) ORDER BY credential_id LIMIT ?")
+      .all(credentialId, `${credentialId}.`, `${credentialId}/`, limit) as UserRow[];
   }
 
   /** Issues a new connector token; the old one stops working. */
@@ -224,13 +250,14 @@ export class Hub {
    * Starts a sign-up: a fresh wallet directory whose passkey page creates the
    * passkey and wallet, then shows the new user their connector URL (or
    * returns them to `client`, the app being connected, named in the prompt).
-   * Returns the page URL to send the browser to.
+   * With `browser`, only that browser can finish it. Returns the page URL to
+   * send the browser to.
    */
-  async signup(finish: (userId: string, connectorToken: string) => Finish | Promise<Finish>, client?: string): Promise<string> {
+  async signup(finish: (userId: string, connectorToken: string) => Finish | Promise<Finish>, client?: string, browser?: string): Promise<string> {
     if (this.pendingSignups >= 20) throw new Error("Too many sign-ups in progress. Try again in a minute.");
     this.pendingSignups += 1;
     const group = crypto.randomUUID();
-    const id = `u_${crypto.randomBytes(9).toString("base64url")}`;
+    const id = newUserId();
     let rt: Runtime;
     try {
       rt = await this.runtime(id, undefined, { signup: { client, group } });
@@ -239,6 +266,7 @@ export class Hub {
       throw err;
     }
     const bridge = rt.passkeys!.bridge;
+    if (browser) bridge.bind(group, browser);
 
     void (async () => {
       let token: string;
@@ -257,7 +285,7 @@ export class Hub {
       }
       // The account exists now. If they close the tab before this, signing in again picks it up.
       try {
-        await present(bridge, await finish(id, token), group);
+        await present(bridge, await finish(id, token), group, { backup: backupStep(rt.passkeys!.credentialId, rt.passkeys!.synced, client) });
       } catch {
         // Signing in again recovers an account whose page closed early.
       } finally {
@@ -269,12 +297,14 @@ export class Hub {
 
   /**
    * Sign in with an existing passkey, to get a fresh connector URL (the old
-   * one stops working) or to connect `client`, named in the prompt.
-   * Returns the page URL to send the browser to.
+   * one stops working) or to connect `client`, named in the prompt. With
+   * `browser`, only that browser can finish it. Returns the page URL to send
+   * the browser to.
    */
-  async signin(finish: (userId: string) => Finish | Promise<Finish>, client?: string): Promise<string> {
+  async signin(finish: (userId: string) => Finish | Promise<Finish>, client?: string, browser?: string): Promise<string> {
     const bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", origin: this.opts.origin });
     const group = crypto.randomUUID();
+    if (browser) bridge.bind(group, browser);
     this.bridges.set(bridge.sessionToken, bridge);
     const done = () => setTimeout(() => this.bridges.delete(bridge.sessionToken), 5 * 60_000).unref();
 
@@ -289,28 +319,8 @@ export class Hub {
           ],
           action: "Sign in with passkey",
         }, group);
-        const user = this.registry.findByCredential(who.credentialId);
-        let record = user && readPasskeyRecord(this.userDir(user.id));
-        // The approval key, and once recorded the signature: a leaked approval key alone can't sign in (audit M10).
-        let verified = false;
-        if (user && record) {
-          try {
-            if (!record.publicKeys?.length) {
-              // Prove the committed wallet seed on this same page before
-              // enrolling a legacy ES256 key. The initial assertion alone
-              // (which includes only a reusable PRF secret) is insufficient.
-              const migration = new PasskeyKeys({ dataDir: this.userDir(user.id), apiKey: this.config.breezApiKey, bridge });
-              await migration.unlock(group);
-              record = readPasskeyRecord(this.userDir(user.id))!;
-            }
-            const update = checkApproval(record, who.answer, who.expected);
-            if (update) updatePasskeyRecord(this.userDir(user.id), update);
-            verified = true;
-          } catch (err) {
-            log(`sign-in refused: ${errorMessage(err)}`);
-          }
-        }
-        if (!user || !verified) {
+        const known = await this.verifiedUser(who, bridge, group);
+        if (known.refused) {
           await bridge.call("show", [], {
             title: "No Bitdrum wallet for that passkey",
             detail: ["Create a wallet first, or pick the passkey you used when you signed up."],
@@ -318,7 +328,20 @@ export class Hub {
           }, { group });
           return;
         }
-        await present(bridge, await finish(user.id), group);
+        let userId = known.id;
+        let backup: Prompt["backup"];
+        if (!userId) {
+          // The server's own wallet has no account row, and two records must never drive one wallet.
+          if (readPasskeyRecord(this.config.dataDir)?.credentialId === who.credentialId) {
+            await bridge.call("show", [], { title: "That's the owner wallet", detail: ["This passkey opens this server's owner wallet. Use its connector URL."], action: "" }, { group });
+            return;
+          }
+          userId = await this.rebuild(who, bridge, group);
+          if (!userId) return;
+          backup = backupStep(who.credentialId, ((who.answer.authenticatorData[32] ?? 0) & 0x10) !== 0, client, true);
+        }
+        const record = readPasskeyRecord(this.userDir(userId));
+        await present(bridge, await finish(userId), group, { passkeyName: record && passkeyLabel(record), backup });
       } catch (err) {
         log(`sign-in not completed: ${errorMessage(err)}`);
       } finally {
@@ -327,6 +350,78 @@ export class Hub {
       }
     })();
     return bridge.url;
+  }
+
+  /**
+   * The account this passkey's answer proves, if any. `refused`: an account
+   * has this approval key but its proof failed, so nothing may be rebuilt.
+   */
+  private async verifiedUser(who: PasskeyIdentity, bridge: PasskeyBridge, group: string): Promise<{ id?: string; refused?: boolean }> {
+    // Looked up exactly, so no number of other claims on this passkey id can get in the way or add work.
+    for (const key of [who.credentialId, rebuiltKey(who.credentialId, approvalKeyHash(who.answer))]) {
+      const user = this.registry.findByCredential(key);
+      if (!user) continue;
+      const dir = this.userDir(user.id);
+      let record = readPasskeyRecord(dir);
+      // Another claim on this passkey id, or a record that's gone: not this answer's account.
+      if (!record || !sameApprovalKey(record, who.answer)) continue;
+      try {
+        if (!record.publicKeys?.length) {
+          // Prove the committed wallet seed on this same page before
+          // enrolling a legacy ES256 key. The initial assertion alone
+          // (which includes only a reusable PRF secret) is insufficient.
+          const migration = new PasskeyKeys({ dataDir: dir, apiKey: this.config.breezApiKey, bridge });
+          await migration.unlock(group);
+          record = readPasskeyRecord(dir)!;
+        }
+        // The approval key, and once recorded the signature: a leaked approval key alone can't sign in (audit M10).
+        const update = checkApproval(record, who.answer, who.expected);
+        if (update) updatePasskeyRecord(dir, update);
+        return { id: user.id };
+      } catch (err) {
+        log(`sign-in refused: ${errorMessage(err)}`);
+        return { refused: true };
+      }
+    }
+    return {};
+  }
+
+  /** Files a new account for a passkey the server has no record of, once the human agrees. Undefined if it didn't happen. */
+  private async rebuild(who: PasskeyIdentity, bridge: PasskeyBridge, group: string): Promise<string | undefined> {
+    const id = newUserId();
+    const dir = this.userDir(id);
+    const keys = new PasskeyKeys({ dataDir: dir, apiKey: this.config.breezApiKey, derivation: passkeyDerivation(this.config), bridge });
+    try {
+      await keys.adopt(who, group);
+      this.registry.create(id, rebuiltKey(who.credentialId, approvalKeyHash(who.answer)));
+      log(`reconnected a wallet as ${id}`);
+      return id;
+    } catch (err) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      // A second tab may have finished the same reconnect first.
+      const raced = await this.verifiedUser(who, bridge, group);
+      if (raced.id) return raced.id;
+      log(`reconnect not completed: ${errorMessage(err)}`);
+      await bridge.call("show", [], {
+        title: "Wallet not reconnected",
+        detail: err instanceof UserError ? [err.message] : ["Nothing changed. Try again in a minute.", "If you saved your recovery phrase, it still restores this wallet in any standard wallet."],
+        action: "",
+      }, { group });
+      return undefined;
+    }
+  }
+
+  /** What the recovery page may look up, for every wallet on this server. No secret is in it. */
+  recoverySource(): RecoverySource {
+    const derivation = passkeyDerivation(this.config);
+    return {
+      rpId: new URL(this.opts.origin).hostname,
+      origin: () => this.opts.origin,
+      fallback: recoveryParams(derivation),
+      older: olderRecoveryParams(derivation),
+      records: (credentialId) =>
+        [this.config.dataDir, ...this.registry.credentialRows(credentialId, RECOVERY_ROWS).map((row) => this.userDir(row.id))].flatMap((dir) => recoveryRecord(dir, credentialId) ?? []),
+    };
   }
 
   shutdown(): Promise<void> {
@@ -344,9 +439,35 @@ export class Hub {
   }
 }
 
-function present(bridge: PasskeyBridge, f: Finish, group: string): Promise<unknown> {
-  if ("redirect" in f) return bridge.call("redirect", [f.redirect], { title: "Connected", detail: [`Returning you to ${f.to}…`], action: "" }, { group });
-  return bridge.call("show", [], f.show, { group });
+function present(bridge: PasskeyBridge, f: Finish, group: string, extra: { passkeyName?: string; backup?: Prompt["backup"] } = {}): Promise<unknown> {
+  const ready = {
+    walletReady: true,
+    ...(extra.passkeyName ? { passkeyName: extra.passkeyName } : {}),
+    ...(extra.backup ? { backup: { ...extra.backup, ...("redirect" in f ? { validUntil: Date.now() + REDIRECT_VALID_MS } : {}) } } : {}),
+  };
+  if ("redirect" in f) return bridge.call("redirect", [f.redirect], { title: "Connected", detail: [`Returning you to ${f.to}…`], action: "", ...ready }, { group });
+  return bridge.call("show", [], { ...f.show, ...ready }, { group });
+}
+
+/** The step that sends the human to their recovery phrase. The words are never in it. */
+function backupStep(credentialId: string, synced: boolean | undefined, client?: string, reconnected = false): NonNullable<Prompt["backup"]> {
+  return {
+    credentialId,
+    detail: [
+      "If you lose this passkey, your recovery phrase is the only way back into this wallet.",
+      ...(synced === false ? ["This passkey isn't synced to a cloud account, so losing this device would lose the wallet."] : []),
+      "The next page works the words out on your device and doesn't send them anywhere, including to your agent.",
+      ...(reconnected ? ["If your balance is still empty after a minute, your wallet may be one of Bitdrum's earliest: that page can show its words too."] : []),
+    ],
+    action: client ? `Continue to ${client}` : "Continue",
+  };
+}
+
+/** A name that tells this passkey from the human's other Bitdrum passkeys. */
+function passkeyLabel(record: { label?: string; createdAt?: string }): string | undefined {
+  const created = record.createdAt ? new Date(record.createdAt) : undefined;
+  if (!created || Number.isNaN(created.getTime())) return undefined;
+  return `${record.label ?? "Bitdrum"} wallet · ${created.toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" })} UTC`;
 }
 
 export function connectorPrompt(title: string, url: string, signedOut = false): Prompt {

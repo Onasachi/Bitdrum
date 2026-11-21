@@ -54,7 +54,7 @@ Bitdrum can also hold USD₮ itself, through [Tether's Wallet Development Kit](h
 | How you pay | *"Send Kofi 20 USD₮ on Tron"* | *"Send Kofi 20 USD₮ on Plasma"* |
 | Settlement | Read back through Tether's WDK Indexer | Read back from the chain |
 
-Both are off until you configure them (see [Configuration](#configuration)). Your passkey derives the key for these wallets exactly as it does for the Lightning wallet: there is still no seed phrase.
+Both are off until you configure them (see [Configuration](#configuration)). Your passkey derives the key for these wallets exactly as it does for the Lightning wallet, so the same recovery phrase restores them (see [Back up your wallet](#back-up-your-wallet)).
 
 ## What you can ask Claude
 
@@ -71,7 +71,7 @@ Both are off until you configure them (see [Configuration](#configuration)). You
 ## Get started
 
 1. **Add the connector** on claude.ai (web or desktop): *Settings → Connectors → Add custom connector* → `https://bitdrum.xyz/mcp` → Authentication **Sign in now** → **Connect**.
-2. **Create your wallet:** Bitdrum opens; tap **Create my wallet** and confirm with Face ID (or Touch ID / a security key). Your passkey *is* your wallet key: there's no seed phrase to write down. Already have a wallet? Tap **Sign in**.
+2. **Create your wallet:** Bitdrum opens; tap **Create my wallet** and confirm with Face ID (or Touch ID / a security key). Your passkey *is* your wallet key, and Bitdrum then offers a recovery phrase to save in case you lose it. Already have a wallet? Tap **Sign in**.
 3. **Say "Bitdrum help"** in a new chat for a guided menu (below). It works anywhere Claude runs, including the Claude iPhone and Android apps. When Claude needs your approval, it gives you a link; tap it and confirm with Face ID.
 
 Requires a passkey with PRF support: iOS 18+, recent Chrome, Safari or Edge; iCloud Keychain, Google Password Manager, 1Password or a FIDO2 key.
@@ -235,7 +235,8 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `BITDRUM_PASSPHRASE` | — | Scripted `setup --mnemonic` only. The server refuses it: it would sit where your agent can read it |
 | `BITDRUM_APPROVAL` | `auto` | `auto` = passkey, else a code. Or force `passkey` or `code`. `elicit` uses your MCP client's own approval dialog: the client itself could approve, so not for real money. Hosted mode only allows passkeys |
 | `BITDRUM_PARTNER_FEE_PCT` | `0.5` | Label for the sats-funded payout fee (see Fees) |
-| `BITDRUM_EVM_CHAINS` | — | Turns on the EVM USD₮ balance: `all`, or a list like `ethereum,plasma,stable` |
+| `BITDRUM_EVM_CHAINS` | — | Turns on the EVM USD₮ balance: `all`, or a list like `ethereum,plasma,stable`. Mainnet only. A value it doesn't recognize stops the server at startup |
+| `EVM_RPC_<CHAIN>` | a public RPC | Your own RPC URL for one chain, e.g. `EVM_RPC_ARBITRUM` |
 | `GASFREE_API_KEY` / `GASFREE_API_SECRET` | — | Turn on the Tron USD₮ balance; set both or neither. On regtest, `TESTNET_`-prefixed (Tron Nile) |
 | `TRONGRID_API_KEY` | — | Optional TronGrid key for Tron reads |
 | `WDK_API_KEY` | — | Optional key for Tether's WDK Indexer, used to confirm Tron USD₮ settlement |
@@ -244,11 +245,35 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 
 A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a "did you mean" message instead of silently using defaults. `.env` in the repo root or `src/` is loaded automatically; `LIGHTPAY_*` names from before the rename still work.
 
+## Back up your wallet
+
+Open `/recovery` on your Bitdrum site (for example https://bitdrum.xyz/recovery) and approve with your passkey. It shows the 12 words your wallet is made from. Write them on paper.
+
+- **The page keeps them on your device.** It works them out in your browser and doesn't send them anywhere. To check they're this wallet's it sends only a signature from your passkey, and it won't show words that don't match. No tool gives them to your agent. While your wallet is unlocked, the hosted server does hold the same key in memory to make payments.
+- **Never paste them into a chat, including Claude.** Anyone with the words has the wallet. If an AI assistant can see or control your browser, turn it off first.
+
+| If this happens | What gets you back |
+|---|---|
+| You lose your passkey or device | Your recovery phrase |
+| The bitdrum.xyz domain or server goes away | Your recovery phrase |
+| The server's disk is lost or restored from an older snapshot | Your passkey: **Sign in**, then **Reconnect**. Your balance returns; saved payees, limits and history may not. A passkey that isn't ES256 (some Windows Hello keys) can't reconnect, so it needs the phrase |
+| You send USDT on a network Bitdrum doesn't list (like Base), another token, or want leftover gas coins | Your recovery phrase, in a standard wallet |
+
+**Restoring.** For USDT and any other EVM coin, enter the words in a standard wallet such as MetaMask or Rabby: its first account (`m/44'/60'/0'/0/0`) is your Bitdrum `0x` address on every EVM network. For sats and Bitcoin USD, run Bitdrum yourself: put your own [Breez API key](https://breez.technology/request-api-key/) in `.env`, then enter the words when asked.
+
+```sh
+BITDRUM_NETWORK=mainnet BITDRUM_KEYS=mnemonic node dist/cli.js setup --import
+```
+
+A wallet from Bitdrum's first hour uses a different key. If yours is still empty a minute after reconnecting, `/recovery` shows its other set of words: restore each and use the one with a balance.
+
+Some networks have two USDT contracts, and an exchange may send the older bridged one (on Optimism it's the larger). Bitdrum shows it as `<chain>-bridged`, for example `optimism-bridged`, and can pay it out.
+
 ## Security notes
 
 See [SECURITY.md](SECURITY.md) for the threat model, the October 2026 audit findings and how each was handled, and the known limits.
 
-- A passkey that syncs (iCloud Keychain, Google Password Manager) is also your wallet backup. A hardware key isn't: register a second one, or self-host in mnemonic mode, if you can't risk losing it.
+- A passkey that syncs (iCloud Keychain, Google Password Manager) survives losing a device. A hardware key doesn't, and a second passkey is a separate, empty wallet rather than a backup. Either way, save your recovery phrase (see "Back up your wallet").
 - Confirmation codes are kept in server memory and sent by macOS notification or ntfy. Only when neither delivers do they fall back to the server log, which an agent on the same machine may be able to read.
 - An approval covers the payment the human saw: if the stored quote changes before sending, the payment fails instead of going out.
 - Each wallet takes at most 120 tool calls a minute (30 for calls that reach the network, create invoices or prompt you). Tool limits persist across runtime eviction and restarts, with atomic admission across connections. Sign-ups and OAuth registrations have per-address and global limits. MCP sessions include opening and closing transports in the 10-per-user limit; excess concurrent openings receive `429` and may retry.

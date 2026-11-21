@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="google" content="notranslate">
+<meta name="robots" content="noindex">
+<title>Bitdrum Recovery Phrase</title>
+<meta name="theme-color" content="#17140f">
+<link rel="icon" href="/assets/favicon.png" type="image/png">
+<link rel="stylesheet" href="/assets/brand.css">
+<style>
+  body { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+  main { width: 100%; max-width: 480px; padding: 30px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); }
+  .lockup { font-size: 19px; margin-bottom: 24px; }
+  h1 { font-size: 24px; line-height: 1.2; margin: 0 0 12px; }
+  p { color: var(--body); margin: 0 0 16px; }
+  .btn { margin-top: 10px; }
+  .btn-quiet { color: var(--muted); font-weight: 500; }
+  .btn-quiet:hover { color: var(--ink); }
+
+  .rules { list-style: none; padding: 0; margin: 0 0 18px; border-top: 1px solid var(--line); font-size: 15px; color: var(--body); }
+  .rules li { padding: 10px 0; border-bottom: 1px solid var(--line); }
+
+  .words { list-style: none; counter-reset: word; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 0; margin: 0 0 14px; font-family: var(--mono); font-size: 15px; color: var(--ink); }
+  .words li { counter-increment: word; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); overflow-wrap: anywhere; }
+  .words li::before { content: counter(word) "."; display: inline-block; min-width: 2.5em; color: var(--muted); font-size: 12px; }
+
+  .field { display: block; width: 100%; margin: 0 0 8px; padding: 12px 14px; font: inherit; font-family: var(--mono); font-size: 16px; color: var(--ink); background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius); }
+  .note { font-size: 14px; color: var(--muted); }
+  .ok { color: var(--settled); }
+  .warn { color: var(--danger); }
+</style>
+</head>
+<body>
+<main>
+  <div class="lockup">
+    <img class="mark" src="/assets/favicon.png" alt="" width="24" height="24">
+    <span class="wordmark">bitdrum</span>
+  </div>
+  <div id="view"><h1>Loading…</h1></div>
+  <noscript><p class="warn">This page needs JavaScript to work out your words on this device.</p></noscript>
+</main>
+<script>
+  const CONFIG = __CONFIG__;
+  const WORDLIST = __WORDS__;
+  const HIDE_AFTER_MS = 5 * 60_000;
+  // A little under the server's five minutes.
+  const TICKET_MS = 4 * 60_000;
+  const view = document.getElementById("view");
+  const utf8 = new TextEncoder();
+  const count = CONFIG.fallback.bytes === 32 ? 24 : 12;
+  const base64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const fromBase64url = (text) => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  // Sent here from one wallet's backup step: only that wallet's passkey may answer. A #fragment never reaches the server.
+  const wanted = /^#c=([\w-]{16,1364})$/.exec(location.hash)?.[1];
+  let hideTimer;
+  let ticket = null;
+
+  function el(tag, props = {}, text) {
+    const n = Object.assign(document.createElement(tag), props);
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+  function screen(...children) {
+    clearTimeout(hideTimer);
+    view.replaceChildren(...children);
+    window.scrollTo(0, 0);
+  }
+  const heading = (t) => el("h1", {}, t);
+  const para = (t, className = "") => el("p", { className }, t);
+  function button(label, kind, onClick) {
+    const b = el("button", { type: "button", className: `btn btn-block ${kind}` }, label);
+    b.onclick = onClick;
+    return b;
+  }
+  function rules(lines) {
+    const ul = el("ul", { className: "rules" });
+    for (const line of lines) ul.append(el("li", {}, line));
+    return ul;
+  }
+
+  // BIP39: the entropy, then the first bits of its SHA-256, read 11 bits per word.
+  async function toWords(entropy) {
+    const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", entropy));
+    let bits = "";
+    for (const b of entropy) bits += b.toString(2).padStart(8, "0");
+    bits += sum[0].toString(2).padStart(8, "0").slice(0, entropy.length / 4);
+    const words = [];
+    for (let i = 0; i < bits.length; i += 11) words.push(WORDLIST[parseInt(bits.slice(i, i + 11), 2)]);
+    return words.join(" ");
+  }
+
+  // The same commitment the server recorded when this wallet was created.
+  async function commitment(words) {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode(`bitdrum/wallet-check/v1\nmnemonic\n${words}\n`)));
+    return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  // Fetched ahead of the tap: some browsers refuse a passkey prompt that doesn't directly follow one.
+  async function getTicket() {
+    ticket = null;
+    const res = await fetch("/recovery/challenge", { method: "POST", cache: "no-store", credentials: "omit" });
+    if (!res.ok) throw new Error("Bitdrum couldn't start the check just now. Try again.");
+    ticket = { value: (await res.json()).challenge, at: Date.now() };
+  }
+
+  async function passkey(challenge, salts, only) {
+    const prfEval = { first: utf8.encode(salts[0]) };
+    if (salts[1]) prfEval.second = utf8.encode(salts[1]);
+    const credential = await navigator.credentials.get({
+      publicKey: {
+        challenge,
+        rpId: CONFIG.rpId,
+        allowCredentials: only ? [{ type: "public-key", id: only }] : [],
+        userVerification: "required",
+        hints: ["client-device"],
+        extensions: { prf: { eval: prfEval } },
+      },
+    });
+    if (!credential) throw new Error("No passkey answered.");
+    const results = credential.getClientExtensionResults().prf?.results;
+    if (!results?.first) throw Object.assign(new Error("This passkey can't produce a recovery phrase."), { name: "NoPrf" });
+    const outputs = new Map([[salts[0], new Uint8Array(results.first)]]);
+    if (salts[1] && results.second) outputs.set(salts[1], new Uint8Array(results.second));
+    const r = credential.response;
+    const id = new Uint8Array(credential.rawId);
+    return {
+      id,
+      outputs,
+      flags: new Uint8Array(r.authenticatorData)[32],
+      // Proves this passkey to the server. The PRF outputs, which the words come from, stay here.
+      proof: {
+        credentialId: base64url(id),
+        authenticatorData: base64url(new Uint8Array(r.authenticatorData)),
+        clientDataJSON: base64url(new Uint8Array(r.clientDataJSON)),
+        signature: base64url(new Uint8Array(r.signature)),
+      },
+    };
+  }
+
+  async function recordsFor(challenge, proof) {
+    const res = await fetch("/recovery/record", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      credentials: "omit",
+      body: JSON.stringify({ challenge, ...proof }),
+    });
+    if (!res.ok) throw new Error("Bitdrum couldn't check this passkey just now. Try again.");
+    return (await res.json()).records;
+  }
+
+  const tap = (title, detail, label) => new Promise((resolve) => screen(heading(title), para(detail), button(label, "btn-primary", resolve)));
+
+  function start() {
+    getTicket().catch(() => {});
+    screen(
+      heading("Save your recovery phrase"),
+      para(`${count} words that restore this wallet if you lose your passkey or can't reach Bitdrum.`),
+      rules([
+        "Anyone who sees these words can take your money. Write them on paper and keep it somewhere safe.",
+        "Never paste them into Claude, a chat, an email or a website. Bitdrum will never ask for them.",
+        "If an AI assistant can see or control this browser, turn it off first.",
+        "This page works them out on your device and doesn't send them anywhere. While your wallet is unlocked, Bitdrum's server holds the same key in memory to make payments.",
+      ]),
+      button("Show my recovery phrase", "btn-primary", reveal),
+    );
+  }
+
+  function failed(message) {
+    getTicket().catch(() => {});
+    screen(heading("Not shown"), para(message, "warn"), button("Try again", "btn-primary", reveal), button("Back", "btn-quiet", start));
+  }
+
+  function explain(e) {
+    if (e && e.name === "NotAllowedError") return failed("The passkey prompt was cancelled or timed out.");
+    failed(e && e.name === "NoPrf" ? e.message : `Something went wrong: ${e && e.message ? e.message : e}`);
+  }
+
+  // This passkey's output for one wallet. A browser may have returned only one of the two asked for, and a new prompt needs a new tap.
+  async function outputFor(first, salt) {
+    if (!first.outputs.has(salt)) {
+      await tap("One more check", "These words need one more passkey check.", "Continue with passkey");
+      const again = await passkey(crypto.getRandomValues(new Uint8Array(32)), [salt], first.id);
+      first.outputs.set(salt, again.outputs.get(salt));
+    }
+    return first.outputs.get(salt);
+  }
+
+  async function reveal() {
+    try {
+      if (!ticket || Date.now() - ticket.at > TICKET_MS) {
+        await getTicket();
+        await tap("Ready", "Continue with the passkey of the wallet you want to back up.", "Continue with passkey");
+      }
+      const challenge = ticket.value;
+      ticket = null;
+      screen(heading("Waiting for your passkey…"), para("Use the passkey of the wallet you want to back up."));
+      const salts = [CONFIG.fallback.salt, ...CONFIG.older.map((o) => o.salt)].slice(0, 2);
+      const first = await passkey(fromBase64url(challenge), salts, wanted ? fromBase64url(wanted) : undefined);
+      const records = await recordsFor(challenge, first.proof);
+      if (records.length === 0) return noRecord(first);
+      let awaitingUnlock = false;
+      for (const record of records) {
+        if (!record.walletCheck) {
+          awaitingUnlock = true;
+          continue;
+        }
+        const words = await toWords((await outputFor(first, record.salt)).slice(0, record.bytes));
+        if ((await commitment(words)) !== record.walletCheck) continue;
+        if (!record.rebuilt) return show(words, first.flags, { checked: true, createdAt: record.createdAt });
+        // Rebuilt from this passkey after a restore, so matching proves nothing about which wallet it was first used for.
+        const others = CONFIG.older.filter((o) => o.salt !== record.salt);
+        return openSet(first, [record, ...others], 0, others.length
+          ? "Reconnected after a server restore. These are the words of the wallet you're using now. If your balance came back, they're right. If it's still empty after a minute, your wallet may be one of Bitdrum's earliest: use the other set."
+          : "Reconnected after a server restore. These are the words of the wallet you're using now. If your balance came back, they're right.");
+      }
+      failed(awaitingUnlock
+        ? "Bitdrum can't confirm these words yet. Unlock your wallet once by asking your agent for your balance, then come back."
+        : "These words don't match the wallet Bitdrum has for this passkey, so they aren't shown. Writing down the wrong words would be worse than none.");
+    } catch (e) {
+      explain(e);
+    }
+  }
+
+  // Bitdrum's earliest wallets came from the same passkey under another label. Only the balance can say which one this is.
+  async function openSet(first, sets, i, firstNote) {
+    try {
+      const set = sets[i];
+      const words = await toWords((await outputFor(first, set.salt)).slice(0, set.bytes));
+      show(words, first.flags, {
+        checked: false,
+        note: i === 0 ? firstNote : "Not confirmed. This set is for Bitdrum's earliest wallets. Restore it in a wallet and check your balance.",
+        other: sets.length > 1 ? { label: i === 0 ? "Show the other set of words" : "Back to the first set", go: () => openSet(first, sets, i === 0 ? 1 : 0, firstNote) } : undefined,
+      });
+    } catch (e) {
+      explain(e);
+    }
+  }
+
+  function noRecord(first) {
+    const sets = [CONFIG.fallback, ...CONFIG.older];
+    screen(
+      heading("Bitdrum has no record of this passkey"),
+      para("That can happen after a server restore. Without a record, Bitdrum can't confirm which words are your wallet's."),
+      rules(["Best: sign in to Bitdrum with this passkey, choose Reconnect, and check that your balance came back.", "If you can't, you can still see the words here. Restore them in a wallet and check your balance before relying on them."]),
+      el("a", { className: "btn btn-block btn-primary", href: "/#get-started" }, "Go to Bitdrum to reconnect"),
+      button("Show the words anyway", "btn-quiet", () => openSet(first, sets, 0, sets.length > 1
+        ? "Not confirmed. Bitdrum's earliest wallets used a different key, so this passkey can open two wallets. This is the one almost everyone has. Restore it and check your balance. If it's empty, use the other set."
+        : "Not confirmed. Restore these words in a wallet and check your balance.")),
+    );
+  }
+
+  function show(words, flags, info) {
+    const list = words.split(" ");
+    const grid = el("ol", { className: "words" });
+    for (const word of list) grid.append(el("li", {}, word));
+    const synced = (flags & 0x10) !== 0;
+    const created = info.createdAt && !Number.isNaN(Date.parse(info.createdAt)) ? new Date(info.createdAt).toLocaleDateString(undefined, { dateStyle: "long" }) : null;
+    screen(
+      heading("Your recovery phrase"),
+      info.checked
+        ? para(`Checked: these words match your Bitdrum wallet${created ? ` created ${created}` : ""}.`, "ok")
+        : para(info.note, "warn"),
+      grid,
+      ...(synced ? [] : [para("This passkey isn't synced to a cloud account, so losing this device loses it. These words are your backup.", "warn")]),
+      para("Write them in this order. Don't screenshot them or save them to notes or chat.", "note"),
+      button("I've written them down", "btn-primary", () => confirmCopy(list, words, flags, info)),
+      ...(info.other ? [button(info.other.label, "btn-secondary", info.other.go)] : []),
+      button("Hide", "btn-quiet", start),
+    );
+    hideTimer = setTimeout(start, HIDE_AFTER_MS);
+  }
+
+  function confirmCopy(list, words, flags, info) {
+    const first = crypto.getRandomValues(new Uint32Array(1))[0] % list.length;
+    const step = 1 + (crypto.getRandomValues(new Uint32Array(1))[0] % (list.length - 1));
+    const picks = [first, (first + step) % list.length].sort((a, b) => a - b);
+    const inputs = picks.map((i) => {
+      const input = el("input", { type: "text", className: "field", autocomplete: "off", spellcheck: false, placeholder: `Word ${i + 1}` });
+      input.setAttribute("autocapitalize", "none");
+      input.setAttribute("autocorrect", "off");
+      input.setAttribute("aria-label", `Word ${i + 1}`);
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter") check(); });
+      return input;
+    });
+    const status = para("", "warn");
+    const check = () => {
+      if (picks.every((p, i) => inputs[i].value.trim().toLowerCase() === list[p])) return done(info.checked);
+      status.textContent = "That doesn't match. Check your paper.";
+    };
+    screen(
+      heading("Check your copy"),
+      para(`From your paper, type word ${picks[0] + 1} and word ${picks[1] + 1}.`),
+      ...inputs,
+      status,
+      button("Confirm", "btn-primary", check),
+      button("Show the words again", "btn-quiet", () => show(words, flags, info)),
+    );
+    inputs[0].focus();
+  }
+
+  function done(checked) {
+    screen(
+      heading(checked ? "You're backed up" : "Copy saved, not confirmed"),
+      para(checked ? "Keep the paper safe. To restore this wallet:" : "Restore these words and check your balance before relying on them:", checked ? "ok" : "warn"),
+      rules([
+        "USDT and other EVM coins: enter the words in a standard wallet such as MetaMask or Rabby. Its first account is your Bitdrum 0x address, on every EVM network, including networks Bitdrum doesn't list.",
+        "Sats and Bitcoin USD: run Bitdrum yourself with `bitdrum-mcp setup --import` and enter the words there.",
+      ]),
+      button("Done", "btn-primary", start),
+    );
+  }
+
+  if (!window.PublicKeyCredential) {
+    screen(heading("Passkeys aren't available here"), para("Open this page in the browser or on the device where you use your Bitdrum passkey.", "warn"));
+  } else {
+    start();
+  }
+</script>
+</body>
+</html>

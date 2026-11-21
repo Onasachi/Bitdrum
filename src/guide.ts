@@ -55,13 +55,18 @@ const MENU: Record<string, MenuOption> = {
     say: "What are my spending limits?",
     what_happens: "Per-payment and daily caps. Lowering applies at once; raising needs Face ID.",
   },
+  backup: {
+    option: "Back up my wallet",
+    say: "How do I back up my wallet?",
+    what_happens: "Gives you the link to your recovery phrase page. If you lose your passkey, those words are the only way back. Never paste them into a chat, including this one.",
+  },
 };
 
 /**
  * A personalized getting-started menu: the user's wallet state, the most
  * useful next step, and things they can ask, with exact phrases to say.
  */
-export async function buildGuide(service: PaymentService) {
+export async function buildGuide(service: PaymentService, recoveryUrl?: string) {
   let state: Record<string, unknown> | null = null;
   let next: MenuOption;
   let notice: string | undefined;
@@ -85,7 +90,7 @@ export async function buildGuide(service: PaymentService) {
     next = MENU.balance!;
   }
 
-  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", "history", "limits"];
+  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
   return {
     welcome:
       "Bitdrum is your Bitcoin wallet inside Claude. Pay people in sats or Bitcoin USD over Lightning, following your approved limits and trusted-payee settings.",
@@ -95,6 +100,15 @@ export async function buildGuide(service: PaymentService) {
     menu: order.map((k) => MENU[k]!),
     how_approvals_work:
       "When a payment (or a limit increase, or a switch to Bitcoin USD) needs you, Claude gives you a link. Open it, check the details, and approve with Face ID or Touch ID.",
+    ...(recoveryUrl
+      ? {
+          backup: {
+            page: recoveryUrl,
+            for_the_agent:
+              "If the human asks about backups or losing access, give them this link to open themselves. Never ask for the recovery words or repeat them. If they paste them here, tell them the words are now exposed and to move their funds to a new wallet.",
+          },
+        }
+      : {}),
     present_as:
       "Show the wallet summary in one line, then the menu as a short numbered list of option names (not the full details), and ask what they'd like to do. Lead with suggested_next_step. If there's a notice with a link, show that first.",
   };

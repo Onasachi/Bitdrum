@@ -6,6 +6,7 @@ import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { sendNotice, serveAsset } from "../web/static.js";
+import { RecoveryPage, type RecoverySource } from "./recovery.js";
 
 /**
  * Runs WebAuthn ceremonies for a Node process.
@@ -40,6 +41,22 @@ export interface Prompt {
   tone?: "default" | "pay";
   /** Text shown in a copy box (e.g. a connector URL). */
   copy?: string;
+  /** A wallet is ready for this browser: it remembers that, so its next "connect" leads with signing in. */
+  walletReady?: boolean;
+  /** A clearer name for the passkey that just signed in, where the browser can update it. */
+  passkeyName?: string;
+  /**
+   * Offer the recovery phrase before this job's own screen. The page answers
+   * the job first, so nothing on the server waits while the human writes.
+   */
+  backup?: {
+    detail: string[];
+    action: string;
+    /** The wallet just made: the recovery page asks for this passkey and no other. */
+    credentialId?: string;
+    /** A redirect carries a one-time code. Server time (ms) after which the page stops following it. */
+    validUntil?: number;
+  };
 }
 
 /**
@@ -77,6 +94,8 @@ export interface BridgeOptions {
   openBrowser?: boolean;
   /** What the human approves with on this page: their passkey (default) or their wallet passphrase. */
   factor?: "passkey" | "passphrase";
+  /** Local mode: serve the recovery phrase page. A hosted server serves it itself. */
+  recovery?: Omit<RecoverySource, "origin">;
   log?: (msg: string) => void;
   jobTimeoutMs?: number;
 }
@@ -102,10 +121,15 @@ export class PasskeyBridge {
   private waiters: Array<{ page: string; alive: () => boolean; give: (job: Job | null) => void }> = [];
   /** Group -> the page that claimed its first job. */
   private pins = new Map<string, string>();
+  /** A sign-in in progress that only the browser that started it may use. */
+  private boundTo?: { group: string; browser: string };
   private lastSeen = 0;
   private lastOpened = 0;
+  private readonly recovery?: RecoveryPage;
 
-  constructor(private readonly opts: BridgeOptions) {}
+  constructor(private readonly opts: BridgeOptions) {
+    if (opts.recovery) this.recovery = new RecoveryPage({ ...opts.recovery, origin: () => this.origin });
+  }
 
   /** Session token: identifies this bridge's page and API calls. */
   get sessionToken(): string {
@@ -236,9 +260,20 @@ export class PasskeyBridge {
     return result;
   }
 
+  /**
+   * Until `release(group)`, only the browser holding this id (see `markBrowser`)
+   * can open this page or use its API. Without it, someone could pass the
+   * consent screen themselves and send a victim just the sign-in link. Call it
+   * before the page's link is given to anyone.
+   */
+  bind(group: string, browser: string): void {
+    this.boundTo = { group, browser };
+  }
+
   /** Ends a group started with `call(..., { group })`. */
   release(group: string): void {
     this.pins.delete(group);
+    if (this.boundTo?.group === group) this.boundTo = undefined;
   }
 
   private mayTake(job: Job, page: string): boolean {
@@ -293,11 +328,26 @@ export class PasskeyBridge {
       serveAsset(url.pathname.slice("/assets/".length), res);
       return true;
     }
+    // Takes no session token on purpose: the agent knows that token, and this page must not depend on it.
+    if (this.recovery && (await this.recovery.handle(req, res))) return true;
     if (url.pathname !== "/" && !url.pathname.startsWith("/api/")) return false;
 
     const authed = url.searchParams.get("t") === this.token || req.headers["x-bitdrum-token"] === this.token;
     if (!authed || this.stopped) {
       sendNotice(res, 403, "This link has expired", "Use the latest link from Bitdrum.");
+      return true;
+    }
+    if (this.boundTo && !safeEqual(readCookie(req, browserCookie(this.origin)) ?? "", this.boundTo.browser)) {
+      if (url.pathname === "/") {
+        sendNotice(
+          res,
+          403,
+          "This link only works where it started",
+          "It was opened in a different browser from the one that began this sign-in. If someone sent it to you, don't use it. To connect Bitdrum, start from your own app or the home page, with cookies allowed for this site.",
+        );
+      } else {
+        sendJson(res, { ok: false, error: "This sign-in belongs to another browser." }, 403);
+      }
       return true;
     }
 
@@ -335,7 +385,7 @@ export class PasskeyBridge {
       const job = await this.nextJob(typeof page === "string" ? page.slice(0, 64) : "", res);
       this.lastSeen = Date.now();
       if (res.destroyed) return true;
-      sendJson(res, job ? { id: job.id, claim: job.claim, method: job.method, args: job.args, prompt: job.prompt } : { id: null });
+      sendJson(res, job ? { id: job.id, claim: job.claim, method: job.method, args: job.args, prompt: job.prompt, now: Date.now() } : { id: null });
       return true;
     }
 
@@ -379,6 +429,29 @@ export function serveSdkFile(rel: string, res: http.ServerResponse): void {
   const type = file.endsWith(".wasm") ? "application/wasm" : file.endsWith(".js") ? "text/javascript" : "application/octet-stream";
   res.writeHead(200, { "Content-Type": type, "Cache-Control": "max-age=3600", "X-Content-Type-Options": "nosniff" });
   fs.createReadStream(file).pipe(res);
+}
+
+/** `__Host-` means only this exact https origin can set it, so nothing else can plant a value. */
+const browserCookie = (origin: string) => (origin.startsWith("https://") ? "__Host-bd_browser" : "bd_browser");
+
+function readCookie(req: http.IncomingMessage, name: string): string | undefined {
+  for (const part of (req.headers.cookie ?? "").split(";")) {
+    const eq = part.indexOf("=");
+    if (eq > 0 && part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return undefined;
+}
+
+/**
+ * Gives this browser a private random id (or keeps the one it has, so two tabs
+ * don't cancel each other) and returns it, to `bind` a sign-in to.
+ */
+export function markBrowser(req: http.IncomingMessage, res: http.ServerResponse, origin: string): string {
+  const name = browserCookie(origin);
+  const held = readCookie(req, name);
+  const id = held && /^[\w-]{43}$/.test(held) ? held : crypto.randomBytes(32).toString("base64url");
+  res.setHeader("Set-Cookie", `${name}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600${origin.startsWith("https://") ? "; Secure" : ""}`);
+  return id;
 }
 
 /** The session token a request carries, from `?t=` or the `x-bitdrum-token` header. */
