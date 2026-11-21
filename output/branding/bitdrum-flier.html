@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bitdrum — social flier</title>
+<style>
+  /* Bitdrum Brand Guidelines v1.0 — Paper ground, Archivo display italic,
+     JetBrains Mono for anything a person would verify. Cohesive with
+     bitdrum-x-banner.png and the landing page hero. */
+  @font-face {
+    font-family: Archivo;
+    font-style: normal;
+    font-weight: 100 900;
+    font-stretch: 62% 125%;
+    src: url("../../src/web/assets/archivo-latin.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: Archivo;
+    font-style: italic;
+    font-weight: 100 900;
+    font-stretch: 62% 125%;
+    src: url("../../src/web/assets/archivo-latin-italic.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "JetBrains Mono";
+    font-style: normal;
+    font-weight: 400 700;
+    src: url("../../src/web/assets/jetbrains-mono-latin.woff2") format("woff2");
+  }
+
+  :root {
+    --gold: #f7931a;
+    --on-gold: #17140f;
+    --accent: #e8730c;
+    --bg: #f5f2ec;
+    --surface: #ffffff;
+    --raised: #faf8f4;
+    --ink: #17140f;
+    --body: #4a443b;
+    --muted: #6b6358;
+    --line: #ddd6cb;
+  }
+
+  * { box-sizing: border-box; margin: 0; }
+  html, body { width: 1600px; height: 900px; }
+
+  body {
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    padding: 64px 76px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: Archivo, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  header, footer { display: flex; align-items: baseline; justify-content: space-between; }
+
+  .wordmark {
+    font-size: 42px;
+    font-weight: 850;
+    font-style: italic;
+    font-stretch: 125%;
+    letter-spacing: -0.055em;
+    line-height: 1;
+  }
+
+  .mono {
+    font-family: "JetBrains Mono", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .url { font-size: 19px; font-weight: 500; color: var(--muted); }
+
+  /* --- Body: copy left, the approval moment right --- */
+  main {
+    display: grid;
+    grid-template-columns: 1fr 520px;
+    gap: 64px;
+    align-items: center;
+    padding: 18px 0 22px;
+  }
+
+  .copy { display: grid; gap: 26px; }
+
+  .eyebrow {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 19px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+
+  .display {
+    font-size: 90px;
+    font-weight: 850;
+    font-style: italic;
+    font-stretch: 125%;
+    letter-spacing: -0.05em;
+    line-height: 0.95;
+  }
+  .display .say { color: var(--accent); }
+
+  .lede { max-width: 19em; font-size: 27px; line-height: 1.5; color: var(--body); }
+
+  /* --- Approval card --- */
+  .demo {
+    display: grid;
+    gap: 20px;
+    padding: 34px 36px;
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    background: var(--surface);
+    font-family: "JetBrains Mono", monospace;
+    font-size: 18px;
+    line-height: 1.5;
+  }
+  .demo .turn { color: var(--muted); }
+  .demo .said { font-family: Archivo, sans-serif; font-size: 23px; font-weight: 500; }
+  .demo .rule { padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); }
+  .demo dl { display: grid; gap: 9px; }
+  .demo dl > div { display: flex; justify-content: space-between; gap: 16px; }
+  .demo dt { color: var(--muted); }
+  .demo dd { text-align: right; }
+  .demo .approve {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    margin-top: 4px;
+    padding: 17px 20px;
+    border-radius: 10px;
+    background: var(--gold);
+    color: var(--on-gold);
+    font-family: Archivo, sans-serif;
+    font-size: 20px;
+    font-weight: 700;
+    font-stretch: 110%;
+  }
+
+  footer { padding-top: 26px; border-top: 1px solid var(--line); }
+  .fact { font-size: 19px; font-weight: 500; color: var(--muted); }
+  .fact b { color: var(--ink); font-weight: 700; }
+</style>
+</head>
+<body>
+  <header>
+    <p class="wordmark">bitdrum</p>
+    <p class="url mono">bitdrum.xyz</p>
+  </header>
+
+  <main>
+    <div class="copy">
+      <p class="eyebrow">Bitcoin payments from Claude</p>
+      <h1 class="display">Your agent pays people.<br><span class="say">You say when.</span></h1>
+      <p class="lede">A self-custodial Bitcoin wallet your AI agent can use — but can&rsquo;t drain.</p>
+    </div>
+
+    <div class="demo">
+      <p class="turn">you</p>
+      <p class="said">Send Amaka 5,000 sats for the logo revisions.</p>
+      <p class="rule">bitdrum · quote</p>
+      <dl>
+        <div><dt>to</dt><dd>amaka@bitdrum.cash</dd></div>
+        <div><dt>amount</dt><dd>5,000 sats</dd></div>
+        <div><dt>fee</dt><dd>~3 sats</dd></div>
+      </dl>
+      <p class="approve"><span>Approve with Face ID</span><span>→</span></p>
+    </div>
+  </main>
+
+  <footer>
+    <p class="fact mono"><b>Lightning</b> · Spark · on-chain</p>
+    <p class="fact mono">sats or <b>dollars</b></p>
+    <p class="fact mono">your passkey <b>is</b> the key</p>
+  </footer>
+</body>
+</html>

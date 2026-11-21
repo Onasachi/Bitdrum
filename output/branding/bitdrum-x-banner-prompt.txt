@@ -1,0 +1,19 @@
+Mode: Built-in image generation tool
+Asset: bitdrum-x-banner.png
+
+Use case: ads-marketing.
+Create a finished, premium X / Twitter profile header for BITDRUM, a Bitcoin payments wallet for AI assistants. Output one extremely wide 3:1 raster banner, ideally 3000 x 1000 pixels. This is the actual flat upload-ready artwork, not a screenshot of an X profile, not a device mockup.
+
+Art direction: editorial tech brand, confident and simple. Solid warm ivory background #f5f2ec, nearly black ink #17140f, restrained burnt orange #c7740b and vivid orange #f7931a accents. Beautiful extremely sharp typography resembling Archivo ExtraBold Italic for the headline, clean modern sans serif for small copy. Flat, spacious, professional. No neon, no financial charts, no coin imagery, no gradients, no sci-fi effects.
+
+Layout:
+- Small lowercase black bold italic wordmark "bitdrum" at upper left, with generous margins.
+- Keep the lower-left 23% of the banner completely empty ivory, because the X profile avatar will overlap that area. Do not draw an avatar, a circle, or placeholder.
+- Put the dominant headline in the central area, beginning around 25% of the width, clearly legible at mobile header size. Two lines exactly. First line black: "Your agent pays people." Second line burnt orange: "You say when."
+- Below the headline, smaller black supporting line exactly: "Bitcoin payments from Claude."
+- At the far right, a single compact, refined flat Claude-style conversation panel, cream-white surface, subtle thin warm-gray border, slight round corners, no dramatic shadow, occupying no more than 23% of total width. It should support the headline, never dominate it. Panel heading "Claude" in black serif. Small light gray user bubble "Send Amaka 5,000 sats". Under it a small subdued label "Bitdrum". Then large clear "5,000 sats" and an orange rounded button labelled "Review & approve". Only those few UI elements; no tiny text or illegible fake interface.
+- Small website text "bitdrum.xyz" at upper right.
+- Keep all words away from the outer edges and comfortably within the header's crop-safe middle area. Main tagline must be visually dominant.
+
+Text must be letter-perfect, no duplicate words, no other copy. Clean generous whitespace. Cohesive with a premium product explainer, communicative human approval rather than speculation or trading.
+

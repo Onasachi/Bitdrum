@@ -9,5 +9,13 @@ coverage/
 # local wallet data (never commit seeds)
 .bitdrum/
 
-# Remotion intro video: 1.3 GB of node_modules, and renders are rebuilt locally
-video/
+# Remotion intro video: keep the finished film, not the project that builds it.
+# `video/*` rather than `video/`, so the negations below can still match.
+# video/.gitignore also excludes out/ and, being the closer file, wins; the
+# three files below were added once with -f and stay tracked from then on.
+video/*
+!video/out/
+video/out/*
+!video/out/bitdrum-intro.mp4
+!video/out/bitdrum-poster.png
+!video/out/bitdrum-intro.srt
