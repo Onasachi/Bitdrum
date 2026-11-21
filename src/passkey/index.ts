@@ -64,6 +64,7 @@ export function recoveryRecord(dataDir: string, credentialId: string): StoredRec
     ...recoveryParams(meta.derivation, meta.label),
     walletCheck: meta.walletCheck ?? null,
     createdAt: meta.createdAt,
+    ...(meta.rebuilt ? { rebuilt: true } : {}),
     publicKeys: meta.publicKeys,
     publicKeyAlg: meta.publicKeyAlg,
   };
@@ -96,6 +97,12 @@ interface PasskeyMeta {
   publicKeyAlg?: number;
   /** Missing on every wallet from before native derivation: those are `breez`. */
   derivation?: PasskeyDerivation;
+  /**
+   * Rebuilt from the passkey after the original record was lost. Its
+   * commitment came from the same passkey, so unlike an original one it can't
+   * confirm this is the wallet the passkey was first used for.
+   */
+  rebuilt?: boolean;
   createdAt: string;
 }
 
@@ -361,15 +368,15 @@ export class PasskeyKeys {
    * derives, so like a sign-up it can only ever open the presenter's own
    * wallet: it creates a new record and never touches an existing one.
    *
-   * The same passkey under another label is another wallet, and the record
-   * that said which is gone. With `holdsFunds`, an older label's wallet that
-   * holds anything is the one used: otherwise the human would get an empty
-   * wallet, and a recovery phrase for it, while their money sat in the other.
+   * The earliest wallets used another label, so this passkey may have been
+   * used for a different wallet than the one rebuilt here. Nothing on the
+   * server can tell any more, so the record says it was rebuilt, and the
+   * recovery page won't certify its words.
    */
-  async adopt(who: PasskeyIdentity, group: string, holdsFunds?: (seed: WalletSeed) => Promise<boolean>): Promise<void> {
+  async adopt(who: PasskeyIdentity, group: string): Promise<void> {
     if (fs.existsSync(this.metaPath)) throw new Error(`A passkey wallet already exists at ${this.metaPath}; refusing to overwrite it.`);
     const credentialId = new Uint8Array(Buffer.from(who.credentialId, "base64url"));
-    let label = this.opts.label ?? DEFAULT_LABEL;
+    const label = this.opts.label ?? DEFAULT_LABEL;
     const native = this.opts.derivation === "native";
     const prompt: Prompt = {
       title: "Reconnect your wallet",
@@ -386,19 +393,8 @@ export class PasskeyKeys {
       proof = await this.assertFor(credentialId, prompt, group, WALLET_SALT);
       seed = { type: "mnemonic", mnemonic: passkeyMnemonic(proof.answer.walletPrf!) };
     } else {
-      const labels = [label, ...(holdsFunds ? OLDER_LABELS.filter((l) => l !== label) : [])];
-      const { seeds } = await this.provider.withPrompt(prompt, () => this.provider.deriveSeeds(labels, { allowCredentials: [credentialId] } as DeriveSeedOptions), group);
-      // Breez's derivation: the first 16 bytes of the label's PRF, as BIP39 entropy. A test holds the SDK to this.
-      const wallets = seeds.map((prf): WalletSeed => ({ type: "mnemonic", mnemonic: entropyToMnemonic(prf.subarray(0, 16), wordlist) }));
-      let chosen = 0;
-      for (let i = 1; i < wallets.length; i++) {
-        if (await holdsFunds!(wallets[i]!)) {
-          chosen = i;
-          break;
-        }
-      }
-      seed = wallets[chosen]!;
-      label = labels[chosen]!;
+      const res = await this.provider.withPrompt(prompt, () => this.client.signIn({ label, allowCredentials: [credentialId] }), group);
+      seed = res.wallet.seed;
       proof = await this.assertFor(credentialId, { title: "Confirm it's your wallet", detail: ["One more passkey check to enable payment approvals."], action: "Continue with passkey" }, group);
     }
     // Every ceremony of this reconnect must be the passkey that signed in.
@@ -413,6 +409,7 @@ export class PasskeyKeys {
       approvalKeyHash: sha256(proof.answer.prf).toString("hex"),
       walletCheck: walletCheck(seed),
       ...(native ? { derivation: "native" as const } : {}),
+      rebuilt: true,
       createdAt: new Date().toISOString(),
     };
     // A signature can only reveal the public key of an ES256 passkey.

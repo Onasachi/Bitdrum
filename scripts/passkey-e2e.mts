@@ -16,6 +16,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PasskeyBridge } from "../src/passkey/bridge.ts";
 import { PasskeyKeys } from "../src/passkey/index.ts";
 import { PassphraseKeys } from "../src/wallet/passphrase.ts";
 import { createSeed } from "../src/wallet/seed.ts";
@@ -340,11 +341,27 @@ try {
   await until(`!!document.querySelector("ol.words")`, "the words of a passkey with no record");
   const newerGuess = await shownWords();
   check(newerGuess !== noRecord.phrase && /Not confirmed/.test(await evaluate(`document.querySelector("#view").innerText`)) && !/Checked/.test(await evaluate(`document.querySelector("#view").innerText`)), "the unconfirmed words are never called checked");
-  await tapButton("My wallet is from 29 October 2026 or earlier");
+  await tapButton("Show the other set of words");
   await until(`[...document.querySelectorAll("ol.words li")].map((x) => x.textContent).join(" ") !== ${JSON.stringify(newerGuess)}`, "the older wallet's words");
   check((await shownWords()) === noRecord.phrase, "and a wallet from before the rename can still get its real words");
   void defaultRecord;
   await noRecord.keys.close();
+
+  // Some browsers return only one of the two PRF outputs: the other set then takes one more prompt.
+  const oneOutput = await freshWallet({ label: "LightPay" });
+  fs.rmSync(oneOutput.file);
+  await openRecovery(oneOutput.keys);
+  await evaluate(`(() => { const real = PublicKeyCredential.prototype.getClientExtensionResults; PublicKeyCredential.prototype.getClientExtensionResults = function () { const r = real.call(this); if (r.prf?.results) delete r.prf.results.second; return r; }; })()`);
+  await tapButton("Show my recovery phrase");
+  await until(`document.querySelector("#view h1").textContent === "Bitdrum has no record of this passkey"`, "the no-record screen");
+  await tapButton("Show the words anyway");
+  await until(`!!document.querySelector("ol.words")`, "the first set");
+  await tapButton("Show the other set of words");
+  await until(`document.querySelector("#view h1").textContent === "One more check"`, "the extra prompt");
+  await tapButton("Continue with passkey");
+  await until(`!!document.querySelector("ol.words")`, "the other set");
+  check((await shownWords()) === oneOutput.phrase, "a browser that returns one PRF output still reaches the older wallet's words");
+  await oneOutput.keys.close();
 
   // Sent from one wallet's backup step, the page asks for that wallet's passkey even if the device has another.
   const walletA = await freshWallet();
@@ -356,6 +373,25 @@ try {
   await until(`!!document.querySelector("ol.words")`, "the words for the named passkey");
   check((await shownWords()) === walletA.phrase, "a backup link opens the wallet it was made for, not another passkey on the device");
   await walletB.keys.close();
+
+  // The backup step before a redirect: nothing stays open on the server, and an expired code isn't followed.
+  const late = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", openBrowser: false });
+  await late.start();
+  await page("Page.navigate", { url: late.url });
+  await late.call("redirect", ["http://localhost:1/never"], {
+    title: "Connected",
+    detail: ["Returning you…"],
+    action: "",
+    walletReady: true,
+    backup: { detail: ["Save it."], action: "Continue", validUntil: Date.now() - 1_000 },
+  });
+  check(!late.busy, "the backup step leaves no job open on the server");
+  await until(`document.querySelector("#view h1").textContent === "Save your recovery phrase"`, "the backup step");
+  await tapButton("Continue");
+  await until(`document.querySelector("#view h1").textContent === "Connect again"`, "the expired-code screen");
+  await new Promise((r) => setTimeout(r, 21_000)); // past one idle poll
+  check((await heading()) === "Connect again", "an expired code isn't followed, and the instruction stays on screen");
+  await late.stop();
 
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
   pressing = true;

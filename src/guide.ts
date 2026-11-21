@@ -58,7 +58,7 @@ const MENU: Record<string, MenuOption> = {
   backup: {
     option: "Back up my wallet",
     say: "How do I back up my wallet?",
-    what_happens: "Gives you the link to your recovery phrase page. If you lose your passkey, those words are the only way back. Only you see them: never paste them into a chat, including this one.",
+    what_happens: "Gives you the link to your recovery phrase page. If you lose your passkey, those words are the only way back. Never paste them into a chat, including this one.",
   },
 };
 

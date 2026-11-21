@@ -14,7 +14,6 @@ import { OAuthServer } from "../src/oauth.js";
 import { PasskeyBridge, type Prompt } from "../src/passkey/bridge.js";
 import { DEFAULT_LABEL, WALLET_SALT, olderRecoveryParams, recoveryParams, recoveryRecord } from "../src/passkey/index.js";
 import { RecoveryPage, recoveryPage, type RecoverySource } from "../src/passkey/recovery.js";
-import type { WalletSeed } from "../src/wallet/types.js";
 
 const ORIGIN = "https://bitdrum.example";
 const sha256 = (v: Uint8Array | string) => crypto.createHash("sha256").update(v).digest();
@@ -69,9 +68,9 @@ function human(auth: Auth, opts: { decline?: boolean } = {}) {
   return calls;
 }
 
-function hub(holdsFunds: (seed: WalletSeed) => Promise<boolean> = async () => false) {
+function hub() {
   const config = loadConfig({ BITDRUM_HOME: temp() });
-  const h = new Hub(config, { origin: ORIGIN, maxActive: 5, idleMs: 60_000, holdsFunds });
+  const h = new Hub(config, { origin: ORIGIN, maxActive: 5, idleMs: 60_000 });
   hubs.push(h);
   return { hub: h, config, dir: (id: string) => path.join(config.dataDir, "users", id) };
 }
@@ -206,17 +205,34 @@ describe("the recovery page", () => {
     expect((await call(page, "/recovery/record", "POST", "not json")).status).toBe(400);
     expect((await call(page, "/recovery/record", "POST", { ...proof(owner, await challenge(page)), credentialId: "../../etc/passwd-aaaaaaaa" })).status).toBe(400);
     expect((await call(page, "/recovery/record", "POST", "x".repeat(20_000))).status).toBe(400);
-    const limited = new RecoveryPage(source({ allow: () => false }));
-    expect((await call(limited, "/recovery/challenge", "POST")).status).toBe(429);
-    expect((await call(limited, "/recovery/record", "POST", {})).status).toBe(429);
     expect((await call(page, "/recovery/record")).handled).toBe(false);
     expect((await call(page, "/elsewhere")).handled).toBe(false);
   });
 
-  it("holds at most a fixed number of open challenges", async () => {
+  it("can't be locked for everyone by asking for challenges", async () => {
     const page = new RecoveryPage(source());
-    for (let i = 0; i < 5_000; i++) expect((await call(page, "/recovery/challenge", "POST")).status).toBe(200);
-    expect((await call(page, "/recovery/challenge", "POST")).status).toBe(503);
+    const internal = page as unknown as { spent: Map<string, number>; issue(): string; take(c: string): boolean };
+    for (let i = 0; i < 50_000; i++) internal.issue();
+    // Issuing stores nothing, and a real user still gets through afterward.
+    expect(internal.spent.size).toBe(0);
+    expect(JSON.parse((await call(page, "/recovery/record", "POST", proof(owner, await challenge(page)))).body).records).toHaveLength(1);
+
+    // Spent ones are remembered, within a fixed size.
+    for (let i = 0; i < 20_100; i++) expect(internal.take(internal.issue())).toBe(true);
+    expect(internal.spent.size).toBeLessThanOrEqual(20_000);
+  });
+
+  it("only accepts challenges it issued, unaltered", async () => {
+    const page = new RecoveryPage(source());
+    const internal = page as unknown as { take(c: string): boolean };
+    const real = await challenge(page);
+    const raw = Buffer.from(real, "base64url");
+    raw[0]! ^= 1; // a later expiry, say
+    expect(internal.take(raw.toString("base64url"))).toBe(false);
+    expect(internal.take(await challenge(new RecoveryPage(source())))).toBe(false); // another server's
+    expect(internal.take(`${real}=`)).toBe(false);
+    expect(internal.take(real)).toBe(true);
+    expect(internal.take(real)).toBe(false);
   });
 
   it("asks an older record to unlock once rather than handing out its commitment", async () => {
@@ -234,7 +250,7 @@ describe("the recovery page", () => {
       const page = await fetch(`${base}/recovery`);
       expect(page.status).toBe(200);
       expect(await page.text()).toContain("Save your recovery phrase");
-      expect((await (await fetch(`${base}/recovery/challenge`, { method: "POST" })).json() as { challenge: string }).challenge).toMatch(/^[\w-]{43}$/);
+      expect((await (await fetch(`${base}/recovery/challenge`, { method: "POST" })).json() as { challenge: string }).challenge).toMatch(/^[\w-]{64}$/);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -271,55 +287,27 @@ describe("reconnecting a passkey the server lost", () => {
     expect(h.stats.users).toBe(1);
   });
 
-  it("finds a wallet from before the rename when that's the one holding funds", async () => {
-    const seen: string[] = [];
+  it("marks a rebuilt wallet, so the recovery page can't certify a guess", async () => {
+    // This passkey's wallet is under the older label, and that record is gone. Nothing on the server can know.
     const auth = authenticator("from-the-first-hour");
-    const { hub: h, dir } = hub(async (seed) => {
-      seen.push((seed as { mnemonic: string }).mnemonic);
-      return true;
-    });
+    const { hub: h, dir } = hub();
     const calls = human(auth);
     const finished = await signIn(h);
     await settled(calls);
-    const id = finished[0];
-    expect(seen).toEqual([wordsOf(auth, "LightPay")]);
-    expect(recoveryRecord(dir(id!), auth.credentialId)).toMatchObject({ salt: "LightPay", walletCheck: commitment(wordsOf(auth, "LightPay")) });
-    // One passkey prompt covers both candidates.
-    expect(calls.filter((c) => c.method === "deriveSeeds")).toHaveLength(1);
+    const record = recoveryRecord(dir(finished[0]!), auth.credentialId)!;
+    expect(record).toMatchObject({ salt: DEFAULT_LABEL, rebuilt: true });
+    expect(record.walletCheck).not.toBe(commitment(wordsOf(auth, "LightPay")));
+    // The older wallet's words stay reachable, and the step says so.
+    expect(h.recoverySource().older).toEqual([{ salt: "LightPay", bytes: 16 }]);
+    expect(calls.at(-1)!.prompt.backup!.detail.join(" ")).toMatch(/balance doesn't come back/);
   });
 
-  it("keeps the current wallet when the older one is empty", async () => {
-    const auth = authenticator("ordinary-user");
-    const { hub: h, dir } = hub(async () => false);
-    const calls = human(auth);
-    const finished = await signIn(h);
+  it("opens no wallet to reconnect, whatever a made-up answer claims", async () => {
+    const { hub: h } = hub();
+    const calls = human(authenticator("anonymous"));
+    await signIn(h);
     await settled(calls);
-    const id = finished[0];
-    expect(recoveryRecord(dir(id!), auth.credentialId)).toMatchObject({ salt: DEFAULT_LABEL, walletCheck: commitment(wordsOf(auth, DEFAULT_LABEL)) });
-  });
-
-  it("refuses to guess when it can't read the older wallet", async () => {
-    const { hub: h, config } = hub(async () => { throw new Error("the network is down"); });
-    const calls = human(authenticator("network-down"));
-    const finished = await signIn(h);
-    await settled(calls);
-    expect(calls.at(-1)!.prompt.title).toBe("Wallet not reconnected");
-    expect(finished).toHaveLength(0);
-    expect(h.stats.users).toBe(0);
-    expect(fs.readdirSync(path.join(config.dataDir, "users"))).toEqual([]);
-  });
-
-  it("skips the older-wallet check while the owner wallet's record is still here", async () => {
-    const check = vi.fn(async () => true);
-    const { hub: h, config, dir } = hub(check);
-    fs.writeFileSync(path.join(config.dataDir, "passkey.json"), JSON.stringify({ credentialId: "someone-elses-passkey-id", label: "LightPay", approvalKeyHash: "00".repeat(32) }));
-    const auth = authenticator("not-the-owner");
-    const calls = human(auth);
-    const finished = await signIn(h);
-    await settled(calls);
-    const id = finished[0];
-    expect(check).not.toHaveBeenCalled();
-    expect(recoveryRecord(dir(id!), auth.credentialId)!.salt).toBe(DEFAULT_LABEL);
+    expect(h.stats.active_wallets).toBe(0);
   });
 
   it("creates nothing if the human declines", async () => {

@@ -63,6 +63,8 @@
   // The passkey's name in the device's picker: the date tells two Bitdrum wallets apart.
   const passkeyName = () => `${CONFIG.userName} wallet · ${new Date().toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`;
   let lastUserId = null;
+  // A screen the human still needs. The idle "Ready" and "Session ended" notices must not replace it.
+  let holdScreen = false;
   function renamePasskey(name) {
     if (!name || !lastUserId || typeof PublicKeyCredential.signalCurrentUserDetails !== "function") return;
     PublicKeyCredential.signalCurrentUserDetails({ rpId: CONFIG.rpId, userId: lastUserId, name, displayName: name }).catch(() => {});
@@ -80,6 +82,8 @@
     render({ title: "Couldn't load the passkey module", status: String(err), tone: "err" });
     throw err;
   }
+
+  const toBase64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
   // Uint8Array <-> JSON, matching the Node side.
   const enc = (v) =>
@@ -185,7 +189,10 @@
     if (!prf || !prf.results || !prf.results.first) throw new Error("PRF not supported by authenticator");
     if (walletSalt && !prf.results.second) throw new Error("PRF not supported by authenticator");
     const r = credential.response;
-    if (r.userHandle) lastUserId = btoa(String.fromCharCode(...new Uint8Array(r.userHandle))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    // From here this page is about that wallet: its backup link must not offer another passkey on the device.
+    const backupLink = document.getElementById("backup-link");
+    if (backupLink) backupLink.href = `/recovery#c=${toBase64url(new Uint8Array(credential.rawId))}`;
+    if (r.userHandle) lastUserId = toBase64url(new Uint8Array(r.userHandle));
     return {
       prf: new Uint8Array(prf.results.first),
       ...(walletSalt ? { walletPrf: new Uint8Array(prf.results.second) } : {}),
@@ -250,15 +257,19 @@
   }
 
   async function handle(job) {
+    holdScreen = false;
     if (job.prompt.walletReady) rememberWallet();
     renamePasskey(job.prompt.passkeyName);
     if (job.prompt.backup) {
       // The server's part ends here, so no open job holds its capacity while the human writes.
       await post(job, { ok: true, value: null });
-      const shownAt = Date.now();
+      const { validUntil } = job.prompt.backup;
+      // Counted on the server's clock: the code's time started when it was made, not when this page got it.
+      const deadline = validUntil ? Date.now() + (validUntil - job.now) : Infinity;
       await backupStep(job.prompt.backup);
+      holdScreen = true;
       if (job.method !== "redirect") return render({ title: job.prompt.title, detail: job.prompt.detail, copy: job.prompt.copy, tone: "ok" });
-      if (job.prompt.backup.validForSecs && Date.now() - shownAt > job.prompt.backup.validForSecs * 1000) {
+      if (Date.now() > deadline) {
         return render({ title: "Connect again", detail: ["Your wallet is ready, but that took long enough for the connection link to expire. Go back to your app, connect Bitdrum again, and choose Sign in."], tone: "ok" });
       }
       render({ title: job.prompt.title, detail: job.prompt.detail, tone: "ok" });
@@ -272,6 +283,7 @@
       return new Promise(() => {}); // stop polling; the page is navigating away
     }
     if (job.method === "show") {
+      holdScreen = true;
       render({ title: job.prompt.title, detail: job.prompt.detail, copy: job.prompt.copy, tone: "ok" });
       return post(job, { ok: true, value: null });
     }
@@ -319,14 +331,14 @@
     try {
       const res = await fetch("/api/next", { headers });
       if (res.status === 403) {
-        // A connector URL on screen stays there: this wallet may have closed while the human was reading it.
-        if (!view.querySelector(".code-box")) render({ title: "Session ended", status: "Open the latest link from Bitdrum.", tone: "err" });
+        // What's on screen stays there: this wallet may have closed while the human was reading it.
+        if (!holdScreen) render({ title: "Session ended", status: "Open the latest link from Bitdrum.", tone: "err" });
         break;
       }
       if (!res.ok) { await new Promise((r) => setTimeout(r, 3000)); continue; }
       const job = await res.json();
       if (job.id) { await handle(job); idleShown = false; document.title = "Bitdrum Passkey"; continue; }
-      if (!idleShown && !view.querySelector("button") && !view.querySelector(".code-box")) {
+      if (!idleShown && !holdScreen && !view.querySelector("button") && !view.querySelector(".code-box")) {
         render({ title: "Ready", status: "Nothing to approve right now. Prompts appear here as your agent works." });
         idleShown = true;
       }

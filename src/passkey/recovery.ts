@@ -23,7 +23,8 @@ const PAGE_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "recov
 /** base64url of WebAuthn's longest credential id, 1023 bytes. */
 const CREDENTIAL = /^[A-Za-z0-9_-]{16,1364}$/;
 const CHALLENGE_TTL_MS = 5 * 60_000;
-const MAX_CHALLENGES = 5_000;
+/** Spent challenges remembered, oldest forgotten first. Past this only an extreme flood could matter, and it still can't forge a signature. */
+const MAX_SPENT = 20_000;
 const MAX_BODY = 16 * 1024;
 
 export interface RecoveryParams {
@@ -38,6 +39,8 @@ export interface RecoveryRecord extends RecoveryParams {
   /** Null on a wallet whose record can't prove the signature yet: it needs one unlock first. */
   walletCheck: string | null;
   createdAt?: string;
+  /** Rebuilt from the passkey after its record was lost: matching it doesn't confirm this was the wallet used. */
+  rebuilt?: boolean;
 }
 
 /** A wallet's record as stored, with the keys that may read it. */
@@ -54,8 +57,6 @@ export interface RecoverySource {
   /** And how the earliest wallets did, which a passkey with no record might be. */
   older: RecoveryParams[];
   records(credentialId: string): StoredRecovery[];
-  /** Rate limit for the two lookups. */
-  allow?: (req: http.IncomingMessage) => boolean;
 }
 
 /** The page with its settings and BIP39 word list filled in, and the hash its CSP allows for its one script. */
@@ -85,11 +86,19 @@ async function readSmall(req: http.IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** Serves /recovery, and the two lookups behind it. */
+/**
+ * Serves /recovery, and the two lookups behind it. They aren't rate limited on
+ * purpose: this is how someone gets back into their wallet, so a flood from
+ * elsewhere must not be able to spend a shared allowance and lock them out.
+ */
 export class RecoveryPage {
   private built?: { html: string; hash: string };
-  /** Challenge -> when it stops being valid. Each works once. */
-  private readonly challenges = new Map<string, number>();
+  /**
+   * Challenges are signed rather than stored, so nobody can use them up and
+   * lock people out of their words. Only spent ones are remembered.
+   */
+  private readonly key = crypto.randomBytes(32);
+  private readonly spent = new Map<string, number>();
 
   constructor(private readonly src: RecoverySource) {}
 
@@ -110,27 +119,36 @@ export class RecoveryPage {
       return true;
     }
     if (req.method !== "POST" || (pathname !== "/recovery/challenge" && pathname !== "/recovery/record")) return false;
-    if (this.src.allow && !this.src.allow(req)) return sendJson(res, 429, { error: "Too many lookups. Try again later." });
-    if (pathname === "/recovery/challenge") {
-      const challenge = this.issue();
-      return challenge ? sendJson(res, 200, { challenge }) : sendJson(res, 503, { error: "Too many checks in progress. Try again in a few minutes." });
-    }
+    if (pathname === "/recovery/challenge") return sendJson(res, 200, { challenge: this.issue() });
     return this.answer(req, res);
   }
 
-  private issue(): string | undefined {
-    const now = Date.now();
-    for (const [c, until] of this.challenges) if (until <= now) this.challenges.delete(c);
-    if (this.challenges.size >= MAX_CHALLENGES) return undefined;
-    const challenge = crypto.randomBytes(32).toString("base64url");
-    this.challenges.set(challenge, now + CHALLENGE_TTL_MS);
-    return challenge;
+  private mac(body: Buffer): Buffer {
+    return crypto.createHmac("sha256", this.key).update(body).digest().subarray(0, 24);
   }
 
+  /** Expiry and randomness, signed with this process's key. */
+  private issue(): string {
+    const body = crypto.randomBytes(24);
+    body.writeBigUInt64BE(BigInt(Date.now() + CHALLENGE_TTL_MS));
+    return Buffer.concat([body, this.mac(body)]).toString("base64url");
+  }
+
+  /** True once per challenge this server issued, until it expires. */
   private take(challenge: string): boolean {
-    const until = this.challenges.get(challenge);
-    this.challenges.delete(challenge);
-    return until !== undefined && until > Date.now();
+    const raw = Buffer.from(challenge, "base64url");
+    if (raw.length !== 48 || raw.toString("base64url") !== challenge) return false;
+    const body = raw.subarray(0, 24);
+    if (!crypto.timingSafeEqual(raw.subarray(24), this.mac(body))) return false;
+    const until = Number(body.readBigUInt64BE());
+    const now = Date.now();
+    if (until <= now || this.spent.has(challenge)) return false;
+    for (const [c, expires] of this.spent) {
+      if (expires > now && this.spent.size < MAX_SPENT) break;
+      this.spent.delete(c);
+    }
+    this.spent.set(challenge, until);
+    return true;
   }
 
   /** The records this passkey's fresh signature proves. An unproven claim on its id is simply not returned. */
@@ -156,10 +174,10 @@ export class RecoveryPage {
     } catch {
       return sendJson(res, 403, { error: "That passkey answer doesn't check out." });
     }
-    const records = this.src.records(id).flatMap(({ salt, bytes: size, walletCheck, createdAt, publicKeys, publicKeyAlg }): RecoveryRecord[] => {
+    const records = this.src.records(id).flatMap(({ salt, bytes: size, walletCheck, createdAt, rebuilt, publicKeys, publicKeyAlg }): RecoveryRecord[] => {
       if (!publicKeys?.length) return [{ salt, bytes: size, walletCheck: null }];
       const proven = publicKeys.some((key) => verifySignature(key, publicKeyAlg ?? ES256, signed, signature));
-      return proven ? [{ salt, bytes: size, walletCheck, ...(createdAt ? { createdAt } : {}) }] : [];
+      return proven ? [{ salt, bytes: size, walletCheck, ...(createdAt ? { createdAt } : {}), ...(rebuilt ? { rebuilt } : {}) }] : [];
     });
     return sendJson(res, 200, { records });
   }

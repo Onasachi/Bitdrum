@@ -25,8 +25,6 @@ const SESSIONS_PER_USER = 10;
 /** Claude registers from shared servers, but identical registrations are deduplicated, so this only bites on junk. */
 const REGISTRATIONS_PER_IP_PER_HOUR = 60;
 const REGISTRATIONS_PER_HOUR = 1_000;
-const RECOVERY_LOOKUPS_PER_IP_PER_HOUR = 240;
-const RECOVERY_LOOKUPS_PER_HOUR = 10_000;
 
 const normalizedIp = (value: string) => value.startsWith("::ffff:") && net.isIP(value.slice(7)) === 4 ? value.slice(7) : value;
 
@@ -152,7 +150,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     allowToken: hourlyLimiter(1_200, 12_000, opts.trustedProxyIps) });
 
   const landing = landingPage(opts.origin);
-  const recovery = new RecoveryPage(hub.recoverySource(hourlyLimiter(RECOVERY_LOOKUPS_PER_IP_PER_HOUR, RECOVERY_LOOKUPS_PER_HOUR, opts.trustedProxyIps)));
+  const recovery = new RecoveryPage(hub.recoverySource());
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
     // Reading a request body and opening a wallet can both wait on another

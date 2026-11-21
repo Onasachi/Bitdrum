@@ -54,8 +54,8 @@ export interface Prompt {
     action: string;
     /** The wallet just made: the recovery page asks for this passkey and no other. */
     credentialId?: string;
-    /** A redirect carries a one-time code that stops working after this long. */
-    validForSecs?: number;
+    /** A redirect carries a one-time code. Server time (ms) after which the page stops following it. */
+    validUntil?: number;
   };
 }
 
@@ -359,7 +359,7 @@ export class PasskeyBridge {
       const job = await this.nextJob(typeof page === "string" ? page.slice(0, 64) : "", res);
       this.lastSeen = Date.now();
       if (res.destroyed) return true;
-      sendJson(res, job ? { id: job.id, claim: job.claim, method: job.method, args: job.args, prompt: job.prompt } : { id: null });
+      sendJson(res, job ? { id: job.id, claim: job.claim, method: job.method, args: job.args, prompt: job.prompt, now: Date.now() } : { id: null });
       return true;
     }
 

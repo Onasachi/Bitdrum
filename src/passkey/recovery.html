@@ -173,6 +173,21 @@
     screen(heading("Not shown"), para(message, "warn"), button("Try again", "btn-primary", reveal), button("Back", "btn-quiet", start));
   }
 
+  function explain(e) {
+    if (e && e.name === "NotAllowedError") return failed("The passkey prompt was cancelled or timed out.");
+    failed(e && e.name === "NoPrf" ? e.message : `Something went wrong: ${e && e.message ? e.message : e}`);
+  }
+
+  // This passkey's output for one wallet. A browser may have returned only one of the two asked for, and a new prompt needs a new tap.
+  async function outputFor(first, salt) {
+    if (!first.outputs.has(salt)) {
+      await tap("One more check", "These words need one more passkey check.", "Continue with passkey");
+      const again = await passkey(crypto.getRandomValues(new Uint8Array(32)), [salt], first.id);
+      first.outputs.set(salt, again.outputs.get(salt));
+    }
+    return first.outputs.get(salt);
+  }
+
   async function reveal() {
     try {
       if (!ticket || Date.now() - ticket.at > TICKET_MS) {
@@ -185,48 +200,55 @@
       const salts = [CONFIG.fallback.salt, ...CONFIG.older.map((o) => o.salt)].slice(0, 2);
       const first = await passkey(fromBase64url(challenge), salts, wanted ? fromBase64url(wanted) : undefined);
       const records = await recordsFor(challenge, first.proof);
-      if (records.length === 0) return unconfirmed(first);
+      if (records.length === 0) return noRecord(first);
       let awaitingUnlock = false;
       for (const record of records) {
         if (!record.walletCheck) {
           awaitingUnlock = true;
           continue;
         }
-        if (!first.outputs.has(record.salt)) {
-          // A wallet from another salt than the two just asked for. A new prompt needs a new tap on some browsers.
-          await tap("One more check", "This wallet is older, so its words need one more passkey check.", "Continue with passkey");
-          const again = await passkey(crypto.getRandomValues(new Uint8Array(32)), [record.salt], first.id);
-          first.outputs.set(record.salt, again.outputs.get(record.salt));
-        }
-        const words = await toWords(first.outputs.get(record.salt).slice(0, record.bytes));
-        if ((await commitment(words)) === record.walletCheck) return show(words, first.flags, { checked: true, createdAt: record.createdAt });
+        const words = await toWords((await outputFor(first, record.salt)).slice(0, record.bytes));
+        if ((await commitment(words)) !== record.walletCheck) continue;
+        if (!record.rebuilt) return show(words, first.flags, { checked: true, createdAt: record.createdAt });
+        // Rebuilt from this passkey after a restore, so matching proves nothing about which wallet it was first used for.
+        const others = CONFIG.older.filter((o) => o.salt !== record.salt);
+        return openSet(first, [record, ...others], 0, others.length
+          ? "Reconnected after a server restore. These are the words of the wallet you're using now. If your balance came back, they're right. If it didn't, your wallet may be one of Bitdrum's earliest: use the other set."
+          : "Reconnected after a server restore. These are the words of the wallet you're using now. If your balance came back, they're right.");
       }
       failed(awaitingUnlock
         ? "Bitdrum can't confirm these words yet. Unlock your wallet once by asking your agent for your balance, then come back."
         : "These words don't match the wallet Bitdrum has for this passkey, so they aren't shown. Writing down the wrong words would be worse than none.");
     } catch (e) {
-      if (e && e.name === "NotAllowedError") return failed("The passkey prompt was cancelled or timed out.");
-      failed(e && e.name === "NoPrf" ? e.message : `Something went wrong: ${e && e.message ? e.message : e}`);
+      explain(e);
     }
   }
 
-  // With no record, nothing can say which wallet this passkey was used for: the current one, or one from before the rename.
-  function unconfirmed(first) {
-    const candidates = [CONFIG.fallback, ...CONFIG.older].filter((c) => first.outputs.has(c.salt));
-    const open = async (i) => {
-      const words = await toWords(first.outputs.get(candidates[i].salt).slice(0, candidates[i].bytes));
+  // Bitdrum's earliest wallets came from the same passkey under another label. Only the balance can say which one this is.
+  async function openSet(first, sets, i, firstNote) {
+    try {
+      const set = sets[i];
+      const words = await toWords((await outputFor(first, set.salt)).slice(0, set.bytes));
       show(words, first.flags, {
         checked: false,
-        note: i === 0 ? "Not confirmed. These are the words for a wallet created after 29 October 2026." : "Not confirmed. These are the words for a wallet created on or before 29 October 2026.",
-        other: candidates.length > 1 ? { label: i === 0 ? "My wallet is from 29 October 2026 or earlier" : "My wallet is newer than that", go: () => open(i === 0 ? 1 : 0) } : undefined,
+        note: i === 0 ? firstNote : "Not confirmed. This set is for Bitdrum's earliest wallets. Restore it in a wallet and check your balance.",
+        other: sets.length > 1 ? { label: i === 0 ? "Show the other set of words" : "Back to the first set", go: () => openSet(first, sets, i === 0 ? 1 : 0, firstNote) } : undefined,
       });
-    };
+    } catch (e) {
+      explain(e);
+    }
+  }
+
+  function noRecord(first) {
+    const sets = [CONFIG.fallback, ...CONFIG.older];
     screen(
       heading("Bitdrum has no record of this passkey"),
       para("That can happen after a server restore. Without a record, Bitdrum can't confirm which words are your wallet's."),
-      rules(["Best: sign in to Bitdrum with this passkey and choose Reconnect. It finds your wallet, and this page can then check the words.", "If you can't, you can still see the words here. Restore them in a wallet and check your balance before relying on them."]),
-      Object.assign(el("a", { className: "btn btn-block btn-primary", href: "/#get-started" }, "Go to Bitdrum to reconnect")),
-      button("Show the words anyway", "btn-quiet", () => open(0)),
+      rules(["Best: sign in to Bitdrum with this passkey, choose Reconnect, and check that your balance came back.", "If you can't, you can still see the words here. Restore them in a wallet and check your balance before relying on them."]),
+      el("a", { className: "btn btn-block btn-primary", href: "/#get-started" }, "Go to Bitdrum to reconnect"),
+      button("Show the words anyway", "btn-quiet", () => openSet(first, sets, 0, sets.length > 1
+        ? "Not confirmed. Bitdrum's earliest wallets used a different key, so this passkey can open two wallets. This is the one almost everyone has. Restore it and check your balance. If it's empty, use the other set."
+        : "Not confirmed. Restore these words in a wallet and check your balance.")),
     );
   }
 

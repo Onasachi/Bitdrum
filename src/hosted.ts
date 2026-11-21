@@ -9,17 +9,13 @@ import { PasskeyBridge, type Prompt } from "./passkey/bridge.js";
 import { PasskeyKeys, approvalKeyHash, checkApproval, identifyPasskey, olderRecoveryParams, readPasskeyRecord, recoveryParams, recoveryRecord, sameApprovalKey, updatePasskeyRecord, type PasskeyIdentity } from "./passkey/index.js";
 import type { RecoverySource } from "./passkey/recovery.js";
 import { createRuntime, log, type Runtime } from "./runtime.js";
-import { passkeyDerivation, walletHoldsFunds } from "./wallet/index.js";
-import type { WalletSeed } from "./wallet/types.js";
+import { passkeyDerivation } from "./wallet/index.js";
 
 /** The wallet that existed before multi-user mode: reached with BITDRUM_SECRET, stored in the network data dir. */
 export const OWNER_ID = "owner";
 const SIGNUP_TIMEOUT_MS = 10 * 60_000;
 /** An OAuth code lives ten minutes: the backup step stops offering a redirect a little before that. */
-const REDIRECT_VALID_SECS = 9 * 60;
-const FUNDS_CHECK_MS = 60_000;
-/** Each opens a whole wallet for a moment, so they run one at a time and only a few may wait. */
-const MAX_FUNDS_CHECKS = 3;
+const REDIRECT_VALID_MS = 9 * 60_000;
 
 interface UserRow {
   id: string;
@@ -113,8 +109,6 @@ export interface HubOptions {
   maxActive: number;
   /** Close a wallet after this long without use. */
   idleMs: number;
-  /** Tests: stands in for opening a wallet to see whether it holds anything. */
-  holdsFunds?: (seed: WalletSeed) => Promise<boolean>;
 }
 
 interface Active {
@@ -140,8 +134,6 @@ export class Hub {
   private stopping = false;
   private shutdownWork?: Promise<void>;
   private timer: NodeJS.Timeout;
-  private fundsChecks = 0;
-  private fundsTurn: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly config: AppConfig,
@@ -336,7 +328,7 @@ export class Hub {
           }
           userId = await this.rebuild(who, bridge, group);
           if (!userId) return;
-          backup = backupStep(who.credentialId, ((who.answer.authenticatorData[32] ?? 0) & 0x10) !== 0, client);
+          backup = backupStep(who.credentialId, ((who.answer.authenticatorData[32] ?? 0) & 0x10) !== 0, client, true);
         }
         const record = readPasskeyRecord(this.userDir(userId));
         await present(bridge, await finish(userId), group, { passkeyName: record && passkeyLabel(record), backup });
@@ -386,10 +378,8 @@ export class Hub {
     const id = newUserId();
     const dir = this.userDir(id);
     const keys = new PasskeyKeys({ dataDir: dir, apiKey: this.config.breezApiKey, derivation: passkeyDerivation(this.config), bridge });
-    // Only the owner wallet can predate the rename. While its record is here, this passkey isn't it.
-    const mayBeOlder = !readPasskeyRecord(this.config.dataDir);
     try {
-      await keys.adopt(who, group, mayBeOlder ? (seed) => this.checkFunds(seed) : undefined);
+      await keys.adopt(who, group);
       this.registry.create(id, rebuiltKey(who.credentialId, approvalKeyHash(who.answer)));
       log(`reconnected a wallet as ${id}`);
       return id;
@@ -408,37 +398,14 @@ export class Hub {
     }
   }
 
-  /** Whether a wallet this server doesn't have open holds anything. Refuses rather than guesses when it can't tell. */
-  private checkFunds(seed: WalletSeed): Promise<boolean> {
-    if (this.fundsChecks >= MAX_FUNDS_CHECKS) return Promise.reject(new UserError("Bitdrum is busy reconnecting wallets. Try again in a minute."));
-    this.fundsChecks += 1;
-    const check = this.opts.holdsFunds ?? ((s: WalletSeed) => walletHoldsFunds(this.config, s, log));
-    const run = this.fundsTurn.then(async () => {
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        return await Promise.race([
-          check(seed),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new UserError("Bitdrum couldn't read that wallet's balance in time. Try again in a minute.")), FUNDS_CHECK_MS);
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
-    });
-    this.fundsTurn = run.catch(() => {});
-    return run.finally(() => { this.fundsChecks -= 1; });
-  }
-
   /** What the recovery page may look up, for every wallet on this server. No secret is in it. */
-  recoverySource(allow?: RecoverySource["allow"]): RecoverySource {
+  recoverySource(): RecoverySource {
     const derivation = passkeyDerivation(this.config);
     return {
       rpId: new URL(this.opts.origin).hostname,
       origin: () => this.opts.origin,
       fallback: recoveryParams(derivation),
       older: olderRecoveryParams(derivation),
-      allow,
       records: (credentialId) =>
         [this.config.dataDir, ...this.registry.credentialRows(credentialId).map((row) => this.userDir(row.id))].flatMap((dir) => recoveryRecord(dir, credentialId) ?? []),
     };
@@ -463,20 +430,21 @@ function present(bridge: PasskeyBridge, f: Finish, group: string, extra: { passk
   const ready = {
     walletReady: true,
     ...(extra.passkeyName ? { passkeyName: extra.passkeyName } : {}),
-    ...(extra.backup ? { backup: { ...extra.backup, ...("redirect" in f ? { validForSecs: REDIRECT_VALID_SECS } : {}) } } : {}),
+    ...(extra.backup ? { backup: { ...extra.backup, ...("redirect" in f ? { validUntil: Date.now() + REDIRECT_VALID_MS } : {}) } } : {}),
   };
   if ("redirect" in f) return bridge.call("redirect", [f.redirect], { title: "Connected", detail: [`Returning you to ${f.to}…`], action: "", ...ready }, { group });
   return bridge.call("show", [], { ...f.show, ...ready }, { group });
 }
 
 /** The step that sends the human to their recovery phrase. The words are never in it. */
-function backupStep(credentialId: string, synced: boolean | undefined, client?: string): NonNullable<Prompt["backup"]> {
+function backupStep(credentialId: string, synced: boolean | undefined, client?: string, reconnected = false): NonNullable<Prompt["backup"]> {
   return {
     credentialId,
     detail: [
       "If you lose this passkey, your recovery phrase is the only way back into this wallet.",
       ...(synced === false ? ["This passkey isn't synced to a cloud account, so losing this device would lose the wallet."] : []),
       "The next page works the words out on your device and doesn't send them anywhere, including to your agent.",
+      ...(reconnected ? ["If your balance doesn't come back, your wallet may be one of Bitdrum's earliest: that page can show its words too."] : []),
     ],
     action: client ? `Continue to ${client}` : "Continue",
   };
