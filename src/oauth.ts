@@ -4,7 +4,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { now } from "./db/index.js";
 import type { Hub } from "./hosted.js";
-import { readBody } from "./passkey/bridge.js";
+import { markBrowser, readBody } from "./passkey/bridge.js";
 import { UserError } from "./errors.js";
 
 /**
@@ -510,7 +510,9 @@ export class OAuthServer {
       }),
       to: label,
     });
-    const next = choice === "signin" ? await this.opts.hub.signin(finish, label) : await this.opts.hub.signup((id) => finish(id), label);
+    // The browser that saw this consent screen is the only one that can finish the sign-in.
+    const browser = markBrowser(req, res, this.opts.origin);
+    const next = choice === "signin" ? await this.opts.hub.signin(finish, label, browser) : await this.opts.hub.signup((id) => finish(id), label, browser);
     res.writeHead(303, { Location: next }).end();
     return true;
   }

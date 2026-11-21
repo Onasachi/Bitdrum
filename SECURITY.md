@@ -4,6 +4,10 @@ Bitdrum treats the AI agent as untrusted: it may be prompt-injected, run command
 
 Report a vulnerability privately to the maintainers through Bitbucket rather than in a public issue.
 
+## Sign-in links (21 November 2026)
+
+A sign-in page used to work for anyone holding its link. An attacker could pass the consent screen, including its unknown-app warning, and send a victim only the link; one passkey tap then sent an authorization code to the attacker's app. A sign-in or sign-up is now bound to the browser that started it with a private `HttpOnly` cookie. Any other browser is refused the page and its API until the flow ends. Approval and unlock links stay unbound, because an agent relays those to the human's device, and each is checked against the passkey.
+
 ## Wallet recovery (21 November 2026)
 
 A passkey wallet is an ordinary BIP39 phrase, so people can keep a copy that outlives their passkey and this domain.

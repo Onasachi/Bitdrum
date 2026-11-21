@@ -250,9 +250,10 @@ export class Hub {
    * Starts a sign-up: a fresh wallet directory whose passkey page creates the
    * passkey and wallet, then shows the new user their connector URL (or
    * returns them to `client`, the app being connected, named in the prompt).
-   * Returns the page URL to send the browser to.
+   * With `browser`, only that browser can finish it. Returns the page URL to
+   * send the browser to.
    */
-  async signup(finish: (userId: string, connectorToken: string) => Finish | Promise<Finish>, client?: string): Promise<string> {
+  async signup(finish: (userId: string, connectorToken: string) => Finish | Promise<Finish>, client?: string, browser?: string): Promise<string> {
     if (this.pendingSignups >= 20) throw new Error("Too many sign-ups in progress. Try again in a minute.");
     this.pendingSignups += 1;
     const group = crypto.randomUUID();
@@ -265,6 +266,7 @@ export class Hub {
       throw err;
     }
     const bridge = rt.passkeys!.bridge;
+    if (browser) bridge.bind(group, browser);
 
     void (async () => {
       let token: string;
@@ -295,12 +297,14 @@ export class Hub {
 
   /**
    * Sign in with an existing passkey, to get a fresh connector URL (the old
-   * one stops working) or to connect `client`, named in the prompt.
-   * Returns the page URL to send the browser to.
+   * one stops working) or to connect `client`, named in the prompt. With
+   * `browser`, only that browser can finish it. Returns the page URL to send
+   * the browser to.
    */
-  async signin(finish: (userId: string) => Finish | Promise<Finish>, client?: string): Promise<string> {
+  async signin(finish: (userId: string) => Finish | Promise<Finish>, client?: string, browser?: string): Promise<string> {
     const bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum", origin: this.opts.origin });
     const group = crypto.randomUUID();
+    if (browser) bridge.bind(group, browser);
     this.bridges.set(bridge.sessionToken, bridge);
     const done = () => setTimeout(() => this.bridges.delete(bridge.sessionToken), 5 * 60_000).unref();
 

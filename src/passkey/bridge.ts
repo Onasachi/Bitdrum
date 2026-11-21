@@ -121,6 +121,8 @@ export class PasskeyBridge {
   private waiters: Array<{ page: string; alive: () => boolean; give: (job: Job | null) => void }> = [];
   /** Group -> the page that claimed its first job. */
   private pins = new Map<string, string>();
+  /** A sign-in in progress that only the browser that started it may use. */
+  private boundTo?: { group: string; browser: string };
   private lastSeen = 0;
   private lastOpened = 0;
   private readonly recovery?: RecoveryPage;
@@ -258,9 +260,20 @@ export class PasskeyBridge {
     return result;
   }
 
+  /**
+   * Until `release(group)`, only the browser holding this id (see `markBrowser`)
+   * can open this page or use its API. Without it, someone could pass the
+   * consent screen themselves and send a victim just the sign-in link. Call it
+   * before the page's link is given to anyone.
+   */
+  bind(group: string, browser: string): void {
+    this.boundTo = { group, browser };
+  }
+
   /** Ends a group started with `call(..., { group })`. */
   release(group: string): void {
     this.pins.delete(group);
+    if (this.boundTo?.group === group) this.boundTo = undefined;
   }
 
   private mayTake(job: Job, page: string): boolean {
@@ -322,6 +335,19 @@ export class PasskeyBridge {
     const authed = url.searchParams.get("t") === this.token || req.headers["x-bitdrum-token"] === this.token;
     if (!authed || this.stopped) {
       sendNotice(res, 403, "This link has expired", "Use the latest link from Bitdrum.");
+      return true;
+    }
+    if (this.boundTo && !safeEqual(readCookie(req, browserCookie(this.origin)) ?? "", this.boundTo.browser)) {
+      if (url.pathname === "/") {
+        sendNotice(
+          res,
+          403,
+          "This link only works where it started",
+          "It was opened in a different browser from the one that began this sign-in. If someone sent it to you, don't use it. To connect Bitdrum, start from your own app or the home page, with cookies allowed for this site.",
+        );
+      } else {
+        sendJson(res, { ok: false, error: "This sign-in belongs to another browser." }, 403);
+      }
       return true;
     }
 
@@ -403,6 +429,29 @@ export function serveSdkFile(rel: string, res: http.ServerResponse): void {
   const type = file.endsWith(".wasm") ? "application/wasm" : file.endsWith(".js") ? "text/javascript" : "application/octet-stream";
   res.writeHead(200, { "Content-Type": type, "Cache-Control": "max-age=3600", "X-Content-Type-Options": "nosniff" });
   fs.createReadStream(file).pipe(res);
+}
+
+/** `__Host-` means only this exact https origin can set it, so nothing else can plant a value. */
+const browserCookie = (origin: string) => (origin.startsWith("https://") ? "__Host-bd_browser" : "bd_browser");
+
+function readCookie(req: http.IncomingMessage, name: string): string | undefined {
+  for (const part of (req.headers.cookie ?? "").split(";")) {
+    const eq = part.indexOf("=");
+    if (eq > 0 && part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return undefined;
+}
+
+/**
+ * Gives this browser a private random id (or keeps the one it has, so two tabs
+ * don't cancel each other) and returns it, to `bind` a sign-in to.
+ */
+export function markBrowser(req: http.IncomingMessage, res: http.ServerResponse, origin: string): string {
+  const name = browserCookie(origin);
+  const held = readCookie(req, name);
+  const id = held && /^[\w-]{43}$/.test(held) ? held : crypto.randomBytes(32).toString("base64url");
+  res.setHeader("Set-Cookie", `${name}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600${origin.startsWith("https://") ? "; Secure" : ""}`);
+  return id;
 }
 
 /** The session token a request carries, from `?t=` or the `x-bitdrum-token` header. */

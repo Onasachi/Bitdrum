@@ -9,7 +9,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { AppConfig } from "./config.js";
 import { errorMessage } from "./errors.js";
 import { Hub, OWNER_ID, connectorPrompt } from "./hosted.js";
-import { readBody, requestToken, serveSdkFile } from "./passkey/bridge.js";
+import { markBrowser, readBody, requestToken, serveSdkFile } from "./passkey/bridge.js";
 import { RecoveryPage } from "./passkey/recovery.js";
 import { OAuthServer } from "./oauth.js";
 import { log } from "./runtime.js";
@@ -270,14 +270,15 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
         sendNotice(res, 429, "Too many attempts", "That is a lot of attempts from your network. Try again in an hour.");
         return;
       }
+      const browser = markBrowser(req, res, opts.origin);
       const next =
         p === "/start"
-          ? await hub.signup((_id, token) => ({ show: connectorPrompt("Your Bitdrum wallet is ready", mcpUrl(token)) }))
+          ? await hub.signup((_id, token) => ({ show: connectorPrompt("Your Bitdrum wallet is ready", mcpUrl(token)) }), undefined, browser)
           : await hub.signin((id) => {
               // Recovering the link also signs every connected app out: the way to cut off a leaked token (audit M1).
               const apps = oauth.revokeUser(id);
               return { show: connectorPrompt("Welcome back", mcpUrl(hub.registry.rotateToken(id)), apps > 0) };
-            });
+            }, undefined, browser);
       res.writeHead(303, { Location: next }).end();
       return;
     }
