@@ -5,6 +5,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { UserError } from "../errors.js";
 import { sendNotice, serveAsset } from "../web/static.js";
 import { RecoveryPage, type RecoverySource } from "./recovery.js";
 
@@ -64,8 +65,16 @@ export interface Prompt {
  * `redirect` sends the browser to `args[0]` (e.g. back to Claude after OAuth sign-in).
  * `approve` runs an assertion over a challenge from Node and returns it signed, with the PRF output.
  * `passphrase` asks the human to type their wallet passphrase (mnemonic mode) and returns it.
+ * `senderDetails` shows the form for a Naira payout's sender. What the human types is never part of a job.
  */
-export type BridgeMethod = "deriveSeeds" | "createPasskey" | "createNative" | "approve" | "passphrase" | "isSupported" | "show" | "redirect";
+export type BridgeMethod = "deriveSeeds" | "createPasskey" | "createNative" | "approve" | "passphrase" | "isSupported" | "show" | "redirect" | "senderDetails";
+
+/**
+ * Checks an answer while the page waits for the verdict. A returned message
+ * goes to that page alone, and the human can correct their answer. Undefined
+ * ends the job. Throwing also ends it, with that error.
+ */
+export type AnswerCheck = (value: unknown) => Promise<string | undefined>;
 
 interface Job {
   id: string;
@@ -79,6 +88,10 @@ interface Job {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
+  timeoutMs: number;
+  expire: () => void;
+  review?: AnswerCheck;
+  reviewing?: boolean;
 }
 
 export interface BridgeOptions {
@@ -227,11 +240,16 @@ export class PasskeyBridge {
    * complete it. Pass `group` to keep several ceremonies on one page: once a
    * page claims the first, the others go only to that page.
    */
-  async call<T>(method: BridgeMethod, args: unknown[], prompt: Prompt, opts: { group?: string } = {}): Promise<T> {
+  async call<T>(method: BridgeMethod, args: unknown[], prompt: Prompt, opts: { group?: string; timeoutMs?: number; review?: AnswerCheck } = {}): Promise<T> {
     await this.start();
     if (this.stopped) throw new Error("passkey bridge stopped");
-    const timeoutMs = this.opts.jobTimeoutMs ?? 5 * 60_000;
+    const timeoutMs = this.opts.jobTimeoutMs ?? opts.timeoutMs ?? 5 * 60_000;
     const result = new Promise<T>((resolve, reject) => {
+      const expire = () => {
+        this.queue = this.queue.filter((j) => j !== job);
+        this.active.delete(job.id);
+        reject(new Error("Timed out waiting for the passkey prompt."));
+      };
       const job: Job = {
         id: crypto.randomUUID(),
         group: opts.group,
@@ -240,11 +258,10 @@ export class PasskeyBridge {
         prompt,
         resolve: resolve as (v: unknown) => void,
         reject,
-        timer: setTimeout(() => {
-          this.queue = this.queue.filter((j) => j !== job);
-          this.active.delete(job.id);
-          reject(new Error("Timed out waiting for the passkey prompt."));
-        }, timeoutMs),
+        timeoutMs,
+        expire,
+        review: opts.review,
+        timer: setTimeout(expire, timeoutMs),
       };
       const waiter = this.waiters.find((w) => w.alive() && this.mayTake(job, w.page));
       if (waiter) {
@@ -390,7 +407,7 @@ export class PasskeyBridge {
     }
 
     if (url.pathname === "/api/result" && req.method === "POST") {
-      let body: { id?: unknown; claim?: unknown; ok?: unknown; value?: unknown; error?: { name?: string; message?: string } };
+      let body: { id?: unknown; claim?: unknown; ok?: unknown; value?: unknown; release?: unknown; error?: { name?: string; message?: string } };
       try {
         body = JSON.parse(await readBody(req));
       } catch {
@@ -401,6 +418,48 @@ export class PasskeyBridge {
       if (!job || typeof body.claim !== "string" || !safeEqual(body.claim, job.claim ?? "")) {
         sendJson(res, { ok: false, error: "unknown or expired job" }, 404);
         return true;
+      }
+      if (job.reviewing) {
+        sendJson(res, { ok: false, error: "still checking the last answer" }, 409);
+        return true;
+      }
+      if (body.release === true) {
+        if (!job.review) {
+          sendJson(res, { ok: false, error: "only a form can be handed back" }, 400);
+          return true;
+        }
+        // The page is going away with its form unfinished. The next page gets it, rather than it hanging until it times out.
+        this.active.delete(job.id);
+        job.claim = undefined;
+        const waiter = this.waiters.find((w) => w.alive() && this.mayTake(job, w.page));
+        if (waiter) waiter.give(this.claim(job, waiter.page));
+        else this.queue.push(job);
+        sendJson(res, { ok: true });
+        return true;
+      }
+      if (body.ok === true && job.review) {
+        job.reviewing = true;
+        clearTimeout(job.timer);
+        let problem: string | undefined;
+        try {
+          problem = await job.review(body.value);
+        } catch (err) {
+          this.active.delete(job.id);
+          job.reject(err instanceof Error ? err : new Error(String(err)));
+          sendJson(res, { ok: false, error: err instanceof UserError ? err.message : "That couldn't be checked. Nothing was saved." });
+          return true;
+        } finally {
+          job.reviewing = false;
+        }
+        if (this.active.get(job.id) !== job) {
+          sendJson(res, { ok: false, error: "unknown or expired job" }, 404);
+          return true;
+        }
+        if (problem !== undefined) {
+          job.timer = setTimeout(job.expire, job.timeoutMs);
+          sendJson(res, { ok: false, retry: true, message: problem });
+          return true;
+        }
       }
       this.active.delete(job.id);
       clearTimeout(job.timer);

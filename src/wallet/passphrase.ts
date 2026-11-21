@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { UserError, errorMessage } from "../errors.js";
+import { SENDER_FORM_MS, checkNairaSender, type NairaSender } from "../naira-sender.js";
 import { PasskeyBridge, type Prompt } from "../passkey/bridge.js";
 import { loadSeed } from "./seed.js";
 
@@ -52,6 +53,36 @@ export class PassphraseKeys {
     }
     if (!crypto.timingSafeEqual(crypto.scryptSync(passphrase, verifier.salt, 32), verifier.hash)) {
       throw new UserError("Wrong passphrase. Nothing was approved.");
+    }
+  }
+
+  /**
+   * Shows the form for a Naira payout's sender, confirmed with the passphrase.
+   * A wrong passphrase ends the form, so its link can't be used to keep guessing.
+   */
+  async collectSender(prompt: Prompt, accept: (details: NairaSender) => Promise<string | undefined>): Promise<void> {
+    const verifier = this.verifier;
+    if (!verifier) throw new UserError("The wallet is locked. Unlock it first.");
+    const review = async (raw: unknown) => {
+      const { details, passphrase } = (raw ?? {}) as { details?: unknown; passphrase?: unknown };
+      let clean: NairaSender;
+      try {
+        clean = checkNairaSender(details);
+      } catch (err) {
+        if (err instanceof UserError) return err.message;
+        throw err;
+      }
+      if (typeof passphrase !== "string" || !crypto.timingSafeEqual(crypto.scryptSync(passphrase, verifier.salt, 32), verifier.hash)) {
+        throw new UserError("Wrong passphrase. Nothing was saved.");
+      }
+      return accept(clean);
+    };
+    try {
+      await this.bridge.call("senderDetails", [], prompt, { timeoutMs: SENDER_FORM_MS, review });
+    } catch (err) {
+      if (err instanceof UserError) throw err;
+      if (err instanceof Error && err.name === "PasskeyUserCancelledError") throw new UserError("The human closed the form. Nothing was saved.");
+      throw new UserError(`The details form didn't complete: ${errorMessage(err)}`);
     }
   }
 

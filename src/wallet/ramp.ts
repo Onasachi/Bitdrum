@@ -1,5 +1,6 @@
 import { Interface, ZeroAddress, getAddress } from "ethers";
 import { UserError } from "../errors.js";
+import type { NairaSender } from "../naira-sender.js";
 import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson, type MarketPrices } from "./market.js";
@@ -15,8 +16,10 @@ import type { NairaBank, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, Nair
  * moves, and the send goes through the journal, so it happens at most once.
  *
  * Bank details pass through in memory for one payout and are never stored.
- * Textile's answers are untrusted: its free text never reaches the agent, and
- * the account holder's name is shown only on the human's approval screen.
+ * The sender's details go to Textile and Busha once per wallet, from a form on
+ * the human's page, and are never stored either. Textile's answers are
+ * untrusted: its free text never reaches the agent, and names are shown only
+ * on the human's page.
  */
 
 const API = "https://api.textilecredit.com/v2/ramp";
@@ -79,6 +82,9 @@ export type RampProof = { nonce: string; issuedAt: number; signature: string };
 
 /** A refusal in fixed wording. `transient` means the same booking may be sent again. */
 class RampError extends UserError {
+  /** Textile's own words, for the human's page. Never part of `message`, which can reach the agent. */
+  said?: string;
+
   constructor(
     message: string,
     readonly code: string,
@@ -88,6 +94,9 @@ class RampError extends UserError {
   }
 }
 
+/** Provider text, as one short line of plain text for the human's page. */
+const plainText = (v: unknown) => (typeof v === "string" ? v.replace(/\p{C}+/gu, " ").replace(/\s+/g, " ").trim().slice(0, 300) : "");
+
 const malformed = () => new UserError("Textile sent an answer Bitdrum couldn't read. Nothing was sent.");
 
 /** Fixed wording by error code: Textile's and Busha's own text never reaches the agent. */
@@ -96,9 +105,8 @@ function refusal(status: number, code: unknown): RampError {
   if (status === 429 || c === "rate_limited") return new RampError("Textile is busy right now. Nothing was sent. Try again in a minute.", "rate_limited");
   if (c === "amount_out_of_range") return new RampError("That amount is outside Busha's payout limits. Nothing was sent.", c);
   if (c === "provider_refused") return new RampError("Busha refused this payout. Nothing was sent. Check the bank and account number.", c);
-  if (c === "ramp_customer_required" || c === "kyc_required") {
-    return new RampError("Busha wants the sender's identity before this payout, and Bitdrum doesn't collect it. Nothing was sent.", c);
-  }
+  if (c === "ramp_customer_required") return new RampError("Busha needs the sender's details first. Call naira_sender_details, and don't ask for them in chat. Nothing was sent.", c);
+  if (c === "kyc_required") return new RampError("Busha wants to check the sender's ID documents before this payout, which Bitdrum can't collect yet. Nothing was sent.", c);
   if (c === "quote_drift" || c === "quote_expired") return new RampError("Busha's price changed. Nothing was sent. Quote again.", c);
   if (status === 401 || status === 403) return new RampError("Textile refused this payout request. Nothing was sent.", c || "forbidden");
   if (status >= 500) return new RampError("Textile is unavailable right now. Nothing was sent. Try again in a minute.", c || "unavailable", true);
@@ -164,7 +172,10 @@ export class RampClient {
     } catch {
       throw malformed();
     }
-    if (!res.ok) throw refusal(res.status, (json as { error?: { code?: unknown } } | undefined)?.error?.code);
+    if (!res.ok) {
+      const e = (json as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+      throw Object.assign(refusal(res.status, e?.code), { said: plainText(e?.message) });
+    }
     if (!json || typeof json !== "object") throw malformed();
     return json as Record<string, unknown>;
   }
@@ -211,6 +222,37 @@ export class RampClient {
     const name = typeof d.accountName === "string" ? d.accountName.normalize("NFKC").trim().replace(/\s+/g, " ") : "";
     if (!ACCOUNT_NAME.test(name)) throw new UserError("The bank's answer for this account can't be shown safely. Nothing was sent.");
     return name;
+  }
+
+  /** Whether Busha holds a profile for this wallet. Textile's answer names the person, so only the yes or no is kept. */
+  async customerRegistered(wallet: string, chainId: number, proof: RampProof): Promise<boolean> {
+    const d = await this.call("/customers/details", { provider: "busha", wallet, chainId, proof });
+    return (d.details as { registered?: unknown } | null | undefined)?.registered === true;
+  }
+
+  /** Registers the person behind a wallet. Returns Busha's reason if it didn't open a profile. */
+  async registerCustomer(wallet: string, chainId: number, proof: RampProof, s: NairaSender): Promise<string | undefined> {
+    const d = await this.call(
+      "/customers",
+      {
+        provider: "busha",
+        wallet,
+        chainId,
+        proof,
+        acceptedTerms: s.acceptedTerms,
+        firstName: s.firstName,
+        lastName: s.lastName,
+        email: s.email,
+        phone: s.phone,
+        birthDate: s.birthDate,
+        address: { line1: s.line1, ...(s.line2 ? { line2: s.line2 } : {}), city: s.city, state: s.state, postalCode: s.postalCode },
+      },
+      BOOK_TIMEOUT_MS,
+    );
+    const c = d.customer as { hasProviderCustomer?: unknown; rejectionReason?: unknown } | null | undefined;
+    if (!c || typeof c !== "object") throw malformed();
+    if (c.hasProviderCustomer === true) return undefined;
+    return plainText(c.rejectionReason) || "Busha didn't accept these details. Check them and try again.";
   }
 
   /**
@@ -332,6 +374,8 @@ const STATUS_NOTE: Partial<Record<RampStatus, string>> = {
 export class NairaPayouts implements NairaPayoutApi {
   private readonly pollMs: number;
   private readonly depositWaitMs: number;
+  /** A yes from Textile. A no is always asked again. */
+  private senderOnFile = false;
 
   constructor(
     private readonly evm: EvmUsdt,
@@ -358,6 +402,28 @@ export class NairaPayouts implements NairaPayoutApi {
     return all.filter((b) => b.name.toLowerCase().includes(q)).slice(0, 25);
   }
 
+  async senderRegistered(): Promise<boolean> {
+    if (this.senderOnFile) return true;
+    const { chain } = this.place();
+    this.senderOnFile = await this.ramp.customerRegistered(this.evm.address, chain.chainId, await this.evm.takerControlProof(chain.chainId));
+    return this.senderOnFile;
+  }
+
+  async registerSender(details: NairaSender): Promise<string | undefined> {
+    const { chain } = this.place();
+    const proof = await this.evm.takerControlProof(chain.chainId);
+    let refused: string | undefined;
+    try {
+      refused = await this.ramp.registerCustomer(this.evm.address, chain.chainId, proof, details);
+    } catch (err) {
+      if (!(err instanceof RampError)) throw err;
+      if (err.transient || err.code === "rate_limited") return "Textile is busy right now. Your details weren't saved. Try again in a minute.";
+      return err.said || "Textile wouldn't accept these details. Check them and try again.";
+    }
+    this.senderOnFile = refused === undefined;
+    return refused;
+  }
+
   async quote(input: NairaPayoutInput): Promise<NairaPayoutQuote> {
     const { chain, venue, cngn, usdt } = this.place();
     if (!BANK_CODE.test(input.bankCode)) throw new UserError("That isn't a bank code. Call find_naira_bank to get one.");
@@ -379,6 +445,9 @@ export class NairaPayouts implements NairaPayoutApi {
     if (held < sendUnits) throw new UserError(`Not enough cNGN on ${chain.name}. Swap some USDT to cNGN or fund ${me}.`);
     const fee = await this.evm.gasBudget(chain.id, TRANSFER_GAS, "native");
     if (native < fee.maxFee) throw new UserError(`Not enough ${chain.gas} on ${chain.name} for the network fee. Send a little to ${me}.`);
+    if (!(await this.senderRegistered())) {
+      throw new UserError("Busha needs to know who is sending before the first payout from this wallet. Call naira_sender_details: the human fills in a short form on their Bitdrum page. Don't ask for these details in chat. Nothing was sent.");
+    }
 
     const bank = (await this.ramp.banks()).find((b) => b.code === input.bankCode);
     if (!bank) throw new UserError("Busha doesn't list that bank code. Call find_naira_bank to get one.");
@@ -401,22 +470,29 @@ export class NairaPayouts implements NairaPayoutApi {
   async execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress> {
     const { chain, venue, cngn } = this.place();
     const me = this.evm.address;
-    const t = await this.ramp.book(
-      {
-        provider: "busha",
-        side: "sell",
-        fiat: "NGN",
-        token: "CNGN",
-        chainId: chain.chainId,
-        amount: amountText(plan.sendUnits),
-        wallet: me,
-        intentKey: id,
-        // The human accepted Busha's terms on the approval screen for this payout.
-        acceptedTerms: true,
-        payout: { bankCode: to.bankCode, accountNumber: to.accountNumber, accountName: to.accountName },
-      },
-      () => this.evm.takerControlProof(chain.chainId),
-    );
+    let t: RampTransfer;
+    try {
+      t = await this.ramp.book(
+        {
+          provider: "busha",
+          side: "sell",
+          fiat: "NGN",
+          token: "CNGN",
+          chainId: chain.chainId,
+          amount: amountText(plan.sendUnits),
+          wallet: me,
+          intentKey: id,
+          // The human accepted Busha's terms on the approval screen for this payout.
+          acceptedTerms: true,
+          payout: { bankCode: to.bankCode, accountNumber: to.accountNumber, accountName: to.accountName },
+        },
+        () => this.evm.takerControlProof(chain.chainId),
+      );
+    } catch (err) {
+      // Busha no longer has the profile: the next quote asks Textile instead of trusting the remembered yes.
+      if (err instanceof RampError && err.code === "ramp_customer_required") this.senderOnFile = false;
+      throw err;
+    }
     note({ textile_id: t.id, target_kobo: t.targetKobo.toString() });
     if (t.targetKobo < plan.minKobo) {
       const offered = `${t.targetKobo / 100n}${t.targetKobo % 100n === 0n ? "" : `.${(t.targetKobo % 100n).toString().padStart(2, "0")}`}`;

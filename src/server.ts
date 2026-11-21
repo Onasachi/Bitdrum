@@ -19,7 +19,7 @@ const SAFETY = "Only the human can approve payments; never invent, guess or rela
 /** Tools that reach the network, create invoices or prompt the human: limited per wallet (audit M9). */
 const COSTLY = new Set(["quote_payment", "pay", "fund_wallet", "set_limits", "add_payee", "list_payout_routes", "claim_deposit", "set_bitcoin_usd", "wallet_status", "get_started",
   "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits", "quote_swap", "swap", "swap_status",
-  "find_naira_bank", "quote_naira_payout", "naira_payout", "naira_payout_status"]);
+  "find_naira_bank", "naira_sender_details", "quote_naira_payout", "naira_payout", "naira_payout_status"]);
 const CALLS_PER_MINUTE = 120;
 const COSTLY_PER_MINUTE = 30;
 
@@ -249,6 +249,12 @@ export function createServer(rt: Runtime): McpServer {
       { search: z.string().max(60).optional().describe("Part of the bank's name") },
       (a) => s.findNairaBank(a.search),
       { readOnlyHint: true },
+    );
+    tool(
+      "naira_sender_details",
+      "Busha must know who is sending before it pays a bank, once per wallet. This opens a short form on the human's Bitdrum page for their name, email, phone, date of birth and home address. Never ask for these in chat: they go from the human's browser to Textile and Busha, and you never see them. Returns only whether this wallet is registered.",
+      { update: z.boolean().default(false).describe("True only if the human wants to change details already on file") },
+      (a) => s.nairaSenderDetails(a.update, ctx()),
     );
     tool(
       "quote_naira_payout",

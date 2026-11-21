@@ -237,12 +237,16 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
             await session.get();
             await passkeys.approve(prompt);
           },
+          collectSender: async (prompt, accept) => {
+            await session.get();
+            await passkeys.collectSender(prompt, accept);
+          },
           get url() {
             return remote ? passkeys.bridge.url : undefined;
           },
         }
       : passphrases
-        ? { kind: "passphrase", approve: (prompt) => passphrases.approve(prompt) }
+        ? { kind: "passphrase", approve: (prompt) => passphrases.approve(prompt), collectSender: (prompt, accept) => passphrases.collectSender(prompt, accept) }
         : undefined,
     log,
     runOperation: (work) => activity.run(work),

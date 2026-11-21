@@ -3,18 +3,22 @@
 //
 //   npx tsx scripts/naira-payout-test.mts info                                  (moves nothing)
 //   npx tsx scripts/naira-payout-test.mts banks <name>                          (moves nothing)
+//   npx tsx scripts/naira-payout-test.mts sender                                (once per wallet: opens a local form for Busha)
 //   npx tsx scripts/naira-payout-test.mts quote <cNGN> <bank code> <account>    (moves nothing; shows the account holder)
 //   npx tsx scripts/naira-payout-test.mts status <payout id>                    (moves nothing)
 //   npx tsx scripts/naira-payout-test.mts pay <cNGN> <bank code> <account> <least Naira> --accept-busha-terms
 //
 // `pay` books a real payout and sends real cNGN, without another prompt. Run it only after the human has
 // approved that exact payout and accepted Busha's terms (https://busha.io/terms-of-use).
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ApprovalCodes } from "../src/approvals.js";
 import { loadConfig, loadEnvFiles } from "../src/config.js";
 import { Store } from "../src/db/index.js";
+import { SENDER_FORM_MS, checkNairaSender, type NairaSender } from "../src/naira-sender.js";
+import { PasskeyBridge } from "../src/passkey/bridge.js";
 import { PaymentService } from "../src/payments.js";
 import { EvmUsdt, coingeckoPrices } from "../src/wallet/evm.js";
 import { FakeWallet } from "../src/wallet/fake.js";
@@ -48,6 +52,43 @@ const amountOf = (v: string | undefined) => {
 if (cmd === "info") {
   console.log(`test wallet: ${evm.address}`);
   for (const row of await evm.balances()) console.log(`BNB Smart Chain: ${row.tokens?.map((t) => `${t.amount} ${t.symbol}`).join(", ")}, ${row.gas} ${row.gasAsset}`);
+  console.log(`sender on file at Busha: ${(await payouts.senderRegistered()) ? "yes" : "no"}`);
+} else if (cmd === "sender") {
+  // Typed on a page served from this machine, so the details never go through a chat, a file or a log.
+  const code = String(crypto.randomInt(100_000, 1_000_000));
+  const bridge = new PasskeyBridge({ rpName: "Bitdrum", userName: "Bitdrum test wallet", factor: "passphrase", openBrowser: true });
+  console.log(`Your browser is opening a page on this computer. When it asks for the wallet passphrase, type this one-time code: ${code}`);
+  await bridge.call(
+    "senderDetails",
+    [],
+    {
+      title: "Who is sending this payout?",
+      detail: [
+        "Busha, which pays the bank, needs this once for this test wallet.",
+        "Your AI agent never sees it. Bitdrum passes it on and keeps none of it.",
+        "Textile keeps your name, email and phone. Your date of birth and address go to Busha.",
+        "Where it asks for the wallet passphrase, type the one-time code from your terminal.",
+      ],
+      action: "Save",
+      tone: "pay",
+    },
+    {
+      timeoutMs: SENDER_FORM_MS,
+      review: async (raw) => {
+        const { details, passphrase } = (raw ?? {}) as { details?: unknown; passphrase?: unknown };
+        let clean: NairaSender;
+        try {
+          clean = checkNairaSender(details);
+        } catch (err) {
+          return err instanceof Error ? err.message : "Check your details.";
+        }
+        if (passphrase !== code) return "That isn't the code in your terminal.";
+        return payouts.registerSender(clean);
+      },
+    },
+  );
+  await bridge.stop();
+  console.log("Busha now has the sender's details for this wallet.");
 } else if (cmd === "banks") {
   show(await service.findNairaBank(a));
 } else if (cmd === "quote") {
@@ -60,7 +101,7 @@ if (cmd === "info") {
   const q = await service.quoteNairaPayout({ amount: amountOf(a), bankCode: b!, accountNumber: c!, minNaira: amountOf(d) });
   show(await service.nairaPayout(q.payout_id));
 } else {
-  console.log("Commands: info | banks <name> | quote <cNGN> <bank code> <account> | status <payout id> | pay <cNGN> <bank code> <account> <least Naira> --accept-busha-terms");
+  console.log("Commands: info | banks <name> | sender | quote <cNGN> <bank code> <account> | status <payout id> | pay <cNGN> <bank code> <account> <least Naira> --accept-busha-terms");
 }
 store.close();
 await wallet.close();

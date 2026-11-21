@@ -3,6 +3,7 @@ import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
 import type { ApprovalMode } from "./config.js";
 import { LIMIT_CAPS, now, type Currency, type LimitsRow, type NairaPayoutRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
+import type { NairaSender } from "./naira-sender.js";
 import type { Prompt, PromptRow } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
 import { fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
@@ -44,6 +45,8 @@ export interface PasskeyApprover {
   /** Defaults to passkey. */
   readonly kind?: "passkey" | "passphrase";
   approve(prompt: Prompt): Promise<void>;
+  /** Shows the form for a Naira payout's sender on the Bitdrum page. What the human types never passes through the agent. */
+  collectSender?(prompt: Prompt, accept: (details: NairaSender) => Promise<string | undefined>): Promise<void>;
   /** Page link the agent relays to the human (hosted). Unset locally, where the server opens the page itself. */
   readonly url?: string;
 }
@@ -114,6 +117,8 @@ export class PaymentService {
   private activeNairaPayouts = new Set<string>();
   /** Where each quoted payout goes. Only ever in memory, and dropped as soon as the payout ends. */
   private nairaRecipients = new Map<string, { to: NairaRecipient; until: number }>();
+  /** The sender form is open on the human's page. */
+  private senderFormOpen = false;
 
   constructor(private readonly deps: ServiceDeps) {}
 
@@ -714,6 +719,40 @@ export class PaymentService {
     return this.operation(async () => {
       const banks = await (await this.payoutsApi()).banks(search);
       return { banks, ...(banks.length === 25 ? { note: "Showing the first 25. Search by name to narrow it down." } : {}) };
+    });
+  }
+
+  /**
+   * Opens the form where the human gives Busha their details, once per wallet.
+   * They go from that page to Textile: the agent only learns whether it worked.
+   */
+  async nairaSenderDetails(update = false, ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const url = this.deps.passkey?.url;
+      const waiting = {
+        status: "awaiting_confirmation",
+        message: `The human fills in their details for Busha on their Bitdrum page and confirms them. ${url ? `Give them this link: ${url}` : "It's in the Bitdrum tab in their browser, which opens by itself."} Never ask for these details in chat: you don't need them and won't see them. When they've finished, call naira_sender_details or quote_naira_payout again.`,
+      };
+      if (this.senderFormOpen) return waiting;
+      this.senderFormOpen = true;
+      let handedOver = false;
+      try {
+        const payouts = await this.payoutsApi();
+        if (!update && (await payouts.senderRegistered())) return { registered: true };
+        const method = await this.pickMethod(ctx);
+        const collect = this.deps.passkey?.collectSender?.bind(this.deps.passkey);
+        if ((method !== "passkey" && method !== "passphrase") || !collect) throw new UserError("Busha's details form needs a passkey or passphrase on the Bitdrum page. Nothing was saved.");
+        const form = this.operation(() => collect(senderPrompt(method), (details) => payouts.registerSender(details))).finally(() => {
+          this.senderFormOpen = false;
+        });
+        handedOver = true;
+        const inline = await raceTimeout(form, this.deps.passkeyInlineWaitMs ?? PASSKEY_INLINE_WAIT_MS);
+        if (inline.done) return { registered: true };
+        form.catch((err) => this.deps.log?.(`sender form not completed: ${errorMessage(err)}`));
+        return waiting;
+      } finally {
+        if (!handedOver) this.senderFormOpen = false;
+      }
     });
   }
 
@@ -1761,6 +1800,20 @@ function nairaPrompt(r: NairaPayoutRow, to: NairaRecipient): Prompt {
       "By approving you accept Busha's terms: https://busha.io/terms-of-use",
     ],
     action: "Approve with passkey",
+    tone: "pay",
+  };
+}
+
+/** Bitdrum's own words: no value here is the person's, because anyone with the page link can read a prompt. */
+function senderPrompt(method: "passkey" | "passphrase"): Prompt {
+  return {
+    title: "Who is sending this payout?",
+    detail: [
+      "Busha, which pays the bank, needs this once for this wallet.",
+      "Your AI agent never sees it. Bitdrum passes it on and keeps none of it.",
+      "Textile keeps your name, email and phone. Your date of birth and address go to Busha.",
+    ],
+    action: method === "passkey" ? "Save with passkey" : "Save",
     tone: "pay",
   };
 }

@@ -6,6 +6,7 @@ import { entropyToMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
 import type { CreatePasskeyOutput, DeriveSeedOptions, DeriveSeedsResult, PrfProvider } from "breez-types";
 import { UserError, errorMessage } from "../errors.js";
+import { SENDER_FORM_MS, checkNairaSender, senderChallenge, type NairaSender } from "../naira-sender.js";
 import type { WalletSeed } from "../wallet/types.js";
 import { PasskeyBridge, type Prompt } from "./bridge.js";
 import type { RecoveryParams, StoredRecovery } from "./recovery.js";
@@ -559,6 +560,46 @@ export class PasskeyKeys {
     if (update) {
       this.authority = { ...meta, ...update };
       this.writeMeta(this.authority);
+    }
+  }
+
+  /**
+   * Shows the form for a Naira payout's sender. The job holds no personal
+   * data, because anyone with the page link can read jobs. The answer must be
+   * signed by this wallet's passkey over exactly the values entered, and only
+   * then does `accept` see them. A message from `accept` goes to that page.
+   */
+  async collectSender(prompt: Prompt, accept: (details: NairaSender) => Promise<string | undefined>): Promise<void> {
+    if (!this.authority) throw new UserError("The wallet is locked. Unlock it first.");
+    const nonce = new Uint8Array(crypto.randomBytes(16));
+    const review = async (raw: unknown) => {
+      const { details, proof } = (decode(raw) ?? {}) as { details?: unknown; proof?: Partial<Assertion> };
+      let clean: NairaSender;
+      try {
+        clean = checkNairaSender(details);
+      } catch (err) {
+        if (err instanceof UserError) return err.message;
+        throw err;
+      }
+      const bytes = (v: unknown) => v instanceof Uint8Array && v.length > 0;
+      if (!bytes(proof?.prf) || proof!.prf!.length !== 32 || ![proof!.credentialId, proof!.authenticatorData, proof!.clientDataJSON, proof!.signature].every(bytes)) {
+        throw new UserError("The passkey page sent back a malformed answer. Nothing was saved.");
+      }
+      const meta = this.authority;
+      if (!meta) throw new UserError("The wallet is locked. Nothing was saved.");
+      const update = checkApproval(meta, proof as Assertion, { challenge: senderChallenge(nonce, clean), origin: this.bridge.origin, rpId: this.bridge.rpId });
+      if (update) {
+        this.authority = { ...meta, ...update };
+        this.writeMeta(this.authority);
+      }
+      return accept(clean);
+    };
+    try {
+      await this.bridge.call("senderDetails", [encode(nonce), encode([credentialBytes(this.authority)]), APPROVAL_SALT], prompt, { timeoutMs: SENDER_FORM_MS, review });
+    } catch (err) {
+      if (err instanceof UserError) throw err;
+      if (err instanceof Error && err.name === "PasskeyUserCancelledError") throw new UserError("The human closed the form. Nothing was saved.");
+      throw new UserError(`The details form didn't complete: ${errorMessage(err)}`);
     }
   }
 

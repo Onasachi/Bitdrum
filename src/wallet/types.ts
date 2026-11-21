@@ -1,3 +1,4 @@
+import type { NairaSender } from "../naira-sender.js";
 /**
  * Wallet key material, from a passkey or the encrypted mnemonic. Same shape
  * as the Breez SDK's `Seed`, defined here so no backend's types leak into the
@@ -222,6 +223,10 @@ export interface NairaPayoutProgress {
 /** cNGN to a Nigerian bank account, when enabled. */
 export interface NairaPayoutApi {
   banks(search?: string): Promise<NairaBank[]>;
+  /** Whether Busha has this wallet's sender on file. */
+  senderRegistered(): Promise<boolean>;
+  /** Hands the sender to Textile and Busha. Returns what to tell the human if they weren't accepted. */
+  registerSender(details: NairaSender): Promise<string | undefined>;
   quote(input: NairaPayoutInput): Promise<NairaPayoutQuote>;
   execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;
   settle(id: string, plan: NairaPayoutPlan, textileId: string | null): Promise<NairaPayoutProgress | undefined>;

@@ -18,6 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { PasskeyBridge } from "../src/passkey/bridge.ts";
 import { PasskeyKeys } from "../src/passkey/index.ts";
+import type { NairaSender } from "../src/naira-sender.ts";
 import { PassphraseKeys } from "../src/wallet/passphrase.ts";
 import { createSeed } from "../src/wallet/seed.ts";
 
@@ -265,6 +266,65 @@ try {
     await page("Page.navigate", { url: `${keys.bridge.origin}/recovery${fragment}` });
     await until(`[...document.querySelectorAll("#view button")].some((b) => b.textContent === "Show my recovery phrase") && ticket !== null`, "the recovery page");
   };
+
+  // The sender's details for a Naira payout: typed and signed on the real page, and never part of a job.
+  const senderWallet = await freshWallet();
+  pressing = true;
+  await page("Page.navigate", { url: senderWallet.keys.bridge.url });
+  await senderWallet.keys.unlock();
+  pressing = false;
+  await new Promise((r) => setTimeout(r, 300));
+  const accepted: NairaSender[] = [];
+  const beforeForm = cdp.events.length;
+  const senderForm = senderWallet.keys.collectSender(
+    { title: "Who is sending this payout?", detail: ["Busha needs this once."], action: "Save with passkey", tone: "pay" },
+    async (d) => {
+      accepted.push(d);
+      return accepted.length === 1 ? "Busha wants a different postal code." : undefined;
+    },
+  );
+  const fill = (values: Record<string, string>) =>
+    evaluate(`(() => { for (const [k, v] of Object.entries(${JSON.stringify(values)})) document.querySelector('form.sender input[name="' + k + '"]').value = v; })()`);
+  const onCheckScreen = `document.querySelector("#view h1").textContent === "Check your details"`;
+  await until(`!!document.querySelector("form.sender")`, "the sender form");
+  await page("Page.reload");
+  await until(`!!document.querySelector("form.sender")`, "the sender form after a reload");
+  check(senderWallet.keys.bridge.busy, "reloading the page brings the unfinished form back");
+  await tapButton("Continue");
+  check((await heading()) === "Who is sending this payout?", "the form won't continue while it's empty");
+  await fill({ firstName: "  Adaeze ", lastName: "O'Neill-Obi", email: "adaeze@example.com", phone: "0801 234 5678", birthDate: "1990-02-14", line1: "12  Marina Road", line2: "", city: "Lagos", state: "Lagos", postalCode: "101233" });
+  await tapButton("Continue");
+  check((await heading()) === "Who is sending this payout?", "or without accepting Busha's terms");
+  await evaluate(`document.querySelector('form.sender input[type="checkbox"]').click()`);
+  await tapButton("Continue");
+  await until(onCheckScreen, "the check screen");
+  const checkText = (await evaluate(`document.querySelector("#view").innerText`)) as string;
+  check(["Adaeze O'Neill-Obi", "+2348012345678", "14-02-1990", "12 Marina Road, Lagos, Lagos, 101233"].every((v) => checkText.includes(v)), "the check screen shows the cleaned-up values to confirm");
+
+  // How a browser reports Face ID being cancelled. Chrome's virtual authenticator can't recover from a real failed check.
+  await evaluate(`(() => { const c = navigator.credentials; c.get = () => { delete c.get; return Promise.reject(new DOMException("cancelled", "NotAllowedError")); }; })()`);
+  await tapButton("Save with passkey");
+  await until(`(document.querySelector("#view .status.err")?.textContent ?? "").includes("cancelled")`, "the cancelled passkey message");
+  check(accepted.length === 0 && (await evaluate(onCheckScreen)), "a cancelled passkey prompt sends nothing and loses nothing");
+
+  await tapButton("Save with passkey");
+  await until(`(document.querySelector("#view .status.err")?.textContent ?? "").includes("different postal code")`, "Busha's message on the form");
+  check((await evaluate(`document.querySelector('form.sender input[name="email"]').value`)) === "adaeze@example.com", "Busha's refusal comes back to the form with everything still filled in");
+  await fill({ postalCode: "100001" });
+  await tapButton("Continue");
+  await until(onCheckScreen, "the check screen again");
+  await tapButton("Save with passkey");
+  await until(`document.querySelector("#view h1").textContent === "Details saved"`, "the saved screen");
+  await senderForm;
+  check(
+    JSON.stringify(accepted.at(-1)) ===
+      JSON.stringify({ firstName: "Adaeze", lastName: "O'Neill-Obi", email: "adaeze@example.com", phone: "+2348012345678", birthDate: "14-02-1990", line1: "12 Marina Road", line2: "", city: "Lagos", state: "Lagos", postalCode: "100001", acceptedTerms: true }),
+    "the server verified the page's passkey signature over exactly what was typed",
+  );
+  const formRequests = cdp.events.slice(beforeForm).filter((e) => e.sessionId === sessionId && e.method === "Network.requestWillBeSent").map((e) => e.params.request);
+  const carrying = formRequests.filter((r) => (r.url + (r.postData ?? "")).includes("adaeze@example.com"));
+  check(carrying.length === 2 && carrying.every((r) => r.url === `${senderWallet.keys.bridge.origin}/api/result` && r.method === "POST"), "the details left the page only in its two signed answers to Bitdrum");
+  await senderWallet.keys.close();
 
   const plain = await freshWallet();
   await openRecovery(plain.keys);
