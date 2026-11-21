@@ -27,8 +27,12 @@ function withinRate(rt: Runtime, tool: string): boolean {
 }
 
 export function createServer(rt: Runtime): McpServer {
-  // Read when asked: a local bridge knows its port only once it has started.
-  const recoveryUrl = () => (rt.passkeys ? `${rt.passkeys.bridge.origin}/recovery` : undefined);
+  // Read when asked: a local bridge knows its port only once it has started. Names this wallet's passkey, so the page can't confirm another one on the device.
+  const recoveryUrl = () => {
+    if (!rt.passkeys) return undefined;
+    const page = `${rt.passkeys.bridge.origin}/recovery`;
+    return rt.passkeys.registered ? `${page}#c=${rt.passkeys.credentialId}` : page;
+  };
   const server = new McpServer(
     { name: "bitdrum", version: "0.1.0" },
     {

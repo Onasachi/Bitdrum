@@ -16,6 +16,12 @@ export const OWNER_ID = "owner";
 const SIGNUP_TIMEOUT_MS = 10 * 60_000;
 /** An OAuth code lives ten minutes: the backup step stops offering a redirect a little before that. */
 const REDIRECT_VALID_MS = 9 * 60_000;
+/**
+ * Accounts the recovery page reads for one passkey id. Anyone can file claims
+ * on an id, so this bounds the work: the original account sorts first, and a
+ * rebuilt one crowded out only falls back to the page's unconfirmed screen.
+ */
+const RECOVERY_ROWS = 8;
 
 interface UserRow {
   id: string;
@@ -72,12 +78,12 @@ export class UserRegistry {
     return this.db.prepare("SELECT * FROM users WHERE credential_id = ?").get(credentialId) as UserRow | undefined;
   }
 
-  /** Every account filed under a passkey id: its own, and any rebuilt after a restore (see `rebuiltKey`). */
-  credentialRows(credentialId: string): UserRow[] {
+  /** The first accounts filed under a passkey id: its own, then any rebuilt after a restore (see `rebuiltKey`). */
+  credentialRows(credentialId: string, limit: number): UserRow[] {
     // "." and "/" are adjacent in ASCII, and a base64url id contains neither.
     return this.db
-      .prepare("SELECT * FROM users WHERE credential_id = ? OR (credential_id >= ? AND credential_id < ?)")
-      .all(credentialId, `${credentialId}.`, `${credentialId}/`) as UserRow[];
+      .prepare("SELECT * FROM users WHERE credential_id = ? OR (credential_id >= ? AND credential_id < ?) ORDER BY credential_id LIMIT ?")
+      .all(credentialId, `${credentialId}.`, `${credentialId}/`, limit) as UserRow[];
   }
 
   /** Issues a new connector token; the old one stops working. */
@@ -347,7 +353,10 @@ export class Hub {
    * has this approval key but its proof failed, so nothing may be rebuilt.
    */
   private async verifiedUser(who: PasskeyIdentity, bridge: PasskeyBridge, group: string): Promise<{ id?: string; refused?: boolean }> {
-    for (const user of this.registry.credentialRows(who.credentialId)) {
+    // Looked up exactly, so no number of other claims on this passkey id can get in the way or add work.
+    for (const key of [who.credentialId, rebuiltKey(who.credentialId, approvalKeyHash(who.answer))]) {
+      const user = this.registry.findByCredential(key);
+      if (!user) continue;
       const dir = this.userDir(user.id);
       let record = readPasskeyRecord(dir);
       // Another claim on this passkey id, or a record that's gone: not this answer's account.
@@ -407,7 +416,7 @@ export class Hub {
       fallback: recoveryParams(derivation),
       older: olderRecoveryParams(derivation),
       records: (credentialId) =>
-        [this.config.dataDir, ...this.registry.credentialRows(credentialId).map((row) => this.userDir(row.id))].flatMap((dir) => recoveryRecord(dir, credentialId) ?? []),
+        [this.config.dataDir, ...this.registry.credentialRows(credentialId, RECOVERY_ROWS).map((row) => this.userDir(row.id))].flatMap((dir) => recoveryRecord(dir, credentialId) ?? []),
     };
   }
 
@@ -444,7 +453,7 @@ function backupStep(credentialId: string, synced: boolean | undefined, client?: 
       "If you lose this passkey, your recovery phrase is the only way back into this wallet.",
       ...(synced === false ? ["This passkey isn't synced to a cloud account, so losing this device would lose the wallet."] : []),
       "The next page works the words out on your device and doesn't send them anywhere, including to your agent.",
-      ...(reconnected ? ["If your balance doesn't come back, your wallet may be one of Bitdrum's earliest: that page can show its words too."] : []),
+      ...(reconnected ? ["If your balance is still empty after a minute, your wallet may be one of Bitdrum's earliest: that page can show its words too."] : []),
     ],
     action: client ? `Continue to ${client}` : "Continue",
   };

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { connect, defaultConfig } from "@breeztech/breez-sdk-spark";
 import type {
@@ -42,6 +43,8 @@ const USDB = {
 const RATE_CACHE_MS = 60_000;
 /** Max price movement accepted on a cross-chain swap. */
 const PAYOUT_SLIPPAGE_BPS = 100;
+/** How long the first balance read waits for a wallet opened on empty storage to sync. */
+const FIRST_SYNC_WAIT_MS = 15_000;
 
 type Handle =
   | { kind: "lnurl"; prepared: PrepareLnurlPayResponse }
@@ -64,6 +67,8 @@ export class BreezWallet implements WalletProvider {
   private constructor(
     private readonly sdk: BreezSdk,
     private readonly network: Network,
+    /** Storage was empty at connect (a new or reconnected wallet): it reads 0 until its first sync. */
+    private awaitingFirstSync = false,
   ) {}
 
   static async connect(opts: BreezWalletOptions): Promise<BreezWallet> {
@@ -78,12 +83,10 @@ export class BreezWallet implements WalletProvider {
       // Stablecoin payouts to other chains. Partner fees are set in the Breez partner portal, not here.
       config.crossChainConfig = { defaultSlippageBps: PAYOUT_SLIPPAGE_BPS };
     }
-    const sdk = (await connect({
-      config,
-      seed: opts.seed,
-      storageDir: path.join(opts.dataDir, "breez"),
-    })) as BreezSdk;
-    const wallet = new BreezWallet(sdk, opts.network);
+    const storageDir = path.join(opts.dataDir, "breez");
+    const emptyStorage = !fs.existsSync(storageDir);
+    const sdk = (await connect({ config, seed: opts.seed, storageDir })) as BreezSdk;
+    const wallet = new BreezWallet(sdk, opts.network, emptyStorage);
     await sdk.addEventListener({ onEvent: (e: SdkEvent) => wallet.handleEvent(e) });
     opts.log?.(`Breez SDK connected (${opts.network})`);
     return wallet;
@@ -106,8 +109,24 @@ export class BreezWallet implements WalletProvider {
     this.listeners.push(listener);
   }
 
+  /** A reconnected wallet must not report 0 just because it hasn't heard from the network yet. */
+  private async readInfo() {
+    if (!this.awaitingFirstSync) return { info: await this.sdk.getInfo({ ensureSynced: false }), syncing: false };
+    let timer: NodeJS.Timeout | undefined;
+    const synced = await Promise.race([
+      this.sdk.getInfo({ ensureSynced: true }).catch(() => undefined),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), FIRST_SYNC_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (!synced) return { info: await this.sdk.getInfo({ ensureSynced: false }), syncing: true };
+    this.awaitingFirstSync = false;
+    return { info: synced, syncing: false };
+  }
+
   async getBalance(): Promise<Balance> {
-    const info = await this.sdk.getInfo({ ensureSynced: false });
+    const { info, syncing } = await this.readInfo();
     const supported = this.network === "mainnet";
     let stableUsd = 0;
     let active = false;
@@ -117,7 +136,7 @@ export class BreezWallet implements WalletProvider {
       const settings = await this.sdk.getUserSettings();
       active = settings.stableBalanceActiveLabel !== undefined;
     }
-    return { sats: info.balanceSats, stableUsd, stableBalanceActive: active, stableBalanceSupported: supported };
+    return { sats: info.balanceSats, stableUsd, stableBalanceActive: active, stableBalanceSupported: supported, ...(syncing ? { syncing } : {}) };
   }
 
   async btcUsdRate(): Promise<number> {

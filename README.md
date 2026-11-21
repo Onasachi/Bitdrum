@@ -265,7 +265,7 @@ Open `/recovery` on your Bitdrum site (for example https://bitdrum.xyz/recovery)
 BITDRUM_NETWORK=mainnet BITDRUM_KEYS=mnemonic node dist/cli.js setup --import
 ```
 
-A wallet from Bitdrum's first hour uses a different key. If yours looks empty after reconnecting, `/recovery` shows its other set of words: restore each and use the one with a balance.
+A wallet from Bitdrum's first hour uses a different key. If yours is still empty a minute after reconnecting, `/recovery` shows its other set of words: restore each and use the one with a balance.
 
 Some networks have two USDT contracts, and an exchange may send the older bridged one (on Optimism it's the larger). Bitdrum shows it as `<chain>-bridged`, for example `optimism-bridged`, and can pay it out.
 

@@ -24,7 +24,7 @@
 
   .words { list-style: none; counter-reset: word; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 0; margin: 0 0 14px; font-family: var(--mono); font-size: 15px; color: var(--ink); }
   .words li { counter-increment: word; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); overflow-wrap: anywhere; }
-  .words li::before { content: counter(word) "."; display: inline-block; min-width: 1.9em; color: var(--muted); font-size: 12px; }
+  .words li::before { content: counter(word) "."; display: inline-block; min-width: 2.5em; color: var(--muted); font-size: 12px; }
 
   .field { display: block; width: 100%; margin: 0 0 8px; padding: 12px 14px; font: inherit; font-family: var(--mono); font-size: 16px; color: var(--ink); background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius); }
   .note { font-size: 14px; color: var(--muted); }
@@ -213,7 +213,7 @@
         // Rebuilt from this passkey after a restore, so matching proves nothing about which wallet it was first used for.
         const others = CONFIG.older.filter((o) => o.salt !== record.salt);
         return openSet(first, [record, ...others], 0, others.length
-          ? "Reconnected after a server restore. These are the words of the wallet you're using now. If your balance came back, they're right. If it didn't, your wallet may be one of Bitdrum's earliest: use the other set."
+          ? "Reconnected after a server restore. These are the words of the wallet you're using now. If your balance came back, they're right. If it's still empty after a minute, your wallet may be one of Bitdrum's earliest: use the other set."
           : "Reconnected after a server restore. These are the words of the wallet you're using now. If your balance came back, they're right.");
       }
       failed(awaitingUnlock

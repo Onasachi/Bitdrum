@@ -6,12 +6,17 @@ import path from "node:path";
 import { PasskeyClient } from "@breeztech/breez-sdk-spark";
 import { entropyToMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { Hub, connectorPrompt, type Finish } from "../src/hosted.js";
 import { serveHttp } from "../src/http.js";
 import { OAuthServer } from "../src/oauth.js";
 import { PasskeyBridge, type Prompt } from "../src/passkey/bridge.js";
+import { createRuntime } from "../src/runtime.js";
+import { createServer } from "../src/server.js";
+import { BreezWallet } from "../src/wallet/breez.js";
 import { DEFAULT_LABEL, WALLET_SALT, olderRecoveryParams, recoveryParams, recoveryRecord } from "../src/passkey/index.js";
 import { RecoveryPage, recoveryPage, type RecoverySource } from "../src/passkey/recovery.js";
 
@@ -299,7 +304,7 @@ describe("reconnecting a passkey the server lost", () => {
     expect(record.walletCheck).not.toBe(commitment(wordsOf(auth, "LightPay")));
     // The older wallet's words stay reachable, and the step says so.
     expect(h.recoverySource().older).toEqual([{ salt: "LightPay", bytes: 16 }]);
-    expect(calls.at(-1)!.prompt.backup!.detail.join(" ")).toMatch(/balance doesn't come back/);
+    expect(calls.at(-1)!.prompt.backup!.detail.join(" ")).toMatch(/still empty after a minute/);
   });
 
   it("opens no wallet to reconnect, whatever a made-up answer claims", async () => {
@@ -408,6 +413,80 @@ describe("reconnecting a passkey the server lost", () => {
     expect(h.stats.users).toBe(0);
     // Its recovery words still come from its own record, with its older label.
     expect(h.recoverySource().records(owner.credentialId)).toMatchObject([{ salt: "LightPay", bytes: 16, walletCheck: "cd".repeat(32) }]);
+  });
+});
+
+describe("claims filed on one passkey id", () => {
+  it("can't add work to a sign-in or crowd the real account out", async () => {
+    const { hub: h, dir } = hub();
+    const owner = authenticator("real-account");
+    const id = "u_real";
+    fs.mkdirSync(dir(id), { recursive: true });
+    fs.writeFileSync(path.join(dir(id), "passkey.json"), JSON.stringify({ credentialId: owner.credentialId, approvalKeyHash: sha256(owner.prf("lightpay/payment-approval/v1")).toString("hex"), publicKeys: [owner.spki], publicKeyAlg: -7, walletCheck: "ef".repeat(32) }));
+    h.registry.create(id, owner.credentialId);
+    for (let i = 0; i < 40; i++) h.registry.create(`u_claim${i}`, `${owner.credentialId}.${i.toString().padStart(32, "0")}`);
+
+    const reads = vi.spyOn(fs, "readFileSync");
+    const lookups = h.recoverySource().records(owner.credentialId);
+    expect(lookups.map((r) => r.walletCheck)).toEqual(["ef".repeat(32)]);
+    expect(reads.mock.calls.filter(([f]) => String(f).endsWith("passkey.json")).length).toBeLessThanOrEqual(9);
+    reads.mockClear();
+
+    const calls = human(owner);
+    const finished = await signIn(h);
+    await settled(calls);
+    expect(finished).toEqual([id]);
+    // Its own record, read to verify and to name the passkey. None of the forty.
+    expect(reads.mock.calls.filter(([f]) => String(f).endsWith("passkey.json")).every(([f]) => String(f).includes(id))).toBe(true);
+  });
+});
+
+describe("the link the agent is given", () => {
+  it("names this wallet's passkey, so the page can't confirm another one on the device, and carries no words", async () => {
+    const rt = await createRuntime(loadConfig({ BITDRUM_HOME: temp(), BITDRUM_WALLET: "fake", BITDRUM_DESKTOP_NOTIFY: "0" }));
+    rt.passkeys = { bridge: { origin: ORIGIN, url: `${ORIGIN}/?t=x` }, registered: true, credentialId: "this-wallets-passkey-id" } as unknown as typeof rt.passkeys;
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1" });
+    await Promise.all([createServer(rt).connect(a), client.connect(b)]);
+    const read = async (name: string) => JSON.parse((await client.callTool({ name, arguments: {} }) as { content: Array<{ text: string }> }).content[0]!.text);
+    const link = `${ORIGIN}/recovery#c=this-wallets-passkey-id`;
+    expect((await read("wallet_status")).recovery_phrase_page).toBe(link);
+    expect((await read("get_started")).backup.page).toBe(link);
+    await client.close();
+    rt.passkeys = undefined;
+    await rt.close();
+  });
+});
+
+describe("a wallet opened on empty storage", () => {
+  const info = (balanceSats: number) => ({ balanceSats, tokenBalances: new Map() });
+  const wallet = (sdk: object, empty: boolean) => new (BreezWallet as unknown as new (s: object, n: string, e: boolean) => BreezWallet)(sdk, "regtest", empty);
+
+  it("waits for its first sync, so a reconnected wallet doesn't read 0", async () => {
+    const getInfo = vi.fn(async ({ ensureSynced }: { ensureSynced: boolean }) => info(ensureSynced ? 5000 : 0));
+    const w = wallet({ getInfo }, true);
+    expect(await w.getBalance()).toMatchObject({ sats: 5000 });
+    expect(getInfo).toHaveBeenLastCalledWith({ ensureSynced: true });
+    await w.getBalance();
+    expect(getInfo).toHaveBeenLastCalledWith({ ensureSynced: false });
+  });
+
+  it("says so if the network is too slow, instead of presenting 0 as the balance", async () => {
+    vi.useFakeTimers();
+    try {
+      const getInfo = vi.fn(({ ensureSynced }: { ensureSynced: boolean }) => (ensureSynced ? new Promise(() => {}) : Promise.resolve(info(0))));
+      const reading = wallet({ getInfo }, true).getBalance();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await reading).toMatchObject({ sats: 0, syncing: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("changes nothing for a wallet with storage", async () => {
+    const getInfo = vi.fn(async () => info(7));
+    expect(await wallet({ getInfo }, false).getBalance()).toEqual({ sats: 7, stableUsd: 0, stableBalanceActive: false, stableBalanceSupported: false });
+    expect(getInfo).toHaveBeenCalledWith({ ensureSynced: false });
   });
 });
 

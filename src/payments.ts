@@ -380,6 +380,7 @@ export class PaymentService {
         btc_usd_rate: rate,
         total_usd: rate === null ? null : round2(satsToUsd(bal.sats, rate) + bal.stableUsd),
         total_sats_equivalent: rate === null ? bal.sats : bal.sats + usdToSats(bal.stableUsd, rate),
+        ...(bal.syncing ? { still_syncing: "This wallet is still reading its balance from the network, so these amounts may be too low. Check again in a minute." } : {}),
         // Separate balances, spent only by pay_from "tron_usdt" / "evm_usdt"; not in the totals above.
         ...(bal.tronUsdt !== undefined ? { tron_usdt: bal.tronUsdt } : {}),
         ...(bal.evmUsdt !== undefined ? { evm_usdt: evmBalanceView(bal.evmUsdt) } : {}),
