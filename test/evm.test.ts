@@ -10,7 +10,7 @@ import { PaymentService } from "../src/payments.js";
 import { FakeWallet } from "../src/wallet/fake.js";
 import { EVM_CHAINS, EVM_CHAIN_IDS, EVM_USDT_PROVIDER, type EvmChain } from "../src/wallet/evm-chains.js";
 import { CIP64_TYPE, cip64Serialized, parseCip64, type SignedCip64 } from "../src/wallet/celo-tx.js";
-import { EvmUsdt, RpcError, evmMasterSeed, gasToWei, roundUpFee, usdtUnits, wdkSigner, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
+import { EvmUsdt, RpcError, evmMasterSeed, feeChoice, gasToWei, roundUpFee, usdtUnits, wdkSigner, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
 import { WithEvmUsdt } from "../src/wallet/with-evm.js";
 
 /** Hardhat's public development mnemonic: account 0 is 0xf39F…2266. Never holds real funds. */
@@ -297,10 +297,19 @@ describe("EVM USDT (WDK)", () => {
   });
 });
 
-describe("Celo: gas paid in USDT (CIP-64)", () => {
+describe("Celo: network fee in CELO or USDT", () => {
   const CELO_USDT = EVM_CHAINS.celo!.usdt;
   const ADAPTER = EVM_CHAINS.celo!.feeCurrency!;
   const sentTx = (c: FakeChain) => [...c.mempool.values()][0] as SignedCip64;
+  const celoService = async (opts: { usdt?: bigint; native?: bigint }) => {
+    const s = await setup(["celo"], opts);
+    const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000, feeSats: 3 }), s.evm, async () => ({ usd: 1, celo: 0.05 }));
+    const channel = new Capture();
+    const service = new PaymentService({ store: new Store(":memory:"), wallet: async () => wallet, approvalMode: "code", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [channel] });
+    service.attachWallet(wallet);
+    return { ...s, wallet, channel, service };
+  };
+  const pay5 = { destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "celo" } as const;
 
   it("encodes a real mainnet transaction byte for byte", () => {
     // A USDT transfer that paid its gas in USDT on Celo mainnet: its hash commits to every field.
@@ -331,6 +340,7 @@ describe("Celo: gas paid in USDT (CIP-64)", () => {
   it("quotes and pays with USDT alone: no CELO, the fee comes out of the USDT", async () => {
     const { evm, chain } = await setup(["celo"], { usdt: 10_000_000n, native: 0n });
     const q = await evm.quote("celo", TO, 5);
+    expect({ feeAsset: q.feeAsset, feeCurrency: q.feeCurrency }).toEqual({ feeAsset: "USDT", feeCurrency: ADAPTER });
     // 30% over 50,000 + the adapter's 85,000, at 2 × 0.05 + 0.005 gwei in the adapter's units.
     expect(q.gasLimit).toBe(175_500n);
     expect(q.feePerGas).toEqual({ type: 2, maxFeePerGas: 105_000_000n, maxPriorityFeePerGas: 5_000_000n });
@@ -346,10 +356,85 @@ describe("Celo: gas paid in USDT (CIP-64)", () => {
     expect(chain.native.get(ME)).toBe(0n);
   });
 
-  it("needs the USDT to cover the payment and its fee", async () => {
-    const { evm } = await setup(["celo"], { usdt: 5_000_000n, native: 10n ** 18n });
-    await expect(evm.quote("celo", TO, 5)).rejects.toThrow(/Not enough USDT on Celo for the payment and its network fee/);
+  it("pays the fee in CELO when the wallet holds enough, which leaves the USDT whole", async () => {
+    const { evm, chain } = await setup(["celo"], { usdt: 5_000_000n, native: 10n ** 18n });
+    // The whole USDT balance: only possible because the fee isn't coming out of it.
+    const q = await evm.quote("celo", TO, 5);
+    expect({ feeAsset: q.feeAsset, feeCurrency: q.feeCurrency, gasLimit: q.gasLimit }).toEqual({ feeAsset: "CELO", feeCurrency: undefined, gasLimit: 65_000n });
+    await evm.send("pay_1", q);
+    expect([...chain.mempool.values()][0]!.type).toBe(2);
+    chain.mine();
+    expect((await evm.status("pay_1")).status).toBe("completed");
+    expect(chain.token.get(TO)).toBe(5_000_000n);
+    expect(chain.token.get(ME)).toBe(0n);
+    expect(chain.native.get(ME)).toBe(10n ** 18n - 50_000n * 1_100_000_000n);
+  });
+
+  it("falls back to USDT when the CELO can't cover the fee", async () => {
+    const { evm, chain } = await setup(["celo"], { usdt: 10_000_000n, native: 1_000n });
+    const q = await evm.quote("celo", TO, 5);
+    expect(q.feeAsset).toBe("USDT");
+    await evm.send("pay_1", q);
+    expect(sentTx(chain).feeCurrency).toBe(ADAPTER);
+  });
+
+  it("pays the fee the way it's told", async () => {
+    const both = await setup(["celo"], { usdt: 10_000_000n, native: 10n ** 18n });
+    const q = await both.evm.quote("celo", TO, 5, undefined, "usdt");
+    expect(q.feeAsset).toBe("USDT");
+    await both.evm.send("pay_1", q);
+    expect(sentTx(both.chain).feeCurrency).toBe(ADAPTER);
+    const usdtOnly = await setup(["celo"], { usdt: 10_000_000n, native: 0n });
+    await expect(usdtOnly.evm.quote("celo", TO, 5, undefined, "native")).rejects.toThrow(/Not enough CELO on Celo to pay the network fee.*pay_fee_in "usdt"/);
+  });
+
+  it("names both ways out when neither covers the fee", async () => {
+    const { evm } = await setup(["celo"], { usdt: 5_000_000n, native: 0n });
+    await expect(evm.quote("celo", TO, 5)).rejects.toThrow(new RegExp(`Not enough USDT on Celo for the payment and its network fee.*send a little CELO on Celo to ${ME}`));
     expect((await evm.quote("celo", TO, 4.99)).units).toBe(4_990_000n);
+  });
+
+  it("charges the fee in the asset the human approved, or not at all", async () => {
+    // Approved in CELO, and the CELO is gone by send time: it must not quietly switch to USDT.
+    const a = await celoService({ usdt: 10_000_000n, native: 10n ** 18n });
+    const q1 = await a.service.quote(pay5);
+    expect(q1.payout).toMatchObject({ service_fee_asset: "CELO" });
+    const p1 = await a.service.pay(q1.quote_id);
+    a.chain.native.set(ME, 0n);
+    const s1 = await a.service.confirm(p1.payment_id, a.channel.last!);
+    expect(s1.status).toBe("failed");
+    expect(s1.error).toMatch(/Not enough CELO/);
+    expect(a.chain.broadcasts).toBe(0);
+
+    // Approved in USDT, and CELO arrives before send time: still USDT.
+    const b = await celoService({ usdt: 10_000_000n, native: 0n });
+    const q2 = await b.service.quote(pay5);
+    expect(q2.payout).toMatchObject({ service_fee_asset: "USDT" });
+    const p2 = await b.service.pay(q2.quote_id);
+    b.chain.native.set(ME, 10n ** 18n);
+    expect((await b.service.confirm(p2.payment_id, b.channel.last!)).status).toBe("pending");
+    expect(sentTx(b.chain).feeCurrency).toBe(ADAPTER);
+  });
+
+  it("refuses an approved fee with no asset, or in one the chain doesn't take", async () => {
+    const { evm } = await setup(["celo"]);
+    await expect(evm.quote("celo", TO, 5, 10n ** 15n)).rejects.toThrow(/needs its asset/);
+    expect(feeChoice(EVM_CHAINS.celo!, "CELO")).toBe("native");
+    expect(feeChoice(EVM_CHAINS.celo!, "USDT")).toBe("usdt");
+    expect(feeChoice(EVM_CHAINS.stable!, "USDT0")).toBe("native");
+    expect(() => feeChoice(EVM_CHAINS.celo!, "ETH")).toThrow(/doesn't charge its network fee in ETH/);
+    expect(() => feeChoice(EVM_CHAINS.arbitrum!, "USDT")).toThrow(/doesn't charge its network fee in USDT/);
+  });
+
+  it("lets a quote pick the fee asset, only where that means something", async () => {
+    const { service } = await celoService({ usdt: 10_000_000n, native: 10n ** 18n });
+    const usual = await service.quote(pay5);
+    expect(usual.summary).toMatch(/Network fee: at most [\d.]+ CELO/);
+    expect((await service.quote({ ...pay5, pay_fee_in: "usdt" })).payout).toMatchObject({ service_fee_asset: "USDT" });
+    expect((await service.quote({ ...pay5, pay_fee_in: "native" })).payout).toMatchObject({ service_fee_asset: "CELO" });
+    await expect(service.quote({ destination: TO, amount: 5, currency: "usd", chain: "celo", asset: "USDT", pay_fee_in: "usdt" })).rejects.toThrow(/only applies with pay_from/);
+    const arbitrum = await setup(["arbitrum"]);
+    await expect(arbitrum.evm.quote("arbitrum", TO, 5, undefined, "usdt")).rejects.toThrow(/Arbitrum charges its network fee in ETH only/);
   });
 
   it.each(["insufficient fee-currency balance: required 4203243100000000, available 0 for sender 0xabc in fee-currency 0xdef", "unregistered fee-currency address 0xabc"])(
@@ -396,13 +481,9 @@ describe("Celo: gas paid in USDT (CIP-64)", () => {
   });
 
   it("shows the fee in USDT through the whole payment flow", async () => {
-    const { evm, chain } = await setup(["celo"], { usdt: 10_000_000n, native: 0n });
-    const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000, feeSats: 3 }), evm, async () => ({ usd: 1 }));
-    const channel = new Capture();
-    const service = new PaymentService({ store: new Store(":memory:"), wallet: async () => wallet, approvalMode: "code", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [channel] });
-    service.attachWallet(wallet);
+    const { chain, wallet, channel, service } = await celoService({ usdt: 10_000_000n, native: 0n });
 
-    const quote = await service.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "celo" });
+    const quote = await service.quote(pay5);
     expect(quote.payout).toMatchObject({ chain: "celo", estimated_out: 5, service_fee_asset: "USDT", paid_from: "evm_usdt" });
     expect(quote.summary).toMatch(/Network fee: at most [\d.]+ USDT \(under \$0\.01\)/);
     const pending = await service.pay(quote.quote_id);
@@ -412,9 +493,9 @@ describe("Celo: gas paid in USDT (CIP-64)", () => {
     expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", payout: { status: "completed", delivered: 5 } });
 
     const bal = await service.balance();
-    expect(bal.evm_usdt!.chains[0]).toMatchObject({ chain: "celo", gas: "paid from USDT", gas_coin: "USDT" });
+    expect(bal.evm_usdt!.chains[0]).toMatchObject({ chain: "celo", gas: 0, gas_coin: "CELO", fee_also_payable_in: "USDT" });
     const fund = await service.fund("evm_usdt");
-    expect(fund.chains![0]).toMatchObject({ chain: "celo", gas_coin: "USDT (fees come out of the USDT balance)" });
+    expect(fund.chains![0]).toMatchObject({ chain: "celo", gas_coin: "CELO or USDT (either can pay the fee)" });
     expect(fund.instructions).toContain("No gas coin needed on Celo");
   });
 });

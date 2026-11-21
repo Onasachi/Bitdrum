@@ -26,7 +26,14 @@ export interface PayoutTarget {
    * the route's fee asset. The payment is built to cost at most this.
    */
   maxFee?: number;
+  /** With `maxFee`: the asset it was approved in. The fee is charged in this asset or not at all. */
+  feeAsset?: string;
+  /** When quoting, on a chain that charges fees either way (Celo). Unset: the wallet's cheapest way. */
+  feeIn?: FeeChoice;
 }
+
+/** What pays a network fee: the chain's gas coin, or USDT where the chain allows it. */
+export type FeeChoice = "native" | "usdt";
 
 export interface PayoutRoute extends PayoutTarget {
   provider: string;
@@ -97,6 +104,8 @@ export interface EvmUsdtChainBalance {
   gasAsset: string;
   /** Fees come out of the USDT balance itself (Stable). */
   gasFromUsdt?: boolean;
+  /** Fees can be paid in the gas coin or in USDT (Celo). */
+  gasOrUsdt?: boolean;
 }
 
 export interface PreparedSend {

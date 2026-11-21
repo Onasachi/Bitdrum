@@ -4,14 +4,14 @@
 // in test-mnemonic.txt there: the only key to whatever it holds.
 //
 //   npx tsx scripts/evm-mainnet-test.mts info                            (moves nothing)
-//   npx tsx scripts/evm-mainnet-test.mts quote <chain> <0xAddress> <usd>     (moves nothing)
-//   npx tsx scripts/evm-mainnet-test.mts pay <chain> <0xAddress> <usd>       (moves real USDT)
+//   npx tsx scripts/evm-mainnet-test.mts quote <chain> <0xAddress> <usd> [native|usdt]   (moves nothing)
+//   npx tsx scripts/evm-mainnet-test.mts pay <chain> <0xAddress> <usd> [native|usdt]     (moves real USDT)
 //   npx tsx scripts/evm-mainnet-test.mts sweep <chain> <0xAddress>           (sends all its USDT on that chain)
 //   npx tsx scripts/evm-mainnet-test.mts status <paymentId>
 //
 // `pay` and `sweep` approve the payment themselves: run them only after the
 // human has approved that exact payment. BITDRUM_EVM_CHAINS narrows the
-// chains (default: all).
+// chains (default: all). native|usdt picks what pays Celo's network fee.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,7 +34,9 @@ const mnemonicFile = path.join(dir, "test-mnemonic.txt");
 if (!fs.existsSync(mnemonicFile)) fs.writeFileSync(mnemonicFile, `${generateMnemonic(wordlist, 256)}\n`, { mode: 0o600, flag: "wx" });
 const mnemonic = fs.readFileSync(mnemonicFile, "utf8").trim();
 
-const [cmd, arg1, arg2, arg3] = process.argv.slice(2);
+const [cmd, arg1, arg2, arg3, arg4] = process.argv.slice(2);
+if (arg4 !== undefined && arg4 !== "native" && arg4 !== "usdt") throw new Error(`The fee choice must be native or usdt, not ${arg4}.`);
+const feeIn = arg4 ? { pay_fee_in: arg4 as "native" | "usdt" } : {};
 const evm = await EvmUsdt.connect({ seed: { type: "mnemonic", mnemonic }, chains: config.evmUsdt!.chains, rpc: config.evmUsdt!.rpc, dataDir: dir, log: console.log });
 const prices = coingeckoPrices();
 
@@ -57,7 +59,7 @@ service.attachWallet(wallet);
 const show = (label: string, v: unknown) => console.log(`${label}: ${JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x), 2)}`);
 
 async function payNow(chain: string, to: string, usd: number) {
-  const quote = await service.quote({ destination: to, amount: usd, currency: "usd", pay_from: "evm_usdt", chain });
+  const quote = await service.quote({ destination: to, amount: usd, currency: "usd", pay_from: "evm_usdt", chain, ...feeIn });
   console.log(`\n${quote.summary}\n`);
   const pending = await service.pay(quote.quote_id);
   console.log(`approval prompt sent to the human:\n${channel.body}\n`);
@@ -74,21 +76,25 @@ async function payNow(chain: string, to: string, usd: number) {
 try {
   switch (cmd) {
     case "info": {
-      console.log(`address: ${evm.address}   <- send USDT here on any chain below (plus a little gas coin, except on Celo and Stable)`);
+      console.log(`address: ${evm.address}   <- send USDT here on any chain below (plus a little gas coin; optional on Celo, not needed on Stable)`);
       const bals = await evm.balances();
       const usd = await prices([...new Set(evm.chains.map((c) => c.gasPriceId))]);
-      // What a plain USDT transfer would be capped at now, from each chain's live fee data (Celo's limit includes its fee adapter's gas).
+      // What a plain USDT transfer would be capped at now, from each chain's live fee data. In USDT, Celo's limit includes its fee adapter's gas.
       const rows = [];
       for (const c of evm.chains) {
         const b = bals.find((x) => x.chain === c.id)!;
         let cap = "?";
         try {
           const rpc = jsonRpc(c.rpc);
-          const f = await rpc.fees(c.feeCurrency);
+          const f = await rpc.fees();
           const perGas = !c.legacy && f.baseFee !== undefined ? f.baseFee * 2n + f.tip! : (f.gasPrice * 12n) / 10n;
-          const wei = roundUpFee((c.feeCurrency ? 192_000n : 72_000n) * perGas);
+          const wei = roundUpFee(72_000n * perGas);
           const price = usd[c.gasPriceId];
           cap = `${gasText(wei)} ${c.gas}${price ? ` (≈ $${(Number(gasText(wei)) * price).toPrecision(2)})` : ""}`;
+          if (c.feeCurrency) {
+            const u = await rpc.fees(c.feeCurrency);
+            cap += `, or ${gasText(roundUpFee(192_000n * (u.baseFee! * 2n + u.tip!)))} USDT`;
+          }
         } catch (err) {
           cap = `unavailable (${(err as Error).message.slice(0, 50)})`;
         }
@@ -99,7 +105,7 @@ try {
       break;
     }
     case "quote":
-      show("quote", await service.quote({ destination: arg2!, amount: Number(arg3), currency: "usd", pay_from: "evm_usdt", chain: arg1! }));
+      show("quote", await service.quote({ destination: arg2!, amount: Number(arg3), currency: "usd", pay_from: "evm_usdt", chain: arg1!, ...feeIn }));
       break;
     case "pay":
       await payNow(arg1!, arg2!, Number(arg3));
@@ -108,8 +114,8 @@ try {
       const c = evm.chain(arg1!);
       const b = (await evm.balances()).find((x) => x.chain === c.id);
       if (b?.usdt == null) throw new Error(`Couldn't read the USDT balance on ${c.name}.`);
-      // Whole cents (the service pays dollar amounts); on Celo and Stable the fee comes out of the same balance.
-      const left = Math.floor((b.usdt - (c.gasIsUsdt ? 0.01 : 0)) * 100) / 100;
+      // Whole cents (the service pays dollar amounts); on Celo and Stable the fee can come out of the same balance.
+      const left = Math.floor((b.usdt - (c.gasIsUsdt || c.feeCurrency ? 0.01 : 0)) * 100) / 100;
       if (!(left >= 0.01)) throw new Error(`Nothing to sweep on ${c.name}: ${b.usdt} USDT.`);
       console.log(`sweeping ${left} USDT on ${c.name}`);
       await payNow(c.id, arg2!, left);

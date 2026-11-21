@@ -8,7 +8,7 @@ import { evaluatePayment, loosensLimits } from "./policy.js";
 import { fmtSats, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
-import type { Balance, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { Balance, FeeChoice, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -78,6 +78,8 @@ export interface QuoteInput {
    * the Tron USDT balance; for EVM addresses, the EVM USDT balance on `chain`.
    */
   pay_from?: "sats" | "tron_usdt" | "evm_usdt";
+  /** With pay_from evm_usdt, on a chain that charges either way (Celo): what pays the network fee. */
+  pay_fee_in?: FeeChoice;
 }
 
 export interface LimitsInput {
@@ -343,7 +345,7 @@ export class PaymentService {
             : "") +
           (routes.some((r) => r.provider === EVM_USDT_PROVIDER)
             ? ' Routes with pay_from "evm_usdt" pay USDT from your EVM USDT balance on that chain: quote one with pay_from "evm_usdt", its chain and a usd amount. ' +
-              "The only fee is that chain's network fee, paid from the same address in its gas coin (in USDT on Celo and Stable)."
+              "The only fee is that chain's network fee, paid from the same address in its gas coin. On Stable that's USDT0. On Celo it's CELO or USDT: CELO if the wallet holds enough, unless pay_fee_in says otherwise."
             : ""),
       };
     });
@@ -392,15 +394,15 @@ export class PaymentService {
         if (amountSats !== undefined || amountUsd !== undefined) throw new UserError("An EVM USDT deposit address takes no amount.");
         const req = await wallet.receive("evm_usdt");
         const chains = (req.chains ?? []).flatMap((id) => (EVM_CHAINS[id] ? [EVM_CHAINS[id]!] : []));
-        const usdtGas = chains.filter((c) => c.gasIsUsdt).map((c) => c.name);
+        const usdtGas = chains.filter((c) => c.gasIsUsdt || c.feeCurrency).map((c) => c.name);
         return {
           method,
           payment_request: req.paymentRequest,
-          chains: chains.map((c) => ({ chain: c.id, name: c.name, gas_coin: c.gasIsUsdt ? `${c.gas} (fees come out of the ${c.gas} balance)` : c.gas, ...(c.note ? { note: c.note } : {}) })),
+          chains: chains.map((c) => ({ chain: c.id, name: c.name, gas_coin: c.gasIsUsdt ? `${c.gas} (fees come out of the ${c.gas} balance)` : c.feeCurrency ? `${c.gas} or USDT (either can pay the fee)` : c.gas, ...(c.note ? { note: c.note } : {}) })),
           instructions:
             "Send USDT to this address on any of the listed chains; each chain keeps its own balance. " +
             "Also send a little of that chain's gas coin (e.g. ETH on Arbitrum, POL on Polygon, XPL on Plasma) to the same address: it pays the network fee. " +
-            (usdtGas.length ? `No gas coin needed on ${usdtGas.join(" and ")}: fees there come out of the USDT. ` : "") +
+            (usdtGas.length ? `No gas coin needed on ${usdtGas.join(" and ")}: fees there can come out of the USDT. ` : "") +
             "Only USDT on the listed chains shows here. The same key controls this address on every EVM chain.",
         };
       }
@@ -576,6 +578,7 @@ export class PaymentService {
 
       const fromTron = input.pay_from === "tron_usdt";
       const fromEvm = input.pay_from === "evm_usdt";
+      if (input.pay_fee_in && !fromEvm) throw new UserError('pay_fee_in only applies with pay_from "evm_usdt".');
       if (fromTron) {
         if (dest.type !== "crosschain_address" || dest.family !== "tron") throw new UserError("pay_from tron_usdt pays Tron addresses only.");
         if (input.currency !== "usd" || amountUsd === null) throw new UserError("Paying from the Tron USDT balance takes a dollar amount: set currency to usd (1 USDT = $1).");
@@ -593,7 +596,7 @@ export class PaymentService {
         target = fromTron
           ? { chain, asset, provider: TRON_USDT_PROVIDER, amountOut: amountUsd! }
           : fromEvm
-            ? { chain, asset, provider: EVM_USDT_PROVIDER, amountOut: amountUsd! }
+            ? { chain, asset, provider: EVM_USDT_PROVIDER, amountOut: amountUsd!, ...(input.pay_fee_in ? { feeIn: input.pay_fee_in } : {}) }
             : { chain, asset };
       }
       const prepared = await wallet.prepareSend(dest, amountSats, memo, target);
@@ -1034,7 +1037,7 @@ export class PaymentService {
               chain: quote.payout_chain,
               asset: quote.payout_asset,
               // Own balances pay the exact amount approved, at no more than the approved fee.
-              ...(own ? { provider: quote.payout_provider!, amountOut: quote.payout_estimated_out ?? undefined, maxFee: quote.payout_service_fee ?? undefined } : {}),
+              ...(own ? { provider: quote.payout_provider!, amountOut: quote.payout_estimated_out ?? undefined, maxFee: quote.payout_service_fee ?? undefined, feeAsset: quote.payout_fee_asset ?? undefined } : {}),
             }
           : undefined;
         let prepared = await wallet.prepareSend(dest, quote.amount_sats, quote.memo ?? undefined, target);
@@ -1375,7 +1378,7 @@ function evmBalanceView(b: Balance["evmUsdt"]) {
   return {
     address: b.address,
     total_usdt: Math.round(total * 1e6) / 1e6,
-    chains: held.map((c) => ({ chain: c.chain, usdt: c.usdt, gas: c.gasFromUsdt ? `paid from ${c.gasAsset}` : c.gas, gas_coin: c.gasAsset })),
+    chains: held.map((c) => ({ chain: c.chain, usdt: c.usdt, gas: c.gasFromUsdt ? `paid from ${c.gasAsset}` : c.gas, gas_coin: c.gasAsset, ...(c.gasOrUsdt ? { fee_also_payable_in: "USDT" } : {}) })),
     unreachable: b.chains.filter((c) => c.usdt === null).map((c) => c.chain),
     note: 'One address on every chain, each chain with its own balance. Chains not listed hold nothing, except any under unreachable, which didn\'t answer. Pay with pay_from "evm_usdt" and the chain.',
   };

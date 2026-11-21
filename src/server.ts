@@ -253,6 +253,10 @@ export function createServer(rt: Runtime): McpServer {
         .describe(
           'Default: the sats balance. "tron_usdt" (Tron addresses) pays USDT from the Tron USDT balance; "evm_usdt" (0x addresses) pays USDT from the EVM USDT balance on `chain`. Both need currency usd',
         ),
+      pay_fee_in: z
+        .enum(["native", "usdt"])
+        .optional()
+        .describe('With pay_from "evm_usdt" on Celo: pay the network fee in "native" (CELO) or "usdt". Default: CELO if the wallet holds enough, otherwise USDT'),
     },
     (a) => s.quote(a),
   );

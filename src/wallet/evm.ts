@@ -5,13 +5,14 @@ import { Interface, Transaction, formatUnits, getAddress, parseUnits } from "eth
 import { UserError, errorMessage } from "../errors.js";
 import { CIP64_TYPE, cip64Unsigned, parseCip64, signCip64, type Cip64Tx } from "./celo-tx.js";
 import { EVM_CHAINS, OP_GAS_PRICE_ORACLE, type EvmChain } from "./evm-chains.js";
-import type { EvmUsdtChainBalance, WalletSeed } from "./types.js";
+import type { EvmUsdtChainBalance, FeeChoice, WalletSeed } from "./types.js";
 
 /**
  * A USDT balance on EVM chains through Tether's WDK (`@tetherto/wdk-wallet-evm`).
  * The wallet's own key (m/44'/60'/0'/0/0) holds USDT at one address on every
- * chain and pays each chain's network fee in that chain's gas coin, or in USDT
- * itself on Celo (a fee-currency transaction) and Stable (USDT0 is its gas coin).
+ * chain and pays each chain's network fee in that chain's gas coin. Stable's
+ * gas coin is USDT0 itself, and Celo takes CELO or, through a fee-currency
+ * transaction, USDT.
  *
  * Sending is guarded by a journal on disk, one file per payment. A payment's
  * transaction is signed, journaled with its hash and nonce, and only then
@@ -162,8 +163,21 @@ export interface EvmQuote {
   gasLimit: bigint;
   feePerGas: FeePerGas;
   l1Fee: bigint;
-  /** The most it can cost, in 18-decimal units of the chain's fee asset: what the human approves. */
+  /** The most it can cost, in 18-decimal units of `feeAsset`: what the human approves. */
   maxFee: bigint;
+  /** What pays the fee: the chain's gas coin, or USDT. */
+  feeAsset: string;
+  /** Set when gas is charged in USDT through this adapter (Celo). */
+  feeCurrency?: string;
+}
+
+interface EvmPrice {
+  gasLimit: bigint;
+  feePerGas: FeePerGas;
+  l1Fee: bigint;
+  maxFee: bigint;
+  /** What the sender must hold in the fee asset for the network to take it. */
+  gasNeed: bigint;
 }
 
 export interface EvmSendStatus {
@@ -171,7 +185,7 @@ export interface EvmSendStatus {
   txHash?: string;
   /** USDT delivered. */
   delivered?: number;
-  /** Fee actually paid, in 18-decimal units of the chain's fee asset. */
+  /** Fee actually paid, in 18-decimal units of the asset it was charged in. */
   feePaid?: bigint;
 }
 
@@ -185,6 +199,8 @@ interface JournalEntry {
   txHash: string;
   raw: string;
   maxFee: string;
+  /** What `maxFee` and `outcome.feePaid` are in. */
+  feeAsset?: string;
   submittedAt: number;
   /** Refused on its first broadcast: never broadcast again, so it can never execute. */
   notSent?: boolean;
@@ -282,6 +298,13 @@ export async function wdkSigner(seed: WalletSeed): Promise<EvmSigner> {
   };
 }
 
+/** How a fee approved in `asset` gets paid on this chain. */
+export function feeChoice(c: EvmChain, asset: string): FeeChoice {
+  if (asset === c.gas) return "native";
+  if (asset === "USDT" && c.feeCurrency) return "usdt";
+  throw new UserError(`${c.name} doesn't charge its network fee in ${asset}. Nothing was sent; quote again.`);
+}
+
 /** A transaction's bytes before signing, which is what an L1 fee oracle prices. */
 const unsignedBytes = (tx: EvmTx): string => (tx.type === CIP64_TYPE ? cip64Unsigned(tx) : Transaction.from(tx).unsignedSerialized);
 
@@ -356,7 +379,7 @@ export class EvmUsdt {
   async balances(): Promise<EvmChainBalance[]> {
     const one = async (c: EvmChain): Promise<EvmChainBalance> => {
       const rpc = this.rpcFor(c);
-      const flag = c.gasIsUsdt ? { gasFromUsdt: true } : {};
+      const flag = c.gasIsUsdt ? { gasFromUsdt: true } : c.feeCurrency ? { gasOrUsdt: true } : {};
       let timer: NodeJS.Timeout | undefined;
       const timeout = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("timeout")), BALANCE_TIMEOUT_MS)));
       try {
@@ -375,35 +398,77 @@ export class EvmUsdt {
 
   /**
    * Prices paying `amount` USDT to `recipient` on `chainId` and checks the
-   * balances cover it. With `approvedMaxFee` (wei), the transaction is built
-   * to cost at most that, or refused if the network now needs more.
+   * balances cover it. With `approvedMaxFee`, the transaction is built to cost
+   * at most that, in the asset `feeIn` names, or refused if the network now
+   * needs more. Celo charges either way: without `feeIn` it takes CELO if the
+   * wallet holds enough (cheaper, and it leaves the USDT whole), else USDT.
    */
-  async quote(chainId: string, recipient: string, amount: number, approvedMaxFee?: bigint): Promise<EvmQuote> {
+  async quote(chainId: string, recipient: string, amount: number, approvedMaxFee?: bigint, feeIn?: FeeChoice): Promise<EvmQuote> {
     const c = this.chain(chainId);
     const to = checksumAddress(recipient);
     if (to === this.address) throw new UserError("That's this wallet's own EVM address.");
     const units = usdtUnits(amount, c.decimals);
+    if (feeIn === "usdt" && !c.feeCurrency && !c.gasIsUsdt) throw new UserError(`${c.name} charges its network fee in ${c.gas} only.`);
+    // An approved cap is a number in one asset: it must never drift to the other.
+    if (approvedMaxFee !== undefined && c.feeCurrency && !feeIn) throw new Error("An approved network fee needs its asset.");
     const rpc = this.rpcFor(c);
     const [usdt, native] = await Promise.all([rpc.tokenBalance(c.usdt, this.address), rpc.balance(this.address)]);
     if (usdt < units) {
       throw new UserError(`Not enough USDT on ${c.name}: need ${unitsToNumber(units, c.decimals)}, have ${unitsToNumber(usdt, c.decimals)}. Top up with fund_wallet method evm_usdt.`);
     }
     const data = ERC20.encodeFunctionData("transfer", [to, units]);
-    const estimating = rpc.estimateGas({ from: this.address, to: c.usdt, data, ...(c.feeCurrency ? { feeCurrency: c.feeCurrency } : {}) }).catch((err) => {
+    const quoted = ({ gasNeed: _, ...p }: EvmPrice, feeCurrency?: string): EvmQuote => ({
+      chain: c, recipient: to, units, ...p, feeAsset: feeCurrency ? "USDT" : c.gas, ...(feeCurrency ? { feeCurrency } : {}),
+    });
+
+    let feeCurrency = feeIn === "usdt" ? c.feeCurrency : undefined;
+    if (c.feeCurrency && !feeIn) {
+      if (native > 0n) {
+        const inGasCoin = await this.price(c, data);
+        if (native >= inGasCoin.gasNeed) return quoted(inGasCoin);
+      }
+      feeCurrency = c.feeCurrency;
+    }
+    const p = await this.price(c, data, feeCurrency, approvedMaxFee);
+    if (feeCurrency || c.gasIsUsdt) {
+      // The fee comes out of the USDT. Stable's native balance is that same USDT0 at 18 decimals; Celo's adapter charges in 18-decimal units.
+      const scale = 10n ** BigInt(GAS_DECIMALS - c.decimals);
+      const have = feeCurrency ? usdt * scale : native;
+      const need = units * scale + p.gasNeed;
+      if (have < need) {
+        throw new UserError(
+          `Not enough ${feeCurrency ? "USDT" : c.gas} on ${c.name} for the payment and its network fee: need ${gasText(need)}, have ${gasText(have)}.` +
+            (feeCurrency ? ` Or send a little ${c.gas} on ${c.name} to ${this.address} to pay the fee with it.` : ""),
+        );
+      }
+    } else if (native < p.gasNeed) {
+      throw new UserError(
+        `Not enough ${c.gas} on ${c.name} to pay the network fee: need about ${gasText(p.gasNeed)} ${c.gas}, have ${gasText(native)}. ` +
+          `Send a little ${c.gas} on ${c.name} to ${this.address}${c.feeCurrency ? ', or pay the fee in USDT (pay_fee_in "usdt")' : ""}.`,
+      );
+    }
+    return quoted(p, feeCurrency);
+  }
+
+  /** Gas limit and fee cap for the transfer, with gas charged in the chain's gas coin or through `feeCurrency`. */
+  private async price(c: EvmChain, data: string, feeCurrency?: string, approvedMaxFee?: bigint): Promise<EvmPrice> {
+    const rpc = this.rpcFor(c);
+    const asset = feeCurrency ? "USDT" : c.gas;
+    const estimating = rpc.estimateGas({ from: this.address, to: c.usdt, data, ...(feeCurrency ? { feeCurrency } : {}) }).catch((err) => {
       // The node ran the transfer and it reverted (e.g. a frozen address): say so plainly.
       if (err instanceof RpcError) throw new UserError(`The USDT contract on ${c.name} would reject this transfer (${err.message}). Nothing was sent.`);
       throw err;
     });
-    const [estimate, fees, nonce] = await Promise.all([estimating, rpc.fees(c.feeCurrency), rpc.nonce(this.address, "pending")]);
+    const [estimate, fees, nonce] = await Promise.all([estimating, rpc.fees(feeCurrency), rpc.nonce(this.address, "pending")]);
     const gasLimit = (estimate * GAS_LIMIT_PCT + 99n) / 100n;
     const eip1559 = !c.legacy && fees.baseFee !== undefined;
     // EIP-1559: room for the base fee to double before inclusion. Legacy: 20% over the current price.
     let feePerGas: FeePerGas = eip1559
       ? { type: 2, maxFeePerGas: fees.baseFee! * 2n + fees.tip!, maxPriorityFeePerGas: fees.tip! }
       : { type: 0, gasPrice: (fees.gasPrice * 12n + 9n) / 10n };
-    const l1Fee = c.l1Fee ? await rpc.l1Fee(unsignedBytes(this.txFields(c, nonce, data, gasLimit, feePerGas))) : 0n;
+    const l1Fee = c.l1Fee ? await rpc.l1Fee(unsignedBytes(this.txFields(c, nonce, data, gasLimit, feePerGas, feeCurrency))) : 0n;
     // Celo charges no L1 fee today. One would be billed in USDT at a rate this cap doesn't account for: don't guess.
-    if (c.feeCurrency && l1Fee > 0n) throw new UserError(`${c.name} now charges an L1 fee this wallet can't price in USDT. Nothing was sent.`);
+    if (feeCurrency && l1Fee > 0n) throw new UserError(`${c.name} now charges an L1 fee this wallet can't price in USDT. Nothing was sent.`);
     const perGas = (f: FeePerGas) => (f.type === 2 ? f.maxFeePerGas : f.gasPrice);
     // The L1 data fee is set at inclusion, outside the transaction's own limits: count it twice.
     const ceiling = (f: FeePerGas) => gasLimit * perGas(f) + 2n * l1Fee;
@@ -416,32 +481,19 @@ export class EvmUsdt {
         const needNow = eip1559 ? fees.baseFee! + fees.tip! : fees.gasPrice;
         if (fit < needNow) {
           const nowCost = gasLimit * needNow + l1Fee;
-          throw new UserError(`The ${c.name} network fee is now about ${gasText(nowCost)} ${c.gas}, above the ${gasText(maxFee)} ${c.gas} approved. Nothing was sent; quote again.`);
+          throw new UserError(`The ${c.name} network fee is now about ${gasText(nowCost)} ${asset}, above the ${gasText(maxFee)} ${asset} approved. Nothing was sent; quote again.`);
         }
         feePerGas = feePerGas.type === 2 ? { type: 2, maxFeePerGas: fit, maxPriorityFeePerGas: fees.tip! } : { type: 0, gasPrice: fit };
       }
     }
-    const gasNeed = gasLimit * perGas(feePerGas) + l1Fee;
-    if (c.gasIsUsdt) {
-      // The fee comes out of the USDT. Stable's native balance is that same USDT0 at 18 decimals; Celo's adapter charges in 18-decimal units.
-      const scale = 10n ** BigInt(GAS_DECIMALS - c.decimals);
-      const have = c.feeCurrency ? usdt * scale : native;
-      const need = units * scale + gasNeed;
-      if (have < need) throw new UserError(`Not enough ${c.gas} on ${c.name} for the payment and its network fee: need ${gasText(need)}, have ${gasText(have)}.`);
-    } else if (native < gasNeed) {
-      throw new UserError(
-        `Not enough ${c.gas} on ${c.name} to pay the network fee: need about ${gasText(gasNeed)} ${c.gas}, have ${gasText(native)}. ` +
-          `Send a little ${c.gas} on ${c.name} to ${this.address}.`,
-      );
-    }
-    return { chain: c, recipient: to, units, gasLimit, feePerGas, l1Fee, maxFee };
+    return { gasLimit, feePerGas, l1Fee, maxFee, gasNeed: gasLimit * perGas(feePerGas) + l1Fee };
   }
 
-  private txFields(c: EvmChain, nonce: number, data: string, gasLimit: bigint, f: FeePerGas): EvmTx {
+  private txFields(c: EvmChain, nonce: number, data: string, gasLimit: bigint, f: FeePerGas, feeCurrency?: string): EvmTx {
     const base = { chainId: c.chainId, nonce, to: c.usdt, value: 0n, data, gasLimit };
     if (f.type === 0) return { ...base, type: 0, gasPrice: f.gasPrice };
     const fees = { maxFeePerGas: f.maxFeePerGas, maxPriorityFeePerGas: f.maxPriorityFeePerGas };
-    return c.feeCurrency ? { ...base, ...fees, type: CIP64_TYPE, feeCurrency: c.feeCurrency } : { ...base, ...fees, type: 2 };
+    return feeCurrency ? { ...base, ...fees, type: CIP64_TYPE, feeCurrency } : { ...base, ...fees, type: 2 };
   }
 
   has(key: string): boolean {
@@ -467,16 +519,16 @@ export class EvmUsdt {
     const rpc = this.rpcFor(c);
     const data = ERC20.encodeFunctionData("transfer", [q.recipient, q.units]);
     const nonce = await rpc.nonce(this.address, "pending");
-    const raw = await this.signer.signTransaction(this.txFields(c, nonce, data, q.gasLimit, q.feePerGas));
+    const raw = await this.signer.signTransaction(this.txFields(c, nonce, data, q.gasLimit, q.feePerGas, q.feeCurrency));
     // Check what was signed before it can leave.
-    const tx = c.feeCurrency ? parseCip64(raw) : Transaction.from(raw);
+    const tx = q.feeCurrency ? parseCip64(raw) : Transaction.from(raw);
     const cost = tx.gasLimit * (tx.maxFeePerGas ?? tx.gasPrice ?? 0n) + 2n * q.l1Fee;
     const feeCurrency = tx instanceof Transaction ? undefined : tx.feeCurrency;
-    if (tx.from !== this.address || tx.to !== c.usdt || tx.data !== data || tx.nonce !== nonce || tx.chainId !== BigInt(c.chainId) || tx.value !== 0n || feeCurrency !== c.feeCurrency || cost > q.maxFee || !tx.hash) {
+    if (tx.from !== this.address || tx.to !== c.usdt || tx.data !== data || tx.nonce !== nonce || tx.chainId !== BigInt(c.chainId) || tx.value !== 0n || feeCurrency !== q.feeCurrency || cost > q.maxFee || !tx.hash) {
       throw new Error("The signed transaction doesn't match the payment. Nothing was sent.");
     }
     const entry: JournalEntry = {
-      chain: c.id, recipient: q.recipient, units: q.units.toString(), nonce, txHash: tx.hash, raw, maxFee: q.maxFee.toString(), submittedAt: this.now(),
+      chain: c.id, recipient: q.recipient, units: q.units.toString(), nonce, txHash: tx.hash, raw, maxFee: q.maxFee.toString(), feeAsset: q.feeAsset, submittedAt: this.now(),
     };
     this.write(key, entry);
     try {

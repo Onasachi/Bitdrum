@@ -2,7 +2,7 @@ import { classifyDestination } from "../destinations.js";
 import { UserError } from "../errors.js";
 import { usdToSats } from "../units.js";
 import { EVM_USDT_PROVIDER } from "./evm-chains.js";
-import { EvmUsdt, checksumAddress, gasText, gasToWei, type EvmChainBalance, type EvmQuote, type EvmSendStatus, type GasUsdPrices } from "./evm.js";
+import { EvmUsdt, checksumAddress, feeChoice, gasText, gasToWei, type EvmChainBalance, type EvmQuote, type EvmSendStatus, type GasUsdPrices } from "./evm.js";
 import type {
   Balance,
   FundingMethod,
@@ -79,12 +79,14 @@ export class WithEvmUsdt implements WalletProvider {
     const amount = payout.amountOut;
     if (amount === undefined || !(amount > 0)) throw new UserError("Paying from the EVM USDT balance needs a dollar amount (currency usd).");
     const chain = this.evm.chain(payout.chain);
-    // Sending: build it to cost at most what the human approved.
-    const q = await this.evm.quote(chain.id, dest.value, amount, payout.maxFee === undefined ? undefined : gasToWei(payout.maxFee));
+    // Sending: build it to cost at most what the human approved, in the asset they approved it in.
+    const feeIn = payout.feeAsset === undefined ? payout.feeIn : feeChoice(chain, payout.feeAsset);
+    const q = await this.evm.quote(chain.id, dest.value, amount, payout.maxFee === undefined ? undefined : gasToWei(payout.maxFee), feeIn);
     const fee = Number(gasText(q.maxFee));
     const rate = await this.base.btcUsdRate();
     // Only labels the fee in dollars and counts it toward limits; without a price the fee counts as 0.
-    const gasUsd = this.prices ? (await this.prices([chain.gasPriceId]).catch(() => ({}) as Record<string, number>))[chain.gasPriceId] : undefined;
+    const priceId = q.feeCurrency ? "usd" : chain.gasPriceId;
+    const gasUsd = this.prices ? (await this.prices([priceId]).catch(() => ({}) as Record<string, number>))[priceId] : undefined;
     return {
       destination: dest,
       // Sats equivalents, for spending limits: the payment service counts every payment in sats.
@@ -96,7 +98,7 @@ export class WithEvmUsdt implements WalletProvider {
         provider: EVM_USDT_PROVIDER,
         estimatedOut: amount,
         serviceFee: fee,
-        serviceFeeAsset: chain.gas,
+        serviceFeeAsset: q.feeAsset,
         expiresAt: Math.floor(Date.now() / 1000) + QUOTE_SECS,
       },
       handle: { kind: "evm-usdt", quote: q } satisfies EvmHandle,
