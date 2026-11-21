@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { EVM_CHAINS, EVM_CHAIN_IDS } from "./wallet/evm-chains.js";
 
 export type Network = "mainnet" | "regtest";
 export type WalletBackend = "breez" | "wdk" | "fake";
@@ -34,6 +35,12 @@ export interface AppConfig {
    * GASFREE_API_SECRET are set. Mainnet pays on Tron; regtest on Nile.
    */
   tronUsdt?: { apiKey: string; apiSecret: string; tronGridKey?: string; indexerKey?: string };
+  /**
+   * USDT balance on EVM chains (Tether WDK), on when BITDRUM_EVM_CHAINS lists
+   * chains ("all" or e.g. "arbitrum,polygon"). Mainnet only. EVM_RPC_<CHAIN>
+   * replaces a chain's public RPC endpoint.
+   */
+  evmUsdt?: { chains: string[]; rpc: Record<string, string> };
 }
 
 function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], fallback: T): T {
@@ -62,6 +69,7 @@ export function loadEnvFiles(): void {
 const KNOWN_SETTINGS = [
   "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
+  "EVM_CHAINS",
 ];
 
 /**
@@ -116,7 +124,27 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     approvalTtlSecs: positiveInt("BITDRUM_APPROVAL_TTL_SECS", env.BITDRUM_APPROVAL_TTL_SECS, 600),
     partnerFeePct: percent("BITDRUM_PARTNER_FEE_PCT", env.BITDRUM_PARTNER_FEE_PCT, 0.5),
     tronUsdt: tronUsdtConfig(env, network),
+    evmUsdt: evmUsdtConfig(env),
   };
+}
+
+function evmUsdtConfig(env: NodeJS.ProcessEnv): AppConfig["evmUsdt"] {
+  const raw = env.BITDRUM_EVM_CHAINS?.trim();
+  if (!raw) return undefined;
+  const chains = raw.toLowerCase() === "all" ? [...EVM_CHAIN_IDS] : [...new Set(raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean))];
+  const unknown = chains.filter((id) => !EVM_CHAINS[id]);
+  if (unknown.length || chains.length === 0) {
+    throw new Error(`BITDRUM_EVM_CHAINS: unknown chain ${unknown.join(", ") || "(none given)"}. Use "all" or a comma list of: ${EVM_CHAIN_IDS.join(", ")}.`);
+  }
+  const rpc: Record<string, string> = {};
+  for (const id of chains) {
+    const name = `EVM_RPC_${id.toUpperCase()}`;
+    const url = env[name]?.trim();
+    if (!url) continue;
+    if (!/^https?:\/\//i.test(url) || !URL.canParse(url)) throw new Error(`${name} must be an http(s) URL.`);
+    rpc[id] = url;
+  }
+  return { chains, rpc };
 }
 
 /** A fee percentage within what the Breez partner portal allows (audit L12: NaN used to slip through). */

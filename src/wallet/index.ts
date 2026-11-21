@@ -8,8 +8,15 @@ import type { WalletProvider, WalletSeed } from "./types.js";
  * Backends are imported lazily so one backend's SDK never loads for another.
  */
 export async function createWallet(config: AppConfig, seed: WalletSeed | undefined, log?: (msg: string) => void): Promise<WalletProvider> {
-  const base = await createBaseWallet(config, seed, log);
-  if (!config.tronUsdt || !seed) return base;
+  let wallet = await createBaseWallet(config, seed, log);
+  if (!seed) return wallet;
+  if (config.tronUsdt) wallet = await withTronUsdt(wallet, config, seed, log);
+  if (config.evmUsdt) wallet = await withEvmUsdt(wallet, config, seed, log);
+  return wallet;
+}
+
+async function withTronUsdt(base: WalletProvider, config: AppConfig, seed: WalletSeed, log?: (msg: string) => void): Promise<WalletProvider> {
+  if (!config.tronUsdt) return base;
   if (seed.type !== "mnemonic" || seed.passphrase) {
     log?.("Tron USDT balance not available for this wallet: it needs a plain BIP39 mnemonic seed.");
     return base;
@@ -30,6 +37,24 @@ export async function createWallet(config: AppConfig, seed: WalletSeed | undefin
   } catch (err) {
     // The sats wallet must still open when GasFree or TronGrid is unreachable.
     log?.(`Tron USDT balance unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    return base;
+  }
+}
+
+async function withEvmUsdt(base: WalletProvider, config: AppConfig, seed: WalletSeed, log?: (msg: string) => void): Promise<WalletProvider> {
+  if (!config.evmUsdt) return base;
+  if (config.network !== "mainnet") {
+    log?.("The EVM USDT balance runs on mainnet only: BITDRUM_EVM_CHAINS is ignored on regtest.");
+    return base;
+  }
+  try {
+    const { EvmUsdt, coingeckoPrices } = await import("./evm.js");
+    const { WithEvmUsdt } = await import("./with-evm.js");
+    const evm = await EvmUsdt.connect({ seed, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log });
+    return new WithEvmUsdt(base, evm, coingeckoPrices());
+  } catch (err) {
+    // The sats wallet must still open without it.
+    log?.(`EVM USDT balance unavailable: ${err instanceof Error ? err.message : String(err)}`);
     return base;
   }
 }

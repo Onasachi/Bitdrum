@@ -158,6 +158,7 @@ export class FakeWallet implements WalletProvider {
 
   async receive(method: FundingMethod, amountSats?: number): Promise<FundingRequest> {
     if (method === "tron_usdt") throw new UserError("The Tron USDT balance isn't enabled on this server.");
+    if (method === "evm_usdt") throw new UserError("The EVM USDT balance isn't enabled on this server.");
     const tag = crypto.randomBytes(20).toString("hex");
     const paymentRequest =
       method === "lightning"

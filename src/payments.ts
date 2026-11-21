@@ -6,8 +6,9 @@ import { UserError, errorMessage } from "./errors.js";
 import type { Prompt, PromptRow } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
 import { fmtSats, fmtUsd, satsToUsd, usdToSats } from "./units.js";
+import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
-import type { PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { Balance, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -72,8 +73,11 @@ export interface QuoteInput {
   amount?: number;
   currency: Currency;
   memo?: string;
-  /** What funds the payment: the sats balance (default) or, for Tron addresses, the Tron USDT balance. */
-  pay_from?: "sats" | "tron_usdt";
+  /**
+   * What funds the payment: the sats balance (default); for Tron addresses,
+   * the Tron USDT balance; for EVM addresses, the EVM USDT balance on `chain`.
+   */
+  pay_from?: "sats" | "tron_usdt" | "evm_usdt";
 }
 
 export interface LimitsInput {
@@ -328,7 +332,7 @@ export class PaymentService {
           chain: r.chain,
           asset: r.asset,
           provider: r.provider,
-          pay_from: r.provider === TRON_USDT_PROVIDER ? "tron_usdt" : "sats",
+          pay_from: ownSourceOf(r.provider) ?? "sats",
           min_usd: r.minUsd ?? null,
           max_usd: r.maxUsd ?? null,
         })),
@@ -336,6 +340,10 @@ export class PaymentService {
           `Routes with pay_from "sats" are funded from your sats balance; their service fee includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee.` +
           (routes.some((r) => r.provider === TRON_USDT_PROVIDER)
             ? ' The "tron_usdt" route pays USDT from your Tron USDT balance: quote it with pay_from "tron_usdt" and a usd amount. Its only fee is the GasFree network fee, in USDT.'
+            : "") +
+          (routes.some((r) => r.provider === EVM_USDT_PROVIDER)
+            ? ' Routes with pay_from "evm_usdt" pay USDT from your EVM USDT balance on that chain: quote one with pay_from "evm_usdt", its chain and a usd amount. ' +
+              "The only fee is that chain's network fee, paid in its gas coin from the same address."
             : ""),
       };
     });
@@ -370,15 +378,30 @@ export class PaymentService {
         btc_usd_rate: rate,
         total_usd: rate === null ? null : round2(satsToUsd(bal.sats, rate) + bal.stableUsd),
         total_sats_equivalent: rate === null ? bal.sats : bal.sats + usdToSats(bal.stableUsd, rate),
-        // A separate balance, spent only by pay_from "tron_usdt"; not in the totals above.
+        // Separate balances, spent only by pay_from "tron_usdt" / "evm_usdt"; not in the totals above.
         ...(bal.tronUsdt !== undefined ? { tron_usdt: bal.tronUsdt } : {}),
+        ...(bal.evmUsdt !== undefined ? { evm_usdt: evmBalanceView(bal.evmUsdt) } : {}),
       };
     });
   }
 
-  async fund(method: "lightning" | "onchain" | "spark" | "tron_usdt", amountSats?: number, amountUsd?: number) {
+  async fund(method: "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt", amountSats?: number, amountUsd?: number) {
     return this.operation(async () => {
       const wallet = await this.deps.wallet();
+      if (method === "evm_usdt") {
+        if (amountSats !== undefined || amountUsd !== undefined) throw new UserError("An EVM USDT deposit address takes no amount.");
+        const req = await wallet.receive("evm_usdt");
+        const chains = (req.chains ?? []).flatMap((id) => (EVM_CHAINS[id] ? [EVM_CHAINS[id]!] : []));
+        return {
+          method,
+          payment_request: req.paymentRequest,
+          chains: chains.map((c) => ({ chain: c.id, name: c.name, gas_coin: c.gasIsUsdt ? "USDT0 (fees come out of the USDT0 balance)" : c.gas, ...(c.note ? { note: c.note } : {}) })),
+          instructions:
+            "Send USDT to this address on any of the listed chains; each chain keeps its own balance. " +
+            "Also send a little of that chain's gas coin (e.g. ETH on Arbitrum, POL on Polygon, XPL on Plasma) to the same address: it pays the network fee. " +
+            "Only USDT on the listed chains shows here. The same key controls this address on every EVM chain.",
+        };
+      }
       if (method === "tron_usdt") {
         if (amountSats !== undefined || amountUsd !== undefined) throw new UserError("A Tron USDT deposit address takes no amount.");
         const req = await wallet.receive("tron_usdt");
@@ -414,7 +437,7 @@ export class PaymentService {
   async setStableBalance(enabled: boolean, ctx: RequestContext = {}) {
     return this.operation(async () => {
       const wallet = await this.deps.wallet();
-      const bal = await wallet.getBalance();
+      const bal = await wallet.getBalance({ ownBalances: false });
       if (!bal.stableBalanceSupported) throw new UserError("Bitcoin USD is only available on mainnet.");
       if (bal.stableBalanceActive === enabled) {
         return { holding: enabled ? "bitcoin_usd" : "sats", note: `Already holding ${enabled ? "Bitcoin USD" : "sats"}.`, balance: await this.balance() };
@@ -550,18 +573,32 @@ export class PaymentService {
       if (dest.maxSats !== undefined && amountSats > dest.maxSats) throw new UserError(`The recipient accepts at most ${fmtSats(dest.maxSats)}.`);
 
       const fromTron = input.pay_from === "tron_usdt";
+      const fromEvm = input.pay_from === "evm_usdt";
       if (fromTron) {
         if (dest.type !== "crosschain_address" || dest.family !== "tron") throw new UserError("pay_from tron_usdt pays Tron addresses only.");
         if (input.currency !== "usd" || amountUsd === null) throw new UserError("Paying from the Tron USDT balance takes a dollar amount: set currency to usd (1 USDT = $1).");
       }
+      if (fromEvm) {
+        if (dest.type !== "crosschain_address" || dest.family !== "evm") throw new UserError("pay_from evm_usdt pays EVM (0x…) addresses only.");
+        if (input.currency !== "usd" || amountUsd === null) throw new UserError("Paying from the EVM USDT balance takes a dollar amount: set currency to usd (1 USDT = $1).");
+        if (!(input.chain ?? payee?.payout_chain)) throw new UserError("pay_from evm_usdt needs `chain`: the network to pay on, e.g. arbitrum or polygon. See list_payout_routes.");
+      }
       let target: PayoutTarget | undefined;
       if (dest.type === "crosschain_address") {
         const chain = input.chain ?? payee?.payout_chain ?? (fromTron ? "tron" : undefined);
-        const asset = input.asset ?? payee?.payout_asset ?? (fromTron ? "USDT" : undefined);
+        const asset = input.asset ?? payee?.payout_asset ?? (fromTron || fromEvm ? "USDT" : undefined);
         if (!chain || !asset) throw new UserError("Paying a stablecoin address needs `chain` and `asset` (e.g. base + USDC). See list_payout_routes.");
-        target = fromTron ? { chain, asset, provider: TRON_USDT_PROVIDER, amountOut: amountUsd! } : { chain, asset };
+        target = fromTron
+          ? { chain, asset, provider: TRON_USDT_PROVIDER, amountOut: amountUsd! }
+          : fromEvm
+            ? { chain, asset, provider: EVM_USDT_PROVIDER, amountOut: amountUsd! }
+            : { chain, asset };
       }
       const prepared = await wallet.prepareSend(dest, amountSats, memo, target);
+      // A wallet without that balance would quote its own sats-funded route for the same chain and asset.
+      if ((fromTron || fromEvm) && ownSourceOf(prepared.payout?.provider) !== input.pay_from) {
+        throw new UserError(`The ${fromTron ? "Tron" : "EVM"} USDT balance isn't enabled on this server. Omit pay_from to pay from the sats balance instead.`);
+      }
       // Without an estimate there is no floor to hold the payout to at send time (audit M12).
       if (prepared.payout && !(Number.isFinite(prepared.payout.estimatedOut) && prepared.payout.estimatedOut > 0)) {
         throw new UserError("The payout provider didn't say what the recipient would get. Try the quote again.");
@@ -724,10 +761,15 @@ export class PaymentService {
       "------------------------",
       `Payment ID : ${p.id}`,
       `Paid to    : ${name ? `${name} <${q.destination}>` : q.destination}`,
-      ...(isTronSource(q)
+      ...(ownSource(q) === "tron_usdt"
         ? [
             `Amount     : ${q.payout_estimated_out} USDT from the Tron USDT balance (counted as ${fmtSats(q.amount_sats)} toward limits)`,
             `Network fee: ${q.payout_service_fee} USDT (GasFree)`,
+          ]
+        : ownSource(q) === "evm_usdt"
+        ? [
+            `Amount     : ${q.payout_estimated_out} USDT from the EVM USDT balance on ${chainName(q.payout_chain)} (counted as ${fmtSats(q.amount_sats)} toward limits)`,
+            `Network fee: at most ${fmtGas(q.payout_service_fee)} ${q.payout_fee_asset}`,
           ]
         : [
             `Amount     : ${fmtSats(q.amount_sats)}${q.amount_usd !== null ? ` (${fmtUsd(q.amount_usd)}${q.btc_usd_rate ? ` @ ${fmtUsd(q.btc_usd_rate)}/BTC` : ""})` : ""}`,
@@ -740,7 +782,7 @@ export class PaymentService {
       ...(q.payout_chain
         ? [
             `Delivered  : ${p.payout_delivered ?? q.payout_estimated_out} ${q.payout_asset} on ${q.payout_chain}${p.payout_delivered === null ? " (estimated)" : ""}`,
-            ...(isTronSource(q) ? [] : [`Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee)`]),
+            ...(ownSource(q) ? [] : [`Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee)`]),
             ...(p.payout_tx_hash ? [`Chain tx   : ${p.payout_tx_hash}`] : []),
           ]
         : []),
@@ -984,13 +1026,18 @@ export class PaymentService {
       try {
         const wallet = await this.deps.wallet();
         const dest = await wallet.parseDestination(quote.destination);
-        const tronSource = isTronSource(quote);
+        const own = ownSource(quote);
         const target = quote.payout_chain && quote.payout_asset
-          ? { chain: quote.payout_chain, asset: quote.payout_asset, ...(tronSource ? { provider: TRON_USDT_PROVIDER, amountOut: quote.payout_estimated_out ?? undefined } : {}) }
+          ? {
+              chain: quote.payout_chain,
+              asset: quote.payout_asset,
+              // Own balances pay the exact amount approved, at no more than the approved fee.
+              ...(own ? { provider: quote.payout_provider!, amountOut: quote.payout_estimated_out ?? undefined, maxFee: quote.payout_service_fee ?? undefined } : {}),
+            }
           : undefined;
         let prepared = await wallet.prepareSend(dest, quote.amount_sats, quote.memo ?? undefined, target);
         if (!!prepared.payout !== !!quote.payout_chain) return fail("the payout route changed since the quote; quote again");
-        if (tronSource !== (prepared.payout?.provider === TRON_USDT_PROVIDER)) return fail("the payout route changed since the quote; quote again");
+        if (own !== ownSourceOf(prepared.payout?.provider)) return fail("the payout route changed since the quote; quote again");
         if (prepared.payout) {
           if (prepared.payout.chain !== quote.payout_chain || prepared.payout.asset !== quote.payout_asset) return fail("the payout route changed since the quote; quote again");
           // Fail closed: no estimate, no floor, no payout (audit M12).
@@ -1001,10 +1048,11 @@ export class PaymentService {
           }
         }
         if (prepared.amountSats !== quote.amount_sats) return fail(`amount changed from ${fmtSats(quote.amount_sats)} to ${fmtSats(prepared.amountSats)}; quote again`);
-        if (tronSource) {
-          // The fee is in USDT: hold it to the USDT fee the human approved, not to a sats value that moves with BTC.
+        if (own) {
+          // The fee is in its own asset (USDT, or a chain's gas coin): hold it to the fee the human approved, not to a sats value that moves with BTC.
           if (!(prepared.payout!.serviceFee <= (quote.payout_service_fee ?? -1))) {
-            return fail(`the Tron network fee rose from ${quote.payout_service_fee} to ${prepared.payout!.serviceFee} USDT; quote again`);
+            const where = own === "tron_usdt" ? "Tron" : chainName(quote.payout_chain);
+            return fail(`the ${where} network fee rose from ${quote.payout_service_fee} to ${prepared.payout!.serviceFee} ${prepared.payout!.serviceFeeAsset}; quote again`);
           }
           // Spending is counted at the quote's sats value, as approved. The USDT balance was checked in prepareSend.
           prepared = { ...prepared, feeSats: quote.fee_sats };
@@ -1012,7 +1060,7 @@ export class PaymentService {
           if (prepared.feeSats > maxFee(quote.fee_sats)) {
             return fail(`network fee rose from ${fmtSats(quote.fee_sats)} to ${fmtSats(prepared.feeSats)}, above the approved ${fmtSats(maxFee(quote.fee_sats))}; quote again`);
           }
-          const bal = await wallet.getBalance();
+          const bal = await wallet.getBalance({ ownBalances: false });
           const rate = bal.stableBalanceActive ? await this.btcUsdRate(wallet) : 0;
           const available = bal.sats + (bal.stableBalanceActive ? usdToSats(bal.stableUsd, rate) : 0);
           const need = prepared.amountSats + prepared.feeSats;
@@ -1116,7 +1164,24 @@ export class PaymentService {
 
   /** A payment's fields, each in its own row. Agent-written values (payee name, memo) only ever fill a value. */
   private paymentRows(q: QuoteRow, payeeName?: string): PromptRow[] {
-    if (isTronSource(q)) {
+    if (ownSource(q) === "evm_usdt") {
+      const chain = chainName(q.payout_chain);
+      const usd = q.fee_sats > 0 && q.btc_usd_rate ? satsToUsd(q.fee_sats, q.btc_usd_rate) : null;
+      const note = q.payout_chain ? EVM_CHAINS[q.payout_chain]?.note : undefined;
+      return [
+        { label: "Amount", value: `${q.payout_estimated_out} USDT from your EVM USDT balance on ${chain}` },
+        { label: "To", value: payeeName ? `${payeeName} (saved payee)` : "Not a saved payee" },
+        { label: "Address", value: `${q.destination} (${chain})` },
+        {
+          label: "Network fee",
+          value: `at most ${fmtGas(q.payout_service_fee)} ${q.payout_fee_asset}${usd === null ? "" : usd < 0.01 ? " (under $0.01)" : ` (≈ ${fmtUsd(usd)})`}, paid from the same address`,
+        },
+        { label: "Counts toward limits", value: `≈ ${fmtSats(q.amount_sats + q.fee_sats)}` },
+        ...(note ? [{ label: "Note", value: note }] : []),
+        ...(q.memo ? [{ label: "Memo", value: q.memo }] : []),
+      ];
+    }
+    if (ownSource(q) === "tron_usdt") {
       return [
         { label: "Amount", value: `${q.payout_estimated_out} USDT from your Tron USDT balance` },
         { label: "To", value: payeeName ? `${payeeName} (saved payee)` : "Not a saved payee" },
@@ -1182,8 +1247,8 @@ export class PaymentService {
       estimated_out: q.payout_estimated_out,
       service_fee: q.payout_service_fee,
       service_fee_asset: q.payout_fee_asset,
-      partner_fee_pct: isTronSource(q) ? 0 : this.deps.partnerFeePct ?? 0.5,
-      paid_from: isTronSource(q) ? "tron_usdt" : "sats",
+      partner_fee_pct: ownSource(q) ? 0 : this.deps.partnerFeePct ?? 0.5,
+      paid_from: ownSource(q) ?? "sats",
       ...(p ? { status: p.payout_status, delivered: p.payout_delivered, chain_tx: p.payout_tx_hash } : {}),
     };
   }
@@ -1216,7 +1281,11 @@ function limitsDiff(a: LimitsRow, b: LimitsRow, rate: number | null): PromptRow[
 
 /** What the human approves about a quote. Any change to these after the prompt voids the approval. */
 function fingerprint(q: QuoteRow): string {
-  const fields = [q.id, q.destination, q.dest_type, q.amount_sats, q.fee_sats, q.payee_id, q.memo, q.payout_chain, q.payout_asset, q.payout_estimated_out];
+  // The provider picks which balance pays; an own balance's service fee is the fee cap the send is held to.
+  const fields = [
+    q.id, q.destination, q.dest_type, q.amount_sats, q.fee_sats, q.payee_id, q.memo, q.payout_chain, q.payout_asset, q.payout_estimated_out,
+    q.payout_provider, q.payout_service_fee, q.payout_fee_asset,
+  ];
   return crypto.createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 
@@ -1277,7 +1346,33 @@ function payoutStatus(payout?: PayoutUpdate): PaymentStatus {
   }
 }
 
-/** Paid from the Tron USDT balance rather than converted from sats. */
-function isTronSource(q: QuoteRow): boolean {
-  return q.payout_provider === TRON_USDT_PROVIDER;
+type OwnSource = "tron_usdt" | "evm_usdt";
+
+/** The USDT balance a route's provider pays from, or undefined for routes converted from sats. */
+function ownSourceOf(provider?: string | null): OwnSource | undefined {
+  return provider === TRON_USDT_PROVIDER ? "tron_usdt" : provider === EVM_USDT_PROVIDER ? "evm_usdt" : undefined;
+}
+
+/** Paid from one of the wallet's own USDT balances rather than converted from sats. */
+function ownSource(q: QuoteRow): OwnSource | undefined {
+  return ownSourceOf(q.payout_provider);
+}
+
+const chainName = (id: string | null) => (id ? (EVM_CHAINS[id]?.name ?? id) : "the chain");
+
+/** A gas-coin amount in plain decimals (no exponent), to 3 significant digits. */
+const fmtGas = (n: number | null) =>
+  n === null ? "?" : new Intl.NumberFormat("en-US", { maximumSignificantDigits: 3, useGrouping: false, maximumFractionDigits: 20 }).format(n);
+
+function evmBalanceView(b: Balance["evmUsdt"]) {
+  if (!b) return null;
+  const held = b.chains.filter((c) => (c.usdt ?? 0) > 0 || (c.gas ?? 0) > 0);
+  const total = b.chains.reduce((s, c) => s + (c.usdt ?? 0), 0);
+  return {
+    address: b.address,
+    total_usdt: Math.round(total * 1e6) / 1e6,
+    chains: held.map((c) => ({ chain: c.chain, usdt: c.usdt, gas: c.gasFromUsdt ? "paid from USDT0" : c.gas, gas_coin: c.gasAsset })),
+    unreachable: b.chains.filter((c) => c.usdt === null).map((c) => c.chain),
+    note: 'One address on every chain, each chain with its own balance. Chains not listed hold nothing, except any under unreachable, which didn\'t answer. Pay with pay_from "evm_usdt" and the chain.',
+  };
 }

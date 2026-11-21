@@ -311,6 +311,7 @@ export class BreezWallet implements WalletProvider {
 
   async receive(method: FundingMethod, amountSats?: number, description = "Bitdrum wallet top-up"): Promise<FundingRequest> {
     if (method === "tron_usdt") throw new UserError("The Tron USDT balance isn't enabled on this server.");
+    if (method === "evm_usdt") throw new UserError("The EVM USDT balance isn't enabled on this server.");
     if (method === "lightning" && this.network !== "mainnet") {
       throw new UserError("Lightning isn't available on regtest. Fund with method \"onchain\" (faucet) or \"spark\".");
     }

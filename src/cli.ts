@@ -9,6 +9,7 @@ import { serveHttp, trustedProxyIps } from "./http.js";
 import { installEgressGuard } from "./net.js";
 import { createRuntime, log } from "./runtime.js";
 import { createServer } from "./server.js";
+import { EVM_CHAIN_IDS } from "./wallet/evm-chains.js";
 import { createWallet, needsKeys, passkeyDerivation } from "./wallet/index.js";
 import { createSeed, hasSeed, importSeed } from "./wallet/seed.js";
 
@@ -38,6 +39,10 @@ Environment:
   TESTNET_GASFREE_API_KEY, TESTNET_GASFREE_API_SECRET   The same, for regtest (Nile)
   WDK_API_KEY         Optional Tether WDK Indexer key: mainnet Tron USDT lookups (TronGrid fallback)
   TRONGRID_API_KEY    Optional TronGrid key for the Tron USDT balance's lookups
+  BITDRUM_EVM_CHAINS  "all", or e.g. "arbitrum,polygon,plasma": a USDT balance on EVM chains
+                      (Tether WDK), one 0x address on all of them. Mainnet only. Fees are paid
+                      in each chain's gas coin. Chains: ${EVM_CHAIN_IDS.join(", ")}
+  EVM_RPC_<CHAIN>     Optional RPC URL for one chain, e.g. EVM_RPC_ARBITRUM (default: a public one)
 
 Hosted mode (serve --http): anyone can create a wallet at the public URL.
   BITDRUM_SECRET      Optional. Connector secret for the single pre-existing owner wallet
@@ -193,7 +198,7 @@ async function setup(config: AppConfig, args: string[]): Promise<void> {
   out(`Connecting to ${config.walletBackend} to check the wallet…`);
   const wallet = await createWallet(config, seed);
   try {
-    const bal = await wallet.getBalance();
+    const bal = await wallet.getBalance({ ownBalances: false });
     const spark = await wallet.receive("spark");
     out(`Balance:       ${bal.sats} sats`);
     out(`Spark address: ${spark.paymentRequest}`);

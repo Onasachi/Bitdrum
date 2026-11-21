@@ -1,0 +1,543 @@
+import fs from "node:fs";
+import path from "node:path";
+import { mnemonicToSeedSync } from "@scure/bip39";
+import { Interface, Transaction, formatUnits, getAddress, parseUnits } from "ethers";
+import { UserError, errorMessage } from "../errors.js";
+import { EVM_CHAINS, OP_GAS_PRICE_ORACLE, type EvmChain } from "./evm-chains.js";
+import type { EvmUsdtChainBalance, WalletSeed } from "./types.js";
+
+/**
+ * A USDT balance on EVM chains through Tether's WDK (`@tetherto/wdk-wallet-evm`).
+ * The wallet's own key (m/44'/60'/0'/0/0) holds USDT at one address on every
+ * chain and pays each chain's network fee in that chain's gas coin.
+ *
+ * Sending is guarded by a journal on disk, one file per payment. A payment's
+ * transaction is signed, journaled with its hash and nonce, and only then
+ * broadcast. Retries only rebroadcast that same signed transaction, so a
+ * payment executes at most once: every copy carries the same nonce. It counts
+ * as failed only when the network refused it on its one first broadcast (it
+ * is then never broadcast again), when it reverted, or when another
+ * transaction took its nonce, after which it can never execute.
+ */
+
+const GAS_DECIMALS = 18;
+/** Headroom over the gas estimate: Arbitrum's includes an L1 part that moves between quote and inclusion. */
+const GAS_LIMIT_PCT = 130n;
+/** A different transaction holding our nonce, with no receipt for ours this long after: ours can never execute. */
+const NONCE_TAKEN_GRACE_SECS = 120;
+const JOURNAL_DIR = "evm-usdt-sends";
+/** A pending transaction is rebroadcast at most this often while its status is polled. */
+const REBROADCAST_SECS = 30;
+const BALANCE_CONCURRENCY = 6;
+const BALANCE_TIMEOUT_MS = 8_000;
+
+const ERC20 = new Interface(["function transfer(address to, uint256 amount) returns (bool)", "function balanceOf(address owner) view returns (uint256)"]);
+const GAS_ORACLE = new Interface(["function getL1Fee(bytes data) view returns (uint256)"]);
+
+/** A JSON-RPC error answer: the node processed the request and refused it. */
+export class RpcError extends Error {
+  constructor(message: string, readonly code?: number) {
+    super(message);
+  }
+}
+
+export interface EvmFees {
+  /** EIP-1559 chains: the latest block's base fee, and the tip to offer. */
+  baseFee?: bigint;
+  tip?: bigint;
+  gasPrice: bigint;
+}
+
+export interface EvmReceipt {
+  status: number;
+  gasUsed: bigint;
+  effectiveGasPrice: bigint;
+  /** L1 data fee charged on top of gas (OP Stack), else 0. */
+  l1Fee: bigint;
+}
+
+/** The chain calls used here. `jsonRpc` in production; a fake chain in tests. */
+export interface EvmRpc {
+  balance(address: string): Promise<bigint>;
+  tokenBalance(token: string, address: string): Promise<bigint>;
+  nonce(address: string, tag: "latest" | "pending"): Promise<number>;
+  estimateGas(tx: { from: string; to: string; data: string }): Promise<bigint>;
+  fees(): Promise<EvmFees>;
+  l1Fee(unsignedTx: string): Promise<bigint>;
+  sendRaw(raw: string): Promise<void>;
+  receipt(hash: string): Promise<EvmReceipt | null>;
+  /** The block a known transaction was mined in; null while pending; undefined if the node doesn't know it. */
+  txBlock(hash: string): Promise<number | null | undefined>;
+}
+
+export function jsonRpc(url: string, timeoutMs = 15_000): EvmRpc {
+  const host = new URL(url).host; // never log the full URL: it may carry an API key
+  let id = 0;
+  const call = async (method: string, params: unknown[]): Promise<unknown> => {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const body = (await res.json().catch(() => undefined)) as { result?: unknown; error?: { message?: string; code?: number } } | undefined;
+    if (body?.error) throw new RpcError(body.error.message ?? `error ${body.error.code}`, body.error.code);
+    if (!res.ok || !body || !("result" in body)) throw new Error(`${host} answered ${res.status} to ${method}`);
+    return body.result;
+  };
+  const big = (v: unknown) => {
+    if (typeof v !== "string" || !/^0x[0-9a-f]+$/i.test(v)) throw new Error(`${host}: unexpected value ${JSON.stringify(v)}`);
+    return BigInt(v);
+  };
+  const ethCall = async (to: string, data: string) => call("eth_call", [{ to, data }, "latest"]);
+  return {
+    balance: async (address) => big(await call("eth_getBalance", [address, "latest"])),
+    tokenBalance: async (token, address) => big(await ethCall(token, ERC20.encodeFunctionData("balanceOf", [address]))),
+    nonce: async (address, tag) => Number(big(await call("eth_getTransactionCount", [address, tag]))),
+    estimateGas: async (tx) => big(await call("eth_estimateGas", [{ ...tx, value: "0x0" }])),
+    async fees() {
+      const [block, gasPrice] = (await Promise.all([call("eth_getBlockByNumber", ["latest", false]), call("eth_gasPrice", [])])) as [{ baseFeePerGas?: string } | null, string];
+      const price = big(gasPrice);
+      if (!block?.baseFeePerGas) return { gasPrice: price };
+      const baseFee = big(block.baseFeePerGas);
+      const tip = await call("eth_maxPriorityFeePerGas", []).then(big, () => (price > baseFee ? price - baseFee : 0n));
+      return { baseFee, tip, gasPrice: price };
+    },
+    l1Fee: async (unsignedTx) => {
+      const out = await ethCall(OP_GAS_PRICE_ORACLE, GAS_ORACLE.encodeFunctionData("getL1Fee", [unsignedTx]));
+      return out === "0x" ? 0n : big(out);
+    },
+    sendRaw: async (raw) => void (await call("eth_sendRawTransaction", [raw])),
+    async receipt(hash) {
+      const r = (await call("eth_getTransactionReceipt", [hash])) as { status?: string; gasUsed: string; effectiveGasPrice?: string; l1Fee?: string } | null;
+      if (!r) return null;
+      return { status: Number(big(r.status ?? "0x0")), gasUsed: big(r.gasUsed), effectiveGasPrice: big(r.effectiveGasPrice ?? "0x0"), l1Fee: r.l1Fee ? big(r.l1Fee) : 0n };
+    },
+    async txBlock(hash) {
+      const t = (await call("eth_getTransactionByHash", [hash])) as { blockNumber?: string | null } | null;
+      if (!t) return undefined;
+      return t.blockNumber ? Number(big(t.blockNumber)) : null;
+    },
+  };
+}
+
+/** Signs fully specified transactions. WDK's account, constructed without a provider, signs offline. */
+export interface EvmSigner {
+  readonly address: string;
+  signTransaction(tx: EvmTx): Promise<string>;
+  dispose(): void;
+}
+
+export type FeePerGas = { type: 2; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint } | { type: 0; gasPrice: bigint };
+
+export interface EvmTx {
+  type: 0 | 2;
+  chainId: number;
+  nonce: number;
+  to: string;
+  value: bigint;
+  data: string;
+  gasLimit: bigint;
+  gasPrice?: bigint;
+  maxFeePerGas?: bigint;
+  maxPriorityFeePerGas?: bigint;
+}
+
+/** A priced payment, ready to sign. */
+export interface EvmQuote {
+  chain: EvmChain;
+  recipient: string;
+  units: bigint;
+  gasLimit: bigint;
+  feePerGas: FeePerGas;
+  l1Fee: bigint;
+  /** The most it can cost, in gas coin base units (wei): what the human approves. */
+  maxFee: bigint;
+}
+
+export interface EvmSendStatus {
+  status: "pending" | "completed" | "failed";
+  txHash?: string;
+  /** USDT delivered. */
+  delivered?: number;
+  /** Gas coin actually paid, in wei. */
+  feePaid?: bigint;
+}
+
+export type EvmChainBalance = EvmUsdtChainBalance;
+
+interface JournalEntry {
+  chain: string;
+  recipient: string;
+  units: string;
+  nonce: number;
+  txHash: string;
+  raw: string;
+  maxFee: string;
+  submittedAt: number;
+  /** Refused on its first broadcast: never broadcast again, so it can never execute. */
+  notSent?: boolean;
+  /** When another transaction was first seen holding this one's nonce. */
+  nonceTakenAt?: number;
+  outcome?: { status: "completed" | "failed"; feePaid?: string };
+}
+
+/** USD per gas coin, keyed by CoinGecko id. Missing ids: no price. */
+export type GasUsdPrices = (ids: string[]) => Promise<Record<string, number>>;
+
+/** Gas coin prices from CoinGecko's public API, cached for 5 minutes. Fees still work without them. */
+export function coingeckoPrices(ttlMs = 5 * 60_000): GasUsdPrices {
+  const cache = new Map<string, { usd: number; at: number }>();
+  return async (ids) => {
+    const fresh = (id: string) => (cache.get(id)?.at ?? 0) > Date.now() - ttlMs;
+    const missing = ids.filter((id) => id !== "usd" && !fresh(id));
+    if (missing.length) {
+      try {
+        const res = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${missing.map(encodeURIComponent).join(",")}&vs_currencies=usd`, { signal: AbortSignal.timeout(5_000) });
+        if (res.ok) {
+          const body = (await res.json()) as Record<string, { usd?: number }>;
+          for (const [id, v] of Object.entries(body)) if (typeof v.usd === "number" && v.usd > 0) cache.set(id, { usd: v.usd, at: Date.now() });
+        }
+      } catch {
+        // Prices only label fees in dollars.
+      }
+    }
+    const out: Record<string, number> = {};
+    for (const id of ids) {
+      if (id === "usd") out[id] = 1;
+      else if (cache.has(id)) out[id] = cache.get(id)!.usd;
+    }
+    return out;
+  };
+}
+
+/** A checksummed EVM address. Mixed case must carry a valid EIP-55 checksum. */
+export function checksumAddress(address: string): string {
+  try {
+    return getAddress(address);
+  } catch {
+    throw new UserError(`${address} isn't a valid EVM address (bad checksum). Check it with the recipient.`);
+  }
+}
+
+/** Token base units for a dollar amount, exactly (USDT is 6 decimals, 18 on BSC). */
+export function usdtUnits(amount: number, decimals: number): bigint {
+  if (!Number.isFinite(amount) || amount <= 0) throw new UserError("A USDT amount must be positive.");
+  const units = parseUnits(amount.toFixed(Math.min(decimals, 6)), decimals);
+  if (units <= 0n) throw new UserError("A USDT amount must be at least 0.000001.");
+  return units;
+}
+
+export const unitsToNumber = (units: bigint | string, decimals: number): number => Number(formatUnits(BigInt(units), decimals));
+
+/** A gas-coin amount as plain decimals, never in exponent notation. */
+export const gasText = (wei: bigint): string => formatUnits(wei, GAS_DECIMALS).replace(/\.0$/, "");
+
+/** An approved fee (gas coin, as shown) back to wei, never above what was shown. */
+export function gasToWei(amount: number): bigint {
+  if (!Number.isFinite(amount) || amount <= 0) throw new UserError("The approved network fee is missing.");
+  return parseUnits(amount.toFixed(GAS_DECIMALS), GAS_DECIMALS);
+}
+
+/** Rounds up to 3 significant digits, so the cap the human approves reads cleanly and survives a round trip through a number. */
+export function roundUpFee(wei: bigint): bigint {
+  const digits = wei.toString().length;
+  if (digits <= 3) return wei;
+  const step = 10n ** BigInt(digits - 3);
+  return ((wei + step - 1n) / step) * step;
+}
+
+/** The wallet seed as WDK's BIP-32 master seed: BIP-39 (with any passphrase) for a mnemonic, the raw bytes for entropy. */
+export function evmMasterSeed(seed: WalletSeed): Uint8Array {
+  if (seed.type === "mnemonic") return mnemonicToSeedSync(seed.mnemonic, seed.passphrase ?? "");
+  const bytes = Uint8Array.from(seed as unknown as number[]);
+  if (bytes.length < 16 || bytes.length > 64) throw new Error("This wallet's seed can't derive an EVM key.");
+  return bytes;
+}
+
+/** WDK's EVM account at m/44'/60'/0'/0/0. Built without a provider, it only signs: network calls go through each chain's RPC client. */
+export async function wdkSigner(seed: WalletSeed): Promise<EvmSigner> {
+  const { WalletAccountEvm } = await import("@tetherto/wdk-wallet-evm");
+  const account = new WalletAccountEvm(evmMasterSeed(seed));
+  return {
+    address: await account.getAddress(),
+    signTransaction: (tx) => account.signTransaction(tx as never),
+    dispose: () => account.dispose(),
+  };
+}
+
+/** Errors from eth_sendRawTransaction that mean the node refused the transaction: it is in no mempool. */
+const REFUSED = new RegExp(
+  [
+    "insufficient funds", "nonce too low", "nonce too high", "intrinsic gas too low", "exceeds block gas limit", "gas limit reached",
+    "transaction underpriced", "replacement transaction underpriced", "fee cap less than block base fee", "max fee per gas less than block base fee",
+    "max priority fee per gas higher than max fee per gas", "tip higher than fee cap", "invalid sender", "invalid chain id",
+    "only replay-protected", "exceeds the configured cap", "oversized data",
+  ].join("|"),
+  "i",
+);
+const ALREADY_KNOWN = /already known|known transaction|already imported|already exists|alreadyknown/i;
+
+export interface EvmUsdtOptions {
+  signer: EvmSigner;
+  chains: EvmChain[];
+  rpc: (chain: EvmChain) => EvmRpc;
+  dataDir: string;
+  now?: () => number;
+}
+
+export class EvmUsdt {
+  readonly address: string;
+  readonly chains: readonly EvmChain[];
+  private readonly signer: EvmSigner;
+  private readonly rpcFor: (chain: EvmChain) => EvmRpc;
+  private readonly dir: string;
+  private readonly now: () => number;
+  /** One send at a time: a nonce is read, signed and journaled before the next payment reads one. */
+  private turn: Promise<unknown> = Promise.resolve();
+  /** When each pending payment last reached a node. */
+  private readonly broadcastAt = new Map<string, number>();
+
+  constructor(opts: EvmUsdtOptions) {
+    this.signer = opts.signer;
+    this.address = getAddress(opts.signer.address);
+    this.chains = opts.chains;
+    this.rpcFor = opts.rpc;
+    this.dir = path.join(opts.dataDir, JOURNAL_DIR);
+    this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
+  }
+
+  /** Derives the EVM account from the wallet seed with WDK; touches no network. */
+  static async connect(o: { seed: WalletSeed; chains: readonly string[]; rpc?: Record<string, string>; dataDir: string; log?: (m: string) => void }): Promise<EvmUsdt> {
+    const chains = o.chains.map((id) => {
+      const c = EVM_CHAINS[id];
+      if (!c) throw new Error(`Unknown EVM chain "${id}".`);
+      return o.rpc?.[id] ? { ...c, rpc: o.rpc[id]! } : c;
+    });
+    const signer = await wdkSigner(o.seed);
+    const clients = new Map<string, EvmRpc>();
+    const rpc = (c: EvmChain) => {
+      if (!clients.has(c.id)) clients.set(c.id, jsonRpc(c.rpc));
+      return clients.get(c.id)!;
+    };
+    o.log?.(`EVM USDT (WDK) ready on ${chains.length} chain${chains.length === 1 ? "" : "s"}`);
+    return new EvmUsdt({ signer, chains, rpc, dataDir: o.dataDir });
+  }
+
+  /** An enabled chain by Bitdrum name, e.g. "arbitrum". */
+  chain(id: string): EvmChain {
+    const c = this.chains.find((x) => x.id === id.trim().toLowerCase());
+    if (!c) throw new UserError(`The EVM USDT balance doesn't pay on "${id}". Its chains: ${this.chains.map((x) => x.id).join(", ")}.`);
+    return c;
+  }
+
+  /** USDT and gas coin on every enabled chain; a chain that doesn't answer reads null. */
+  async balances(): Promise<EvmChainBalance[]> {
+    const one = async (c: EvmChain): Promise<EvmChainBalance> => {
+      const rpc = this.rpcFor(c);
+      const flag = c.gasIsUsdt ? { gasFromUsdt: true } : {};
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("timeout")), BALANCE_TIMEOUT_MS)));
+      try {
+        const [usdt, gas] = await Promise.race([Promise.all([rpc.tokenBalance(c.usdt, this.address), c.gasIsUsdt ? Promise.resolve(0n) : rpc.balance(this.address)]), timeout]);
+        return { chain: c.id, name: c.name, usdt: unitsToNumber(usdt, c.decimals), gas: c.gasIsUsdt ? null : unitsToNumber(gas, GAS_DECIMALS), gasAsset: c.gas, ...flag };
+      } catch {
+        return { chain: c.id, name: c.name, usdt: null, gas: null, gasAsset: c.gas, ...flag };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const out: EvmChainBalance[] = [];
+    for (let i = 0; i < this.chains.length; i += BALANCE_CONCURRENCY) out.push(...(await Promise.all(this.chains.slice(i, i + BALANCE_CONCURRENCY).map(one))));
+    return out;
+  }
+
+  /**
+   * Prices paying `amount` USDT to `recipient` on `chainId` and checks the
+   * balances cover it. With `approvedMaxFee` (wei), the transaction is built
+   * to cost at most that, or refused if the network now needs more.
+   */
+  async quote(chainId: string, recipient: string, amount: number, approvedMaxFee?: bigint): Promise<EvmQuote> {
+    const c = this.chain(chainId);
+    const to = checksumAddress(recipient);
+    if (to === this.address) throw new UserError("That's this wallet's own EVM address.");
+    const units = usdtUnits(amount, c.decimals);
+    const rpc = this.rpcFor(c);
+    const [usdt, native] = await Promise.all([rpc.tokenBalance(c.usdt, this.address), rpc.balance(this.address)]);
+    if (usdt < units) {
+      throw new UserError(`Not enough USDT on ${c.name}: need ${unitsToNumber(units, c.decimals)}, have ${unitsToNumber(usdt, c.decimals)}. Top up with fund_wallet method evm_usdt.`);
+    }
+    const data = ERC20.encodeFunctionData("transfer", [to, units]);
+    const estimating = rpc.estimateGas({ from: this.address, to: c.usdt, data }).catch((err) => {
+      // The node ran the transfer and it reverted (e.g. a frozen address): say so plainly.
+      if (err instanceof RpcError) throw new UserError(`The USDT contract on ${c.name} would reject this transfer (${err.message}). Nothing was sent.`);
+      throw err;
+    });
+    const [estimate, fees, nonce] = await Promise.all([estimating, rpc.fees(), rpc.nonce(this.address, "pending")]);
+    const gasLimit = (estimate * GAS_LIMIT_PCT + 99n) / 100n;
+    const eip1559 = !c.legacy && fees.baseFee !== undefined;
+    // EIP-1559: room for the base fee to double before inclusion. Legacy: 20% over the current price.
+    let feePerGas: FeePerGas = eip1559
+      ? { type: 2, maxFeePerGas: fees.baseFee! * 2n + fees.tip!, maxPriorityFeePerGas: fees.tip! }
+      : { type: 0, gasPrice: (fees.gasPrice * 12n + 9n) / 10n };
+    const l1Fee = c.l1Fee
+      ? await rpc.l1Fee(Transaction.from({ ...this.txFields(c, nonce, data, gasLimit, feePerGas) }).unsignedSerialized)
+      : 0n;
+    const perGas = (f: FeePerGas) => (f.type === 2 ? f.maxFeePerGas : f.gasPrice);
+    // The L1 data fee is set at inclusion, outside the transaction's own limits: count it twice.
+    const ceiling = (f: FeePerGas) => gasLimit * perGas(f) + 2n * l1Fee;
+    let maxFee = roundUpFee(ceiling(feePerGas));
+    if (approvedMaxFee !== undefined) {
+      maxFee = approvedMaxFee;
+      if (ceiling(feePerGas) > maxFee) {
+        // Fit the approval with less headroom, as long as the transaction can still be included now.
+        const fit = maxFee > 2n * l1Fee ? (maxFee - 2n * l1Fee) / gasLimit : 0n;
+        const needNow = eip1559 ? fees.baseFee! + fees.tip! : fees.gasPrice;
+        if (fit < needNow) {
+          const nowCost = gasLimit * needNow + l1Fee;
+          throw new UserError(`The ${c.name} network fee is now about ${gasText(nowCost)} ${c.gas}, above the ${gasText(maxFee)} ${c.gas} approved. Nothing was sent; quote again.`);
+        }
+        feePerGas = feePerGas.type === 2 ? { type: 2, maxFeePerGas: fit, maxPriorityFeePerGas: fees.tip! } : { type: 0, gasPrice: fit };
+      }
+    }
+    const gasNeed = gasLimit * perGas(feePerGas) + l1Fee;
+    if (c.gasIsUsdt) {
+      // Stable: the gas coin is the same balance as the token, at 18 decimals.
+      const need = units * 10n ** BigInt(GAS_DECIMALS - c.decimals) + gasNeed;
+      if (native < need) throw new UserError(`Not enough USDT0 on ${c.name} for the payment and its network fee: need ${gasText(need)}, have ${gasText(native)}.`);
+    } else if (native < gasNeed) {
+      throw new UserError(
+        `Not enough ${c.gas} on ${c.name} to pay the network fee: need about ${gasText(gasNeed)} ${c.gas}, have ${gasText(native)}. ` +
+          `Send a little ${c.gas} on ${c.name} to ${this.address}.`,
+      );
+    }
+    return { chain: c, recipient: to, units, gasLimit, feePerGas, l1Fee, maxFee };
+  }
+
+  private txFields(c: EvmChain, nonce: number, data: string, gasLimit: bigint, f: FeePerGas): EvmTx {
+    const base = { chainId: c.chainId, nonce, to: c.usdt, value: 0n, data, gasLimit };
+    return f.type === 2 ? { ...base, type: 2, maxFeePerGas: f.maxFeePerGas, maxPriorityFeePerGas: f.maxPriorityFeePerGas } : { ...base, type: 0, gasPrice: f.gasPrice };
+  }
+
+  has(key: string): boolean {
+    return fs.existsSync(this.file(key));
+  }
+
+  /** Refused on its first broadcast: nothing can execute. */
+  notSent(key: string): boolean {
+    return this.read(key)?.notSent === true;
+  }
+
+  /** Pays a quote once per `key`. A retry of a journaled payment returns its status instead of signing again. */
+  send(key: string, q: EvmQuote): Promise<EvmSendStatus> {
+    const run = this.turn.then(() => this.sendOnce(key, q));
+    this.turn = run.catch(() => {});
+    return run;
+  }
+
+  private async sendOnce(key: string, q: EvmQuote): Promise<EvmSendStatus> {
+    const existing = this.read(key);
+    if (existing && !existing.notSent) return this.status(key);
+    const c = q.chain;
+    const rpc = this.rpcFor(c);
+    const data = ERC20.encodeFunctionData("transfer", [q.recipient, q.units]);
+    const nonce = await rpc.nonce(this.address, "pending");
+    const raw = await this.signer.signTransaction(this.txFields(c, nonce, data, q.gasLimit, q.feePerGas));
+    // Check what was signed before it can leave.
+    const tx = Transaction.from(raw);
+    const cost = tx.gasLimit * (tx.maxFeePerGas ?? tx.gasPrice ?? 0n) + 2n * q.l1Fee;
+    if (tx.from !== this.address || tx.to !== c.usdt || tx.data !== data || tx.nonce !== nonce || tx.chainId !== BigInt(c.chainId) || tx.value !== 0n || cost > q.maxFee || !tx.hash) {
+      throw new Error("The signed transaction doesn't match the payment. Nothing was sent.");
+    }
+    const entry: JournalEntry = {
+      chain: c.id, recipient: q.recipient, units: q.units.toString(), nonce, txHash: tx.hash, raw, maxFee: q.maxFee.toString(), submittedAt: this.now(),
+    };
+    this.write(key, entry);
+    try {
+      await rpc.sendRaw(raw);
+      this.broadcastAt.set(key, this.now());
+    } catch (err) {
+      if (ALREADY_KNOWN.test(errorMessage(err))) return { status: "pending", txHash: tx.hash };
+      if (err instanceof RpcError && REFUSED.test(err.message)) {
+        this.write(key, { ...entry, notSent: true });
+        throw new UserError(`${c.name} refused the USDT payment (${err.message}). Nothing was sent.`);
+      }
+      // Ambiguous (timeout, 5xx): it may be in a mempool. It stays journaled; status() rebroadcasts it.
+      throw err;
+    }
+    return { status: "pending", txHash: tx.hash };
+  }
+
+  /** The outcome of `key`'s payment. Throws when it can't be told yet. */
+  async status(key: string): Promise<EvmSendStatus> {
+    const e = this.read(key);
+    if (!e) throw new Error("No EVM USDT payment under this id.");
+    if (e.notSent) return { status: "failed" };
+    // A chain taken out of BITDRUM_EVM_CHAINS still answers for payments already made on it.
+    const c = this.chains.find((x) => x.id === e.chain) ?? EVM_CHAINS[e.chain];
+    if (!c) throw new Error(`Unknown EVM chain "${e.chain}" in the journal.`);
+    const done = (o: NonNullable<JournalEntry["outcome"]>): EvmSendStatus => ({
+      status: o.status,
+      txHash: e.txHash,
+      ...(o.status === "completed" ? { delivered: unitsToNumber(e.units, c.decimals) } : {}),
+      ...(o.feePaid ? { feePaid: BigInt(o.feePaid) } : {}),
+    });
+    if (e.outcome) return done(e.outcome);
+    const rpc = this.rpcFor(c);
+    const r = await rpc.receipt(e.txHash);
+    if (r) {
+      const outcome = { status: r.status === 1 ? ("completed" as const) : ("failed" as const), feePaid: (r.gasUsed * r.effectiveGasPrice + r.l1Fee).toString() };
+      this.write(key, { ...e, outcome });
+      return done(outcome);
+    }
+    if ((await rpc.nonce(this.address, "latest")) > e.nonce) {
+      // Our nonce is used, yet ours has no receipt. A lagging node can look like this: allow a grace period,
+      // and if the node says ours was mined, wait for its receipt.
+      if (typeof (await rpc.txBlock(e.txHash)) === "number") return { status: "pending", txHash: e.txHash };
+      if (e.nonceTakenAt === undefined) {
+        this.write(key, { ...e, nonceTakenAt: this.now() });
+        return { status: "pending", txHash: e.txHash };
+      }
+      if (this.now() - e.nonceTakenAt < NONCE_TAKEN_GRACE_SECS) return { status: "pending", txHash: e.txHash };
+      const outcome = { status: "failed" as const };
+      this.write(key, { ...e, outcome });
+      return done(outcome);
+    }
+    // Not mined and its nonce still free: make sure the network has it. The same signed transaction, so at most once.
+    const last = this.broadcastAt.get(key);
+    if (last === undefined || this.now() - last >= REBROADCAST_SECS) {
+      this.broadcastAt.set(key, this.now());
+      await rpc.sendRaw(e.raw).catch(() => {});
+    }
+    return { status: "pending", txHash: e.txHash };
+  }
+
+  private file(key: string): string {
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(key)) throw new Error("Invalid payment id.");
+    return path.join(this.dir, `${key}.json`);
+  }
+
+  private read(key: string): JournalEntry | undefined {
+    const f = this.file(key);
+    return fs.existsSync(f) ? (JSON.parse(fs.readFileSync(f, "utf8")) as JournalEntry) : undefined;
+  }
+
+  /** Durable before returning: the journal is what stops a second payment. One file per payment, so processes never overwrite each other. */
+  private write(key: string, entry: JournalEntry): void {
+    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const f = this.file(key);
+    const tmp = `${f}.${process.pid}.tmp`;
+    const fd = fs.openSync(tmp, "w", 0o600);
+    try {
+      fs.writeSync(fd, JSON.stringify(entry, null, 2));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, f);
+  }
+
+  close(): void {
+    this.signer.dispose();
+  }
+}

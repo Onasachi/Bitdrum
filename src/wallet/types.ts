@@ -21,6 +21,11 @@ export interface PayoutTarget {
   provider?: string;
   /** Exact amount the recipient gets, in the asset, for routes that pay a set amount. */
   amountOut?: number;
+  /**
+   * Own-balance routes, when sending: the network fee the human approved, in
+   * the route's fee asset. The payment is built to cost at most this.
+   */
+  maxFee?: number;
 }
 
 export interface PayoutRoute extends PayoutTarget {
@@ -78,6 +83,20 @@ export interface Balance {
   stableBalanceSupported: boolean;
   /** Spendable USDT on Tron (GasFree), when that balance is enabled. Null: enabled but couldn't be read. */
   tronUsdt?: number | null;
+  /** USDT on EVM chains, one address on all of them, when that balance is enabled. Null: couldn't be read. */
+  evmUsdt?: { address: string; chains: EvmUsdtChainBalance[] } | null;
+}
+
+export interface EvmUsdtChainBalance {
+  chain: string;
+  name: string;
+  /** Null: the chain didn't answer. */
+  usdt: number | null;
+  /** The chain's gas coin, which pays its network fees. */
+  gas: number | null;
+  gasAsset: string;
+  /** Fees come out of the USDT balance itself (Stable). */
+  gasFromUsdt?: boolean;
 }
 
 export interface PreparedSend {
@@ -125,7 +144,7 @@ export interface WalletPaymentUpdate {
   payout?: PayoutUpdate;
 }
 
-export type FundingMethod = "lightning" | "onchain" | "spark" | "tron_usdt";
+export type FundingMethod = "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt";
 
 /** An on-chain deposit the wallet hasn't claimed into its balance yet. */
 export interface PendingDeposit {
@@ -153,6 +172,8 @@ export interface FundingRequest {
   paymentRequest: string;
   feeSats: number;
   lightningAddress?: string;
+  /** evm_usdt: the chains (Bitdrum names) the address takes USDT deposits on. */
+  chains?: string[];
 }
 
 /**
@@ -161,7 +182,8 @@ export interface FundingRequest {
  */
 export interface WalletProvider {
   readonly name: string;
-  getBalance(): Promise<Balance>;
+  /** `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls. */
+  getBalance(opts?: { ownBalances?: boolean }): Promise<Balance>;
   /** USD per BTC. */
   btcUsdRate(): Promise<number>;
   parseDestination(input: string): Promise<ParsedDestination>;

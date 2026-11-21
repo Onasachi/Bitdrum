@@ -167,13 +167,22 @@ export function createServer(rt: Runtime): McpServer {
     { readOnlyHint: true },
   );
 
-  tool("get_balance", "Wallet balance in sats and Bitcoin USD, with the BTC/USD rate and the total in both units, plus the separate Tron USDT balance when enabled.", {}, () => s.balance(), { readOnlyHint: true });
+  tool(
+    "get_balance",
+    "Wallet balance in sats and Bitcoin USD, with the BTC/USD rate and the total in both units, plus the separate Tron USDT and EVM USDT balances when enabled.",
+    {},
+    () => s.balance(),
+    { readOnlyHint: true },
+  );
 
   tool(
     "fund_wallet",
     "Get a Lightning invoice, Bitcoin address or Spark address the human can pay to top up the wallet. Lightning is mainnet only.",
     {
-      method: z.enum(["lightning", "onchain", "spark", "tron_usdt"]).default("lightning").describe("tron_usdt: a Tron address to deposit USDT (TRC-20) into the Tron USDT balance, when enabled"),
+      method: z
+        .enum(["lightning", "onchain", "spark", "tron_usdt", "evm_usdt"])
+        .default("lightning")
+        .describe("tron_usdt: a Tron address for USDT (TRC-20). evm_usdt: one 0x address for USDT on the enabled EVM chains. Each when enabled"),
       amount_sats: z.number().int().positive().optional().describe("Invoice amount in sats (Lightning only)"),
       amount_usd: z.number().positive().optional().describe("Invoice amount in USD, converted at the live rate (Lightning only)"),
     },
@@ -190,7 +199,7 @@ export function createServer(rt: Runtime): McpServer {
     (a) => s.setStableBalance(a.hold === "bitcoin_usd", ctx()),
   );
 
-  const chain = z.string().optional().describe("Stablecoin addresses only: destination chain, e.g. base, ethereum, solana, tron");
+  const chain = z.string().optional().describe("Stablecoin addresses only: destination chain, e.g. base, ethereum, arbitrum, polygon, plasma, solana, tron");
   const asset = z.string().optional().describe("Stablecoin addresses only: USDC or USDT");
 
   tool(
@@ -238,7 +247,12 @@ export function createServer(rt: Runtime): McpServer {
       amount: z.number().positive().optional().describe("Amount in `currency`. Optional for invoices that include an amount"),
       currency,
       memo: z.string().max(140).optional().describe("Note for the receipt; sent as the LNURL comment when supported"),
-      pay_from: z.enum(["sats", "tron_usdt"]).optional().describe('Tron addresses only: "tron_usdt" pays USDT from the Tron USDT balance (needs currency usd). Default: the sats balance'),
+      pay_from: z
+        .enum(["sats", "tron_usdt", "evm_usdt"])
+        .optional()
+        .describe(
+          'Default: the sats balance. "tron_usdt" (Tron addresses) pays USDT from the Tron USDT balance; "evm_usdt" (0x addresses) pays USDT from the EVM USDT balance on `chain`. Both need currency usd',
+        ),
     },
     (a) => s.quote(a),
   );

@@ -1,0 +1,411 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Interface, Transaction, getAddress } from "ethers";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ApprovalCodes, type CodeChannel } from "../src/approvals.js";
+import { checkEnvNames, loadConfig } from "../src/config.js";
+import { Store } from "../src/db/index.js";
+import { PaymentService } from "../src/payments.js";
+import { FakeWallet } from "../src/wallet/fake.js";
+import { EVM_CHAINS, EVM_CHAIN_IDS, EVM_USDT_PROVIDER, type EvmChain } from "../src/wallet/evm-chains.js";
+import { EvmUsdt, RpcError, evmMasterSeed, gasToWei, roundUpFee, usdtUnits, wdkSigner, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
+import { WithEvmUsdt } from "../src/wallet/with-evm.js";
+
+/** Hardhat's public development mnemonic: account 0 is 0xf39F…2266. Never holds real funds. */
+const MNEMONIC = "test test test test test test test test test test test junk";
+const ME = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+/** The EIP-55 specification's own example address. */
+const TO = "0x52908400098527886E0F7030069857D2E4169EE7";
+const ERC20 = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
+const GWEI = 1_000_000_000n;
+
+/** One EVM chain in memory: a mempool, a miner, nonces, balances and receipts. */
+class FakeChain implements EvmRpc {
+  native = new Map<string, bigint>();
+  token = new Map<string, bigint>();
+  mined = new Map<string, number>();
+  mempool = new Map<string, Transaction>();
+  receipts = new Map<string, { status: number; gasUsed: bigint; effectiveGasPrice: bigint; l1Fee: bigint }>();
+  baseFee = 1n * GWEI;
+  tip = GWEI / 10n;
+  legacy = false;
+  l1 = 0n;
+  gas = 50_000n;
+  broadcasts = 0;
+  /** ok: accepted. lost: accepted, but the answer never came back. timeout: never arrived. refuse: the node said no. */
+  onSend: (tx: Transaction) => "ok" | "lost" | "timeout" | "refuse" = () => "ok";
+
+  async balance(a: string) {
+    return this.native.get(a) ?? 0n;
+  }
+  async tokenBalance(_t: string, a: string) {
+    return this.token.get(a) ?? 0n;
+  }
+  async nonce(a: string, tag: "latest" | "pending") {
+    const latest = this.mined.get(a) ?? 0;
+    return tag === "latest" ? latest : latest + [...this.mempool.values()].filter((t) => t.from === a).length;
+  }
+  async estimateGas() {
+    return this.gas;
+  }
+  async fees() {
+    return this.legacy ? { gasPrice: 2n * GWEI } : { baseFee: this.baseFee, tip: this.tip, gasPrice: this.baseFee + this.tip };
+  }
+  async l1Fee() {
+    return this.l1;
+  }
+  async sendRaw(raw: string) {
+    this.broadcasts++;
+    const tx = Transaction.from(raw);
+    if (this.receipts.has(tx.hash!) || this.mempool.has(tx.hash!)) throw new RpcError("already known");
+    if (tx.nonce < (this.mined.get(tx.from!) ?? 0)) throw new RpcError("nonce too low");
+    const outcome = this.onSend(tx);
+    if (outcome === "refuse") throw new RpcError("insufficient funds for gas * price + value");
+    if (outcome === "timeout") throw new Error("The operation was aborted due to timeout");
+    this.mempool.set(tx.hash!, tx);
+    if (outcome === "lost") throw new Error("fetch failed");
+  }
+  async receipt(h: string) {
+    return this.receipts.get(h) ?? null;
+  }
+  async txBlock(h: string) {
+    return this.receipts.has(h) ? 1 : this.mempool.has(h) ? null : undefined;
+  }
+  /** Mines the mempool in nonce order: moves the USDT and charges the gas. */
+  mine() {
+    for (const [hash, tx] of [...this.mempool].sort(([, a], [, b]) => a.nonce - b.nonce)) {
+      const from = tx.from!;
+      if (tx.nonce !== (this.mined.get(from) ?? 0)) continue;
+      const [to, amount] = ERC20.decodeFunctionData("transfer", tx.data) as unknown as [string, bigint];
+      const price = tx.type === 2 ? (this.baseFee + this.tip < tx.maxFeePerGas! ? this.baseFee + this.tip : tx.maxFeePerGas!) : tx.gasPrice!;
+      this.native.set(from, (this.native.get(from) ?? 0n) - (this.gas * price + this.l1));
+      const ok = (this.token.get(from) ?? 0n) >= amount;
+      if (ok) {
+        this.token.set(from, this.token.get(from)! - amount);
+        this.token.set(getAddress(to), (this.token.get(getAddress(to)) ?? 0n) + amount);
+      }
+      this.mined.set(from, tx.nonce + 1);
+      this.receipts.set(hash, { status: ok ? 1 : 0, gasUsed: this.gas, effectiveGasPrice: price, l1Fee: this.l1 });
+      this.mempool.delete(hash);
+    }
+  }
+  /** Another holder of the key spent the next nonce. */
+  takeNonce(from: string) {
+    this.mined.set(from, (this.mined.get(from) ?? 0) + 1);
+    this.mempool.clear();
+  }
+}
+
+let signer: EvmSigner;
+
+async function setup(ids = ["plasma"], opts: { usdt?: bigint; native?: bigint; now?: () => number } = {}) {
+  signer ??= await wdkSigner({ type: "mnemonic", mnemonic: MNEMONIC });
+  const chains = new Map(ids.map((id) => [id, new FakeChain()]));
+  for (const [id, c] of chains) {
+    c.token.set(ME, opts.usdt ?? 10n * 10n ** BigInt(EVM_CHAINS[id]!.decimals));
+    c.native.set(ME, opts.native ?? 10n ** 18n);
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-evm-"));
+  const evm = new EvmUsdt({ signer, chains: ids.map((id) => EVM_CHAINS[id]!), rpc: (c: EvmChain) => chains.get(c.id)!, dataDir: dir, now: opts.now });
+  return { evm, chain: chains.get(ids[0]!)!, chains, dir };
+}
+
+describe("EVM USDT (WDK)", () => {
+  it("derives the standard m/44'/60'/0'/0/0 address with WDK, from words or raw seed bytes", async () => {
+    expect((await wdkSigner({ type: "mnemonic", mnemonic: MNEMONIC })).address).toBe(ME);
+    // A BIP39 passphrase gives another wallet, as in any BIP39 wallet.
+    expect((await wdkSigner({ type: "mnemonic", mnemonic: MNEMONIC, passphrase: "x" })).address).not.toBe(ME);
+    const entropy = Object.assign(Array.from({ length: 32 }, (_, i) => i), { type: "entropy" as const });
+    expect(evmMasterSeed(entropy)).toHaveLength(32);
+    expect((await wdkSigner(entropy)).address).toMatch(/^0x[0-9a-fA-F]{40}$/);
+  });
+
+  it("lists Tether's checksummed token on every chain", () => {
+    expect(EVM_CHAIN_IDS).toHaveLength(21);
+    for (const id of EVM_CHAIN_IDS) {
+      const c = EVM_CHAINS[id]!;
+      expect(getAddress(c.usdt)).toBe(c.usdt);
+      expect(c.decimals).toBe(id === "bsc" ? 18 : 6);
+    }
+    expect(usdtUnits(5, 6)).toBe(5_000_000n);
+    expect(usdtUnits(5, 18)).toBe(5n * 10n ** 18n);
+    expect(usdtUnits(0.01, 6)).toBe(10_000n);
+  });
+
+  it("rounds the fee cap up to 3 significant digits, and reads it back at or below what was shown", () => {
+    expect(roundUpFee(136_500_000_000_000n)).toBe(137_000_000_000_000n);
+    expect(roundUpFee(999n)).toBe(999n);
+    expect(gasToWei(0.000137)).toBe(137_000_000_000_000n);
+    for (const x of [0.06, 1.37e-13, 7.13e-7, 0.0123]) expect(gasToWei(x) <= BigInt(Math.round(x * 1e18)) + 1n).toBe(true);
+  });
+
+  it("quotes a fee cap and checks the USDT and the gas coin", async () => {
+    const { evm, chain } = await setup();
+    const q = await evm.quote("plasma", TO, 5);
+    expect(q.units).toBe(5_000_000n);
+    expect(q.gasLimit).toBe(65_000n); // 30% over the estimate
+    // Room for the base fee to double: 65,000 × (2 × 1 + 0.1) gwei, rounded up.
+    expect(q.maxFee).toBe(137_000_000_000_000n);
+    await expect(evm.quote("plasma", TO, 11)).rejects.toThrow(/Not enough USDT on Plasma: need 11, have 10/);
+    chain.native.set(ME, 1000n);
+    await expect(evm.quote("plasma", TO, 5)).rejects.toThrow(new RegExp(`Not enough XPL on Plasma to pay the network fee.*${ME}`));
+    await expect(evm.quote("plasma", "0x52908400098527886e0F7030069857D2E4169EE7", 5)).rejects.toThrow(/bad checksum/);
+    await expect(evm.quote("base", TO, 5)).rejects.toThrow(/doesn't pay on "base"/);
+  });
+
+  it("signs, journals, then broadcasts; the outcome comes from the receipt", async () => {
+    const { evm, chain, dir } = await setup();
+    const sent = await evm.send("pay_1", await evm.quote("plasma", TO, 5));
+    expect(sent.status).toBe("pending");
+    const journal = JSON.parse(fs.readFileSync(path.join(dir, "evm-usdt-sends", "pay_1.json"), "utf8"));
+    expect(journal).toMatchObject({ chain: "plasma", recipient: TO, units: "5000000", nonce: 0, txHash: sent.txHash });
+    const tx = Transaction.from(journal.raw);
+    expect({ to: tx.to, chainId: tx.chainId, from: tx.from, type: tx.type }).toEqual({ to: EVM_CHAINS.plasma!.usdt, chainId: 9745n, from: ME, type: 2 });
+    expect((await evm.status("pay_1")).status).toBe("pending");
+    chain.mine();
+    expect(await evm.status("pay_1")).toEqual({ status: "completed", txHash: sent.txHash, delivered: 5, feePaid: 50_000n * 1_100_000_000n });
+    expect(chain.token.get(TO)).toBe(5_000_000n);
+  });
+
+  it("never signs a payment twice, even when the broadcast answer was lost", async () => {
+    const { evm, chain } = await setup();
+    chain.onSend = () => "lost";
+    await expect(evm.send("pay_1", await evm.quote("plasma", TO, 5))).rejects.toThrow(/fetch failed/);
+    chain.onSend = () => "ok";
+    // A retry returns the journaled payment's status: no second transaction.
+    const again = await evm.send("pay_1", await evm.quote("plasma", TO, 5));
+    expect(again.status).toBe("pending");
+    expect(chain.mempool.size).toBe(1);
+    chain.mine();
+    expect((await evm.status("pay_1")).status).toBe("completed");
+    expect(chain.token.get(TO)).toBe(5_000_000n);
+  });
+
+  it("rebroadcasts the same signed transaction when the network never got it", async () => {
+    const { evm, chain } = await setup();
+    chain.onSend = () => "timeout";
+    await expect(evm.send("pay_1", await evm.quote("plasma", TO, 5))).rejects.toThrow(/timeout/);
+    expect(chain.mempool.size).toBe(0);
+    chain.onSend = () => "ok";
+    const s = await evm.status("pay_1");
+    expect(s.status).toBe("pending");
+    expect([...chain.mempool.keys()]).toEqual([s.txHash]);
+    chain.mine();
+    expect((await evm.status("pay_1")).status).toBe("completed");
+  });
+
+  it("frees a payment the network refused, and never broadcasts that transaction again", async () => {
+    const { evm, chain } = await setup();
+    chain.onSend = () => "refuse";
+    await expect(evm.send("pay_1", await evm.quote("plasma", TO, 5))).rejects.toThrow(/Plasma refused the USDT payment.*Nothing was sent/);
+    expect(evm.notSent("pay_1")).toBe(true);
+    const w = new WithEvmUsdt(new FakeWallet(), evm);
+    expect(await w.findPayment({ idempotencyKey: "pay_1" })).toBeUndefined();
+    const before = chain.broadcasts;
+    expect((await evm.status("pay_1")).status).toBe("failed");
+    expect(chain.broadcasts).toBe(before);
+    // Nothing went out, so paying again is allowed.
+    chain.onSend = () => "ok";
+    expect((await evm.send("pay_1", await evm.quote("plasma", TO, 5))).status).toBe("pending");
+  });
+
+  it("calls a payment failed only once another transaction has held its nonce for a while", async () => {
+    let t = 1_000;
+    const { evm, chain } = await setup(["plasma"], { now: () => t });
+    chain.onSend = () => "timeout";
+    await expect(evm.send("pay_1", await evm.quote("plasma", TO, 5))).rejects.toThrow();
+    chain.onSend = () => "refuse"; // its rebroadcasts don't get in either
+    chain.takeNonce(ME);
+    expect((await evm.status("pay_1")).status).toBe("pending");
+    t += 60;
+    expect((await evm.status("pay_1")).status).toBe("pending");
+    t += 61;
+    expect((await evm.status("pay_1")).status).toBe("failed");
+  });
+
+  it("builds the send to fit the approved fee, and refuses when it can't", async () => {
+    const { evm, chain } = await setup();
+    const approved = (await evm.quote("plasma", TO, 5)).maxFee;
+    chain.baseFee = (chain.baseFee * 3n) / 2n; // up 50%: still fits, with less headroom
+    const q = await evm.quote("plasma", TO, 5, approved);
+    expect(q.maxFee).toBe(approved);
+    expect(q.feePerGas.type === 2 && q.gasLimit * q.feePerGas.maxFeePerGas <= approved).toBe(true);
+    await evm.send("pay_1", q);
+    const tx = [...chain.mempool.values()][0]!;
+    expect(tx.gasLimit * tx.maxFeePerGas! <= approved).toBe(true);
+    chain.baseFee *= 3n; // no longer includable within the approval
+    await expect(evm.quote("plasma", TO, 5, approved)).rejects.toThrow(/Plasma network fee is now about .* XPL, above the .* XPL approved/);
+  });
+
+  it("uses gasPrice on legacy chains and 18-decimal units on BSC", async () => {
+    const { evm, chains } = await setup(["rootstock", "bsc"]);
+    chains.get("rootstock")!.legacy = true;
+    const q = await evm.quote("rootstock", TO, 5);
+    expect(q.feePerGas).toEqual({ type: 0, gasPrice: 2_400_000_000n });
+    await evm.send("pay_r", q);
+    const tx = [...chains.get("rootstock")!.mempool.values()][0]!;
+    expect({ type: tx.type, chainId: tx.chainId }).toEqual({ type: 0, chainId: 30n });
+    expect((await evm.quote("bsc", TO, 5)).units).toBe(5n * 10n ** 18n);
+  });
+
+  it("counts the L1 data fee twice in the cap, and pays Stable's fee from USDT0", async () => {
+    const op = await setup(["optimism"]);
+    op.chain.l1 = 1_000_000_000_000n;
+    const q = await op.evm.quote("optimism", TO, 5);
+    expect(q.maxFee).toBe(roundUpFee(65_000n * 2_100_000_000n + 2_000_000_000_000n));
+    // Stable: the gas coin is the USDT0 balance itself, at 18 decimals.
+    const st = await setup(["stable"], { usdt: 5_000_000n, native: 5n * 10n ** 18n });
+    await expect(st.evm.quote("stable", TO, 5)).rejects.toThrow(/Not enough USDT0 on Stable for the payment and its network fee/);
+    expect((await st.evm.quote("stable", TO, 4)).units).toBe(4_000_000n);
+  });
+
+  it("reads every chain's balance, and a chain that doesn't answer as unknown", async () => {
+    const { evm, chains } = await setup(["arbitrum", "stable"]);
+    chains.get("arbitrum")!.tokenBalance = async () => {
+      throw new Error("down");
+    };
+    expect(await evm.balances()).toEqual([
+      { chain: "arbitrum", name: "Arbitrum", usdt: null, gas: null, gasAsset: "ETH" },
+      { chain: "stable", name: "Stable", usdt: 10, gas: null, gasAsset: "USDT0", gasFromUsdt: true },
+    ]);
+  });
+
+  it("is off unless BITDRUM_EVM_CHAINS names chains", () => {
+    expect(loadConfig({}).evmUsdt).toBeUndefined();
+    expect(loadConfig({ BITDRUM_EVM_CHAINS: "all" }).evmUsdt?.chains).toEqual([...EVM_CHAIN_IDS]);
+    expect(loadConfig({ BITDRUM_EVM_CHAINS: " Arbitrum, plasma ,arbitrum", EVM_RPC_ARBITRUM: "https://arb.example/key" }).evmUsdt).toEqual({
+      chains: ["arbitrum", "plasma"],
+      rpc: { arbitrum: "https://arb.example/key" },
+    });
+    expect(() => loadConfig({ BITDRUM_EVM_CHAINS: "arbitrum,base" })).toThrow(/unknown chain base/);
+    expect(() => loadConfig({ BITDRUM_EVM_CHAINS: "plasma", EVM_RPC_PLASMA: "ftp://x" })).toThrow(/EVM_RPC_PLASMA must be an http/);
+    expect(() => checkEnvNames({ BITDRUM_EVM_CHAINS: "all" })).not.toThrow();
+  });
+});
+
+class Capture implements CodeChannel {
+  readonly name = "test";
+  last?: string;
+  body?: string;
+  async send(title: string, body: string) {
+    this.last = /(\d{6})/.exec(title)?.[1];
+    this.body = body;
+  }
+}
+
+describe("paying from the EVM USDT balance", () => {
+  let chain: FakeChain;
+  let evm: EvmUsdt;
+  let store: Store;
+  let service: PaymentService;
+  let channel: Capture;
+  let wallet: WithEvmUsdt;
+
+  beforeEach(async () => {
+    ({ evm, chain } = await setup(["plasma", "arbitrum"]));
+    wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000, feeSats: 3 }), evm, async () => ({ plasma: 0.05, ethereum: 1600 }));
+    channel = new Capture();
+    store = new Store(":memory:");
+    service = new PaymentService({ store, wallet: async () => wallet, approvalMode: "code", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [channel] });
+    service.attachWallet(wallet);
+  });
+
+  it("lists a route per chain, quotes exact USDT, shows the gas fee and pays", async () => {
+    const routes = await service.payoutRoutes(TO);
+    expect(routes.routes).toContainEqual(expect.objectContaining({ chain: "plasma", asset: "USDT", provider: EVM_USDT_PROVIDER, pay_from: "evm_usdt" }));
+    expect(routes.note).toContain('pay_from "evm_usdt"');
+
+    const quote = await service.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "plasma" });
+    expect(quote.amount_sats).toBe(5_000);
+    expect(quote.payout).toMatchObject({ chain: "plasma", estimated_out: 5, service_fee: 0.000137, service_fee_asset: "XPL", partner_fee_pct: 0, paid_from: "evm_usdt" });
+    expect(quote.summary).toContain("Amount: 5 USDT from your EVM USDT balance on Plasma");
+    expect(quote.summary).toContain("Network fee: at most 0.000137 XPL (under $0.01), paid from the same address");
+
+    // The sats balance is 0: this payment doesn't need it.
+    const pending = await service.pay(quote.quote_id);
+    expect(channel.body).toContain("5 USDT from your EVM USDT balance on Plasma");
+    const sent = await service.confirm(pending.payment_id, channel.last!);
+    expect(sent.status).toBe("pending");
+    expect(chain.mempool.size).toBe(1);
+
+    chain.mine();
+    await service.reconcile(wallet, pending.payment_id);
+    const tx = [...chain.receipts.keys()][0]!;
+    expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", payout: { status: "completed", delivered: 5, chain_tx: tx } });
+    const receipt = service.receipt(pending.payment_id);
+    expect(receipt.text).toContain("5 USDT from the EVM USDT balance on Plasma");
+    expect(receipt.text).toContain("Network fee: at most 0.000137 XPL");
+    expect(receipt.text).not.toContain("Bitdrum's 0.5% fee");
+  });
+
+  it("needs a dollar amount, an EVM address and a chain it pays on", async () => {
+    await expect(service.quote({ destination: TO, amount: 5000, currency: "sats", pay_from: "evm_usdt", chain: "plasma" })).rejects.toThrow(/currency to usd/);
+    await expect(service.quote({ destination: "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7", amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "plasma" })).rejects.toThrow(/EVM \(0x…\) addresses only/);
+    await expect(service.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt" })).rejects.toThrow(/needs `chain`/);
+    await expect(service.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "base" })).rejects.toThrow(/doesn't pay on "base"/);
+  });
+
+  it("won't quote a sats-funded route when the EVM USDT balance is off", async () => {
+    // The plain wallet has its own polygon/USDT route, funded from sats: asking for evm_usdt must not fall into it.
+    const plain = new PaymentService({ store: new Store(":memory:"), wallet: async () => new FakeWallet(), approvalMode: "code", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [channel] });
+    await expect(plain.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "polygon" })).rejects.toThrow(/EVM USDT balance isn't enabled/);
+    expect((await plain.quote({ destination: TO, amount: 5, currency: "usd", chain: "polygon", asset: "USDT" })).payout).toMatchObject({ paid_from: "sats" });
+  });
+
+  it("refuses at send time if the network fee rose past what was approved", async () => {
+    const quote = await service.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "plasma" });
+    const pending = await service.pay(quote.quote_id);
+    chain.baseFee *= 5n;
+    const sent = await service.confirm(pending.payment_id, channel.last!);
+    expect(sent).toMatchObject({ status: "failed" });
+    expect(sent.error).toMatch(/Plasma network fee is now about .* XPL, above the 0.000137 XPL approved/);
+    expect(chain.broadcasts).toBe(0);
+  });
+
+  it("voids the approval if the stored quote's fee cap or route changes after the prompt", async () => {
+    const quote = await service.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "plasma" });
+    const pending = await service.pay(quote.quote_id);
+    store.db.prepare("UPDATE quotes SET payout_service_fee = 1 WHERE id = ?").run(quote.quote_id);
+    const sent = await service.confirm(pending.payment_id, channel.last!);
+    expect(sent.error).toMatch(/no longer matches what was approved/);
+    expect(chain.broadcasts).toBe(0);
+  });
+
+  it("settles a pending send by itself", async () => {
+    vi.useFakeTimers();
+    try {
+      const quote = await service.quote({ destination: TO, amount: 2, currency: "usd", pay_from: "evm_usdt", chain: "plasma" });
+      const pending = await service.pay(quote.quote_id);
+      await service.confirm(pending.payment_id, channel.last!);
+      chain.mine();
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", payout: { delivered: 2 } });
+    } finally {
+      vi.useRealTimers();
+      await wallet.close();
+    }
+  });
+
+  it("leaves the EVM chains alone when only the sats balance is needed", async () => {
+    let reads = 0;
+    const read = chain.tokenBalance.bind(chain);
+    chain.tokenBalance = async (t, a) => {
+      reads++;
+      return read(t, a);
+    };
+    await wallet.getBalance({ ownBalances: false });
+    expect(reads).toBe(0);
+    await wallet.getBalance();
+    expect(reads).toBe(1);
+  });
+
+  it("reports the balance per chain and gives one deposit address", async () => {
+    const bal = await service.balance();
+    expect(bal.evm_usdt).toMatchObject({ address: ME, total_usdt: 20, unreachable: [] });
+    expect(bal.evm_usdt!.chains).toContainEqual({ chain: "plasma", usdt: 10, gas: 1, gas_coin: "XPL" });
+    const fund = await service.fund("evm_usdt");
+    expect(fund).toMatchObject({ payment_request: ME });
+    expect(fund.chains!.map((c: { chain: string }) => c.chain)).toEqual(["plasma", "arbitrum"]);
+  });
+});
