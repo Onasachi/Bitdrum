@@ -285,9 +285,9 @@ export class SwapEngine implements SwapApi {
       const extra = plan.feeIn === "usdt" ? FEE_CURRENCY_GAS : 0n;
       const cap = (plan.maxFee * (APPROVE_GAS + extra)) / (APPROVE_GAS + SWAP_GAS + 2n * extra);
       const q = await this.evm.quoteCall(chain.id, sell.address, ERC20.encodeFunctionData("approve", [venue.reactor, plan.sellUnits]), plan.feeIn, cap);
-      const sent = await this.sendOrKeep(key, q);
+      const sent = await this.evm.sendOrKeep(key, q);
       if (sent?.txHash) note({ approve_tx: sent.txHash });
-      const done = await this.settled(key, APPROVE_WAIT_MS);
+      const done = await this.evm.settled(key, APPROVE_WAIT_MS, this.pollMs);
       if (done.txHash) note({ approve_tx: done.txHash });
       if (done.feePaid) note({ fee_paid: done.feePaid.toString() });
       if (done.status !== "completed") throw new UserError("The token approval didn't confirm in time. Nothing was swapped.");
@@ -318,7 +318,7 @@ export class SwapEngine implements SwapApi {
       const q = await this.evm.quoteCall(chain.id, venue.reactor, firm.swap.data, plan.feeIn, budget);
       if (Date.now() >= firm.expiresAt - EXPIRY_MARGIN_MS) throw new UserError("Textile's price expired before it could be sent. Nothing was swapped. Quote again.");
       note({ status: "swapping" });
-      sent = await this.sendOrKeep(key, q);
+      sent = await this.evm.sendOrKeep(key, q);
     } catch (err) {
       if (firm && !this.evm.has(key)) void this.textile.cancel(firm.rfqId).catch(() => {});
       throw approvedOnChain ? this.afterApproval(err) : err;
@@ -341,31 +341,6 @@ export class SwapEngine implements SwapApi {
   async settle(id: string, plan: SwapPlan): Promise<SwapProgress | undefined> {
     if (!this.evm.has(`${id}-swap`)) return undefined;
     return this.outcome(id, plan, 0);
-  }
-
-  /** A send whose answer was lost may still be out: it stays journaled and `settled` finds out. A refusal is final. */
-  private async sendOrKeep(key: string, q: Parameters<EvmUsdt["send"]>[1]): Promise<EvmSendStatus | undefined> {
-    try {
-      return await this.evm.send(key, q);
-    } catch (err) {
-      if (!this.evm.has(key) || this.evm.notSent(key)) throw err;
-      return undefined;
-    }
-  }
-
-  private async settled(key: string, waitMs: number): Promise<EvmSendStatus> {
-    const until = Date.now() + waitMs;
-    for (;;) {
-      let s: EvmSendStatus | undefined;
-      try {
-        s = await this.evm.status(key);
-      } catch {
-        // Unknown for now: ask again.
-      }
-      if (s && s.status !== "pending") return s;
-      if (Date.now() >= until) return s ?? { status: "pending" };
-      await new Promise((r) => setTimeout(r, this.pollMs));
-    }
   }
 
   /**
@@ -403,7 +378,7 @@ export class SwapEngine implements SwapApi {
     const chain = this.evm.chains.find((c) => c.id === chainId) ?? EVM_CHAINS[chainId];
     if (!venue || !chain) throw new Error(`Unknown swap chain "${plan.chain}".`);
     const { sell, buy } = this.tokens(venue, chain, plan.sell, plan.buy);
-    const s = await this.settled(`${id}-swap`, waitMs);
+    const s = await this.evm.settled(`${id}-swap`, waitMs, this.pollMs);
     const tx = s.txHash ? { swap_tx: s.txHash } : {};
     // A used nonce with no receipt proves nothing about a swap. Only its orders can.
     if (s.nonceTaken ? !(await this.ordersUnfilled(chain, `${id}-swap`)) : s.status === "pending") return { status: "swapping", ...tx };

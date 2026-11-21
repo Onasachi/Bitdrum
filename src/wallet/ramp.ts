@@ -1,0 +1,472 @@
+import { Interface, ZeroAddress, getAddress } from "ethers";
+import { UserError } from "../errors.js";
+import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
+import type { EvmUsdt } from "./evm.js";
+import { cappedJson, type MarketPrices } from "./market.js";
+import { SWAP_VENUES, swapToken, type SwapToken, type SwapVenue } from "./swap-pairs.js";
+import type { NairaBank, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient } from "./types.js";
+
+/**
+ * cNGN to a Nigerian bank account, through Textile's ramp and Busha.
+ *
+ * Unlike a swap this leg isn't atomic: the wallet sends cNGN to a deposit
+ * address and Busha pays the bank. So nothing is booked until the human has
+ * approved, the booking is checked against that approval before any cNGN
+ * moves, and the send goes through the journal, so it happens at most once.
+ *
+ * Bank details pass through in memory for one payout and are never stored.
+ * Textile's answers are untrusted: its free text never reaches the agent, and
+ * the account holder's name is shown only on the human's approval screen.
+ */
+
+const API = "https://api.textilecredit.com/v2/ramp";
+const TIMEOUT_MS = 15_000;
+/** Booking makes several provider calls in a row. Textile says to allow 30 seconds or more. */
+const BOOK_TIMEOUT_MS = 35_000;
+const BOOK_ATTEMPTS = 3;
+const MAX_BODY = 256 * 1024;
+const BANKS_TTL_MS = 15 * 60_000;
+const LIMITS_TTL_MS = 5 * 60_000;
+
+/** Gas the fee cap is sized for. A cNGN transfer on BNB Smart Chain used about 74k in November 2026. */
+const TRANSFER_GAS = 120_000n;
+/** The least the bank may receive unless the human approves less: 97% of the cNGN's face value. */
+const DEFAULT_FLOOR_BPS = 9_700n;
+/** Below this a quote is refused outright, whatever minimum was asked for. */
+const LOWEST_FLOOR_BPS = 5_000n;
+const DEPOSIT_WAIT_MS = 45_000;
+
+const ERC20 = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
+const TRANSFER_ID = /^[\w-]{1,100}$/;
+const BANK_CODE = /^\d{3,6}$/;
+const ACCOUNT_NUMBER = /^\d{6,12}$/;
+const BANK_NAME = /^[A-Za-z0-9 .,'&()/-]{1,80}$/;
+/** It's shown to the human as a name, so it has to look like one. */
+const ACCOUNT_NAME = /^[\p{L}\p{M}0-9 .,'&()/-]{2,100}$/u;
+
+/** What people call the big banks, against the names Busha lists. */
+const BANK_ALIASES: Record<string, string> = {
+  gtbank: "guaranty trust",
+  gtb: "guaranty trust",
+  gtco: "guaranty trust",
+  uba: "united bank for africa",
+  firstbank: "first",
+  "first bank": "first",
+};
+
+export type RampStatus = "AWAITING_FUNDS" | "PROCESSING" | "SENDING" | "COMPLETED" | "FAILED" | "REFUNDED" | "CANCELLED" | "EXPIRED";
+const STATUSES: readonly string[] = ["AWAITING_FUNDS", "PROCESSING", "SENDING", "COMPLETED", "FAILED", "REFUNDED", "CANCELLED", "EXPIRED"];
+
+export interface RampTransfer {
+  id: string;
+  status: RampStatus;
+  side: unknown;
+  provider: unknown;
+  fiat: unknown;
+  token: unknown;
+  chainId: unknown;
+  sandbox: boolean;
+  sourceUnits: bigint;
+  /** What the bank account receives, in kobo. */
+  targetKobo: bigint;
+  payIn: unknown;
+  payOut: unknown;
+  /** Unix ms, when Textile gave one. */
+  expiresAt?: number;
+}
+
+export type RampProof = { nonce: string; issuedAt: number; signature: string };
+
+/** A refusal in fixed wording. `transient` means the same booking may be sent again. */
+class RampError extends UserError {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly transient = false,
+  ) {
+    super(message);
+  }
+}
+
+const malformed = () => new UserError("Textile sent an answer Bitdrum couldn't read. Nothing was sent.");
+
+/** Fixed wording by error code: Textile's and Busha's own text never reaches the agent. */
+function refusal(status: number, code: unknown): RampError {
+  const c = typeof code === "string" ? code : "";
+  if (status === 429 || c === "rate_limited") return new RampError("Textile is busy right now. Nothing was sent. Try again in a minute.", "rate_limited");
+  if (c === "amount_out_of_range") return new RampError("That amount is outside Busha's payout limits. Nothing was sent.", c);
+  if (c === "provider_refused") return new RampError("Busha refused this payout. Nothing was sent. Check the bank and account number.", c);
+  if (c === "ramp_customer_required" || c === "kyc_required") {
+    return new RampError("Busha wants the sender's identity before this payout, and Bitdrum doesn't collect it. Nothing was sent.", c);
+  }
+  if (c === "quote_drift" || c === "quote_expired") return new RampError("Busha's price changed. Nothing was sent. Quote again.", c);
+  if (status === 401 || status === 403) return new RampError("Textile refused this payout request. Nothing was sent.", c || "forbidden");
+  if (status >= 500) return new RampError("Textile is unavailable right now. Nothing was sent. Try again in a minute.", c || "unavailable", true);
+  return new RampError("Textile refused this payout request. Nothing was sent.", c || "invalid_request");
+}
+
+/** A decimal string to base units, cutting anything past `decimals`, so a floor check can only err low. */
+function decimalUnits(v: unknown, decimals: number): bigint {
+  if (typeof v !== "string" || !/^\d{1,15}(\.\d{1,18})?$/.test(v)) throw malformed();
+  const [whole, fraction = ""] = v.split(".");
+  return BigInt(whole + fraction.slice(0, decimals).padEnd(decimals, "0"));
+}
+
+function parseTransfer(raw: unknown): RampTransfer {
+  const t = raw as Record<string, unknown> | null | undefined;
+  if (!t || typeof t !== "object" || typeof t.id !== "string" || !TRANSFER_ID.test(t.id) || !STATUSES.includes(String(t.status))) throw malformed();
+  const expiresAt = typeof t.expiresAt === "string" ? Date.parse(t.expiresAt) : NaN;
+  return {
+    id: t.id,
+    status: t.status as RampStatus,
+    side: t.side,
+    provider: t.provider,
+    fiat: t.fiat,
+    token: t.token,
+    chainId: t.chainId,
+    sandbox: t.sandbox === true,
+    sourceUnits: decimalUnits(t.sourceAmount, 6),
+    targetKobo: decimalUnits(t.targetAmount, 2),
+    payIn: t.payIn,
+    payOut: t.payOut,
+    ...(Number.isFinite(expiresAt) ? { expiresAt } : {}),
+  };
+}
+
+export class RampClient {
+  private banksCache?: { at: number; banks: NairaBank[] };
+  private limitsCache?: { at: number; chainId: number; min: bigint; max: bigint | null };
+
+  constructor(
+    private readonly apiKey: string,
+    // Looked up per call, so requests go through the egress guard around the global fetch.
+    private readonly doFetch: typeof fetch = (...args) => fetch(...args),
+    private readonly retryMs = 1_500,
+  ) {}
+
+  private async call(path: string, body?: unknown, timeoutMs = TIMEOUT_MS): Promise<Record<string, unknown>> {
+    let res: Response;
+    try {
+      res = await this.doFetch(`${API}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { authorization: `Bearer ${this.apiKey}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        // The key goes to this one host and is never carried across a redirect.
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch {
+      throw new RampError("Couldn't reach Textile. Nothing was sent. Try again in a minute.", "unreachable", true);
+    }
+    let json: unknown;
+    try {
+      json = await cappedJson(res, MAX_BODY);
+    } catch {
+      throw malformed();
+    }
+    if (!res.ok) throw refusal(res.status, (json as { error?: { code?: unknown } } | undefined)?.error?.code);
+    if (!json || typeof json !== "object") throw malformed();
+    return json as Record<string, unknown>;
+  }
+
+  /** The banks Busha pays out to. */
+  async banks(): Promise<NairaBank[]> {
+    if (this.banksCache && Date.now() - this.banksCache.at < BANKS_TTL_MS) return this.banksCache.banks;
+    const d = await this.call("/banks?provider=busha");
+    if (!Array.isArray(d.banks)) throw malformed();
+    const banks = (d.banks as Array<{ code?: unknown; name?: unknown }>).flatMap((b) =>
+      typeof b?.code === "string" && BANK_CODE.test(b.code) && typeof b.name === "string" && BANK_NAME.test(b.name) ? [{ code: b.code, name: b.name }] : [],
+    );
+    if (banks.length === 0) throw malformed();
+    this.banksCache = { at: Date.now(), banks };
+    return banks;
+  }
+
+  /** How much one payout can move from this chain, read live: Textile says these change without notice. */
+  async limits(chainId: number): Promise<{ min: bigint; max: bigint | null }> {
+    const hit = this.limitsCache;
+    if (hit && hit.chainId === chainId && Date.now() - hit.at < LIMITS_TTL_MS) return { min: hit.min, max: hit.max };
+    const d = await this.call(`/providers?fiat=NGN&token=CNGN&chainId=${chainId}&side=sell`);
+    const list = (Array.isArray(d.providers) ? d.providers : []) as Array<{ provider?: unknown; sides?: unknown; chainIds?: unknown; limits?: unknown }>;
+    const busha = list.find((p) => p?.provider === "busha");
+    if (!busha || !Array.isArray(busha.sides) || !busha.sides.includes("sell") || !Array.isArray(busha.chainIds) || !busha.chainIds.includes(chainId)) {
+      throw new UserError("Busha isn't paying out from BNB Smart Chain right now. Nothing was sent.");
+    }
+    const entry = (Array.isArray(busha.limits) ? busha.limits : []).find((l: { chainId?: unknown; currency?: unknown }) => l?.chainId === chainId && l?.currency === "CNGN") as { min?: unknown; max?: unknown } | undefined;
+    const min = entry?.min === undefined || entry.min === null ? 0n : decimalUnits(entry.min, 6);
+    const max = entry?.max === undefined || entry.max === null ? null : decimalUnits(entry.max, 6);
+    this.limitsCache = { at: Date.now(), chainId, min, max };
+    return { min, max };
+  }
+
+  /** The name on an account, as the bank has it. */
+  async resolve(bankCode: string, accountNumber: string): Promise<string> {
+    let d: Record<string, unknown>;
+    try {
+      d = await this.call("/banks/resolve", { provider: "busha", bankCode, accountNumber });
+    } catch (err) {
+      if (err instanceof RampError && err.code === "provider_refused") throw new UserError("That bank doesn't recognise this account number. Nothing was sent.");
+      throw err;
+    }
+    const name = typeof d.accountName === "string" ? d.accountName.normalize("NFKC").trim().replace(/\s+/g, " ") : "";
+    if (!ACCOUNT_NAME.test(name)) throw new UserError("The bank's answer for this account can't be shown safely. Nothing was sent.");
+    return name;
+  }
+
+  /**
+   * Books one payout. A lost answer is retried under the same intent key,
+   * which returns the booking that exists instead of making a second one.
+   */
+  async book(body: Record<string, unknown>, proof: () => Promise<RampProof>): Promise<RampTransfer> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const d = await this.call("/transfers", { ...body, proof: await proof() }, BOOK_TIMEOUT_MS);
+        return parseTransfer(d.transfer);
+      } catch (err) {
+        if (!(err instanceof RampError) || !err.transient || attempt >= BOOK_ATTEMPTS) throw err;
+        await new Promise((r) => setTimeout(r, this.retryMs));
+      }
+    }
+  }
+
+  /** A transfer read back by the wallet that made it, so no claim token has to be stored. */
+  async read(id: string, wallet: string, chainId: number, proof: RampProof): Promise<{ transfer: RampTransfer; retryIds: string[] }> {
+    if (!TRANSFER_ID.test(id)) throw malformed();
+    const d = await this.call(`/transfers/${id}/wallet`, { wallet, chainId, proof });
+    const raw = d.retryIds ?? (d.transfer as { retryIds?: unknown } | undefined)?.retryIds;
+    return {
+      transfer: parseTransfer(d.transfer),
+      retryIds: Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string" && TRANSFER_ID.test(x)) : [],
+    };
+  }
+}
+
+let shared: { key: string; client: RampClient } | undefined;
+
+/** One per process: every wallet on the server shares Textile's per-IP limit, and its bank list is the same for all. */
+export function sharedRamp(apiKey: string): RampClient {
+  if (shared?.key !== apiKey) shared = { key: apiKey, client: new RampClient(apiKey) };
+  return shared.client;
+}
+
+export interface BookingCheck {
+  chainId: number;
+  sendUnits: bigint;
+  wallet: string;
+  /** Addresses cNGN must never be sent to: this wallet and the contracts Bitdrum knows. */
+  notDeposits: string[];
+  accountNumber: string;
+  /** Unix ms. */
+  now: number;
+}
+
+/**
+ * Refuses a booking unless it's the payout the human approved, and returns
+ * the deposit address to send to. Textile's word for that address can't be
+ * proved on-chain: this is the step where Textile and Busha are trusted.
+ */
+export function checkBooking(t: RampTransfer, c: BookingCheck): string {
+  const refuse = (why: string) => new UserError(`Textile's booking failed Bitdrum's check (${why}). Nothing was sent.`);
+  if (t.sandbox) throw refuse("it's a test booking");
+  if (t.side !== "sell" || t.provider !== "busha" || t.fiat !== "NGN" || t.token !== "CNGN" || t.chainId !== c.chainId) throw refuse("it isn't this payout");
+  if (t.status !== "AWAITING_FUNDS") throw refuse("it isn't waiting for funds");
+  if (t.sourceUnits !== c.sendUnits) throw refuse("it's for a different amount");
+  if (t.expiresAt !== undefined && t.expiresAt <= c.now) throw refuse("it has already expired");
+
+  const out = t.payOut as { account_number?: unknown; accountNumber?: unknown; recipient_details?: { account_number?: unknown } } | null | undefined;
+  const shown = out?.recipient_details?.account_number ?? out?.account_number ?? out?.accountNumber;
+  if (typeof shown === "string") {
+    // Full, or cut to its last digits on Textile's summary views.
+    const digits = shown.replace(/\D/g, "");
+    if (digits.length < 4 || !c.accountNumber.endsWith(digits)) throw refuse("it pays a different bank account");
+  }
+
+  const p = t.payIn as { type?: unknown; address?: unknown; network?: unknown } | null | undefined;
+  if (p?.type !== "address" || typeof p.address !== "string" || String(p.network).toUpperCase() !== "BSC") throw refuse("its deposit details aren't for this network");
+  let to: string;
+  try {
+    to = getAddress(p.address.toLowerCase());
+  } catch {
+    throw refuse("its deposit address is invalid");
+  }
+  if (to === ZeroAddress || to === getAddress(c.wallet) || c.notDeposits.some((a) => to === getAddress(a))) throw refuse("its deposit address is invalid");
+  return to;
+}
+
+function cngnUnits(amount: number): bigint {
+  if (!Number.isFinite(amount) || amount <= 0) throw new UserError("A payout amount must be positive.");
+  const cents = Math.round(amount * 100);
+  if (!Number.isSafeInteger(cents) || Math.abs(cents / 100 - amount) > 1e-9) throw new UserError("A payout amount can have at most two decimal places.");
+  return BigInt(cents) * 10_000n;
+}
+
+/** Base units back to the decimal string Textile takes. */
+function amountText(units: bigint): string {
+  const whole = units / 1_000_000n;
+  const cents = (units % 1_000_000n) / 10_000n;
+  return cents === 0n ? whole.toString() : `${whole}.${cents.toString().padStart(2, "0")}`;
+}
+
+const naira = (kobo: bigint) => {
+  const cents = kobo % 100n;
+  return `₦${(kobo / 100n).toLocaleString("en-US")}${cents === 0n ? "" : `.${cents.toString().padStart(2, "0")}`}`;
+};
+
+/** Where a payout stands once its cNGN has left, by Textile's status. FAILED and EXPIRED can still change. */
+const LOCAL_STATUS: Record<RampStatus, NonNullable<NairaPayoutProgress["status"]>> = {
+  AWAITING_FUNDS: "processing",
+  PROCESSING: "processing",
+  SENDING: "processing",
+  EXPIRED: "processing",
+  COMPLETED: "completed",
+  FAILED: "refund_pending",
+  REFUNDED: "refunded",
+  CANCELLED: "cancelled",
+};
+const STATUS_NOTE: Partial<Record<RampStatus, string>> = {
+  FAILED: "Busha couldn't deliver this payout. It should return the cNGN to this wallet.",
+  REFUNDED: "Busha couldn't deliver this payout and returned the cNGN to this wallet.",
+  CANCELLED: "Busha cancelled this payout. If the cNGN isn't back in this wallet, contact Textile with the transfer id.",
+};
+
+export class NairaPayouts implements NairaPayoutApi {
+  private readonly pollMs: number;
+  private readonly depositWaitMs: number;
+
+  constructor(
+    private readonly evm: EvmUsdt,
+    private readonly ramp: RampClient,
+    private readonly market: Pick<MarketPrices, "rate">,
+    opts: { pollMs?: number; depositWaitMs?: number } = {},
+  ) {
+    this.pollMs = opts.pollMs ?? 1_500;
+    this.depositWaitMs = opts.depositWaitMs ?? DEPOSIT_WAIT_MS;
+  }
+
+  private place(): { chain: EvmChain; venue: SwapVenue; cngn: SwapToken; usdt: SwapToken } {
+    const venue = SWAP_VENUES.bsc!;
+    const chain = this.evm.chains.find((c) => c.id === venue.chain);
+    if (!chain) throw new UserError("Naira payouts run from BNB Smart Chain, which isn't enabled on this server.");
+    return { chain, venue, cngn: swapToken(venue, "cNGN")!, usdt: swapToken(venue, "USDT")! };
+  }
+
+  async banks(search?: string): Promise<NairaBank[]> {
+    const all = await this.ramp.banks();
+    const asked = search?.trim().toLowerCase().replace(/\s+/g, " ");
+    if (!asked) return all.slice(0, 25);
+    const q = BANK_ALIASES[asked] ?? asked;
+    return all.filter((b) => b.name.toLowerCase().includes(q)).slice(0, 25);
+  }
+
+  async quote(input: NairaPayoutInput): Promise<NairaPayoutQuote> {
+    const { chain, venue, cngn, usdt } = this.place();
+    if (!BANK_CODE.test(input.bankCode)) throw new UserError("That isn't a bank code. Call find_naira_bank to get one.");
+    if (!ACCOUNT_NUMBER.test(input.accountNumber)) throw new UserError("An account number is 6 to 12 digits.");
+    const sendUnits = cngnUnits(input.amount);
+    const limits = await this.ramp.limits(chain.chainId);
+    if (sendUnits < limits.min || (limits.max !== null && sendUnits > limits.max)) {
+      throw new UserError(`Busha pays out from ${amountText(limits.min)} cNGN${limits.max === null ? "" : ` to ${amountText(limits.max)} cNGN`}. Nothing was sent.`);
+    }
+    const face = sendUnits / 10_000n; // 1 cNGN is 100 kobo at face value
+    const minKobo = input.minNaira === undefined ? (face * DEFAULT_FLOOR_BPS) / 10_000n : BigInt(Math.round(input.minNaira * 100));
+    if (minKobo > face) throw new UserError("The minimum can't be more than the amount sent.");
+    if (minKobo * 10_000n < face * LOWEST_FLOOR_BPS) throw new UserError("That minimum is too low: Bitdrum won't approve a payout worth under half its face value.");
+
+    // The wallet is checked before the bank, so an unfunded wallet can't be used to look up people's names.
+    const rpc = this.evm.rpcFor(chain);
+    const me = this.evm.address;
+    const [held, native] = await Promise.all([rpc.tokenBalance(cngn.address, me), rpc.balance(me)]);
+    if (held < sendUnits) throw new UserError(`Not enough cNGN on ${chain.name}. Swap some USDT to cNGN or fund ${me}.`);
+    const fee = await this.evm.gasBudget(chain.id, TRANSFER_GAS, "native");
+    if (native < fee.maxFee) throw new UserError(`Not enough ${chain.gas} on ${chain.name} for the network fee. Send a little to ${me}.`);
+
+    const bank = (await this.ramp.banks()).find((b) => b.code === input.bankCode);
+    if (!bank) throw new UserError("Busha doesn't list that bank code. Call find_naira_bank to get one.");
+    const [accountName, price] = await Promise.all([this.ramp.resolve(bank.code, input.accountNumber), this.market.rate(venue, cngn, usdt)]);
+    return {
+      chain: chain.id,
+      sendUnits,
+      minKobo,
+      maxFee: fee.maxFee,
+      feeAsset: fee.feeAsset,
+      amountUsd: (Number(sendUnits) / 1e6) * price.rate,
+      recipient: { bankCode: bank.code, bankName: bank.name, accountNumber: input.accountNumber, accountName },
+    };
+  }
+
+  /**
+   * Runs an approved payout: books it, checks the booking against the
+   * approval, then sends the cNGN once. `note` records each step as it happens.
+   */
+  async execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress> {
+    const { chain, venue, cngn } = this.place();
+    const me = this.evm.address;
+    const t = await this.ramp.book(
+      {
+        provider: "busha",
+        side: "sell",
+        fiat: "NGN",
+        token: "CNGN",
+        chainId: chain.chainId,
+        amount: amountText(plan.sendUnits),
+        wallet: me,
+        intentKey: id,
+        // The human accepted Busha's terms on the approval screen for this payout.
+        acceptedTerms: true,
+        payout: { bankCode: to.bankCode, accountNumber: to.accountNumber, accountName: to.accountName },
+      },
+      () => this.evm.takerControlProof(chain.chainId),
+    );
+    note({ textile_id: t.id, target_kobo: t.targetKobo.toString() });
+    if (t.targetKobo < plan.minKobo) {
+      const offered = `${t.targetKobo / 100n}${t.targetKobo % 100n === 0n ? "" : `.${(t.targetKobo % 100n).toString().padStart(2, "0")}`}`;
+      throw new UserError(`Busha would pay ${naira(t.targetKobo)}, below the ${naira(plan.minKobo)} you approved. Nothing was sent. If that's acceptable, quote again with min_naira ${offered}.`);
+    }
+    const deposit = checkBooking(t, { chainId: chain.chainId, sendUnits: plan.sendUnits, wallet: me, notDeposits: [...venue.tokens.map((x) => x.address), venue.reactor, venue.validator, venue.feeController], accountNumber: to.accountNumber, now: Date.now() });
+
+    const key = `${id}-deposit`;
+    // The gas estimate also simulates the transfer: one that would revert stops here, unsigned.
+    const q = await this.evm.quoteCall(chain.id, cngn.address, ERC20.encodeFunctionData("transfer", [deposit, plan.sendUnits]), "native", plan.maxFee);
+    note({ status: "sending" });
+    const sent = await this.evm.sendOrKeep(key, q);
+    if (sent?.txHash) note({ deposit_tx: sent.txHash });
+    return (await this.settle(id, plan, t.id, this.depositWaitMs)) ?? { status: "sending" };
+  }
+
+  /** Where a payout stands. Undefined: its cNGN never had a transaction, so it can't have left. */
+  async settle(id: string, plan: NairaPayoutPlan, textileId: string | null, waitMs = 0): Promise<NairaPayoutProgress | undefined> {
+    const key = `${id}-deposit`;
+    if (!this.evm.has(key)) return undefined;
+    const s = await this.evm.settled(key, waitMs, this.pollMs);
+    const tx = s.txHash ? { deposit_tx: s.txHash } : {};
+    const fee = s.feePaid ? { fee_paid: s.feePaid.toString() } : {};
+    if (s.status === "failed" && !s.nonceTaken) return { status: "failed", ...tx, ...fee, error: "The cNGN transfer didn't go through, so your cNGN didn't move." };
+    if (s.status === "pending" && !s.nonceTaken) return { status: "sending", ...tx };
+
+    const t = textileId ? await this.latest(textileId).catch(() => undefined) : undefined;
+    if (s.nonceTaken) {
+      // No receipt either way: only Busha having the money settles it.
+      const arrived = t && !["AWAITING_FUNDS", "EXPIRED"].includes(t.status);
+      if (!arrived) {
+        return s.status === "failed"
+          ? { status: "failed", ...tx, error: "Bitdrum can't confirm this cNGN transfer: another transaction took its place. Check your cNGN balance before sending again." }
+          : { status: "sending", ...tx };
+      }
+    }
+    if (!t) return { status: "processing", ...tx, ...fee };
+    const short = t.status === "COMPLETED" && t.targetKobo < plan.minKobo ? "Busha paid less than the minimum you approved, because the cNGN arrived after its price window." : undefined;
+    const message = short ?? STATUS_NOTE[t.status];
+    return { status: LOCAL_STATUS[t.status], ...tx, ...fee, target_kobo: t.targetKobo.toString(), ...(message ? { error: message } : {}) };
+  }
+
+  /** The newest state of a transfer, following Textile's retry when a payout stalled. */
+  private async latest(textileId: string) {
+    const chainId = EVM_CHAINS.bsc!.chainId;
+    const me = this.evm.address;
+    const proof = await this.evm.takerControlProof(chainId);
+    const { transfer, retryIds } = await this.ramp.read(textileId, me, chainId, proof);
+    if (transfer.status !== "SENDING" || retryIds.length === 0) return transfer;
+    const retry = await this.ramp.read(retryIds[retryIds.length - 1]!, me, chainId, proof).catch(() => undefined);
+    return retry?.transfer ?? transfer;
+  }
+}

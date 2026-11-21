@@ -78,6 +78,31 @@ export interface PaymentRow {
 
 export type SwapStatus = "quoted" | "awaiting_approval" | "approving" | "swapping" | "completed" | "failed" | "expired";
 
+export type NairaPayoutStatus = "quoted" | "awaiting_approval" | "booking" | "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed" | "expired";
+
+/** A payout from cNGN to a bank. It records amounts and references, and deliberately has no bank fields. */
+export interface NairaPayoutRow {
+  id: string;
+  chain: string;
+  /** cNGN base units. */
+  send_units: string;
+  min_kobo: string;
+  /** Its value when quoted, counted against the spending limits. */
+  amount_sats: number;
+  /** 18-decimal units of the chain's gas coin. */
+  max_fee: string;
+  status: NairaPayoutStatus;
+  approval: string | null;
+  textile_id: string | null;
+  target_kobo: string | null;
+  deposit_tx: string | null;
+  fee_paid: string | null;
+  error: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+}
+
 /** A swap inside this wallet. Token amounts are base units as decimal strings: they don't fit a double. */
 export interface SwapRow {
   id: string;
@@ -218,6 +243,27 @@ CREATE TABLE IF NOT EXISTS swaps (
   updated_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS swaps_status ON swaps(status);
+
+-- Amounts, status and references only. Bank details are never written here.
+CREATE TABLE IF NOT EXISTS naira_payouts (
+  id           TEXT PRIMARY KEY,
+  chain        TEXT NOT NULL,
+  send_units   TEXT NOT NULL,
+  min_kobo     TEXT NOT NULL,
+  amount_sats  INTEGER NOT NULL,
+  max_fee      TEXT NOT NULL,
+  status       TEXT NOT NULL,
+  approval     TEXT,
+  textile_id   TEXT,
+  target_kobo  TEXT,
+  deposit_tx   TEXT,
+  fee_paid     TEXT,
+  error        TEXT,
+  created_at   INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS naira_payouts_status ON naira_payouts(status);
 `;
 
 export const now = (): number => Math.floor(Date.now() / 1000);
@@ -355,6 +401,38 @@ export class Store {
     return this.db.prepare("SELECT * FROM swaps WHERE status IN ('awaiting_approval', 'approving', 'swapping')").all() as SwapRow[];
   }
 
+  // Naira payouts
+
+  insertNairaPayout(r: NairaPayoutRow): void {
+    const keys = Object.keys(r);
+    this.db.prepare(`INSERT INTO naira_payouts (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(r);
+  }
+
+  getNairaPayout(id: string): NairaPayoutRow | undefined {
+    return this.db.prepare("SELECT * FROM naira_payouts WHERE id = ?").get(id) as NairaPayoutRow | undefined;
+  }
+
+  /** Atomically moves a payout between statuses. False if it wasn't in `from`, so two calls can't both run it. */
+  transitionNairaPayout(id: string, from: NairaPayoutStatus, to: NairaPayoutStatus): boolean {
+    return this.db.prepare("UPDATE naira_payouts SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+  }
+
+  updateNairaPayout(id: string, fields: Partial<Omit<NairaPayoutRow, "id" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at"].join(", ");
+    this.db.prepare(`UPDATE naira_payouts SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  listNairaPayouts(limit: number): NairaPayoutRow[] {
+    return this.db.prepare("SELECT * FROM naira_payouts WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as NairaPayoutRow[];
+  }
+
+  /** Payouts that haven't reached a final state. */
+  unsettledNairaPayouts(): NairaPayoutRow[] {
+    return this.db.prepare("SELECT * FROM naira_payouts WHERE status IN ('awaiting_approval', 'booking', 'sending', 'processing', 'refund_pending')").all() as NairaPayoutRow[];
+  }
+
   // quotes
 
   insertQuote(q: QuoteRow): void {
@@ -443,7 +521,14 @@ export class Store {
            AND COALESCE(p.sent_at, p.created_at) >= ? AND p.id != ?`,
       )
       .get(since, excludePaymentId) as { total: number };
-    return row.total;
+    // A Naira payout leaves the wallet too, so it counts against the same limits until it's refunded.
+    const payouts = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(amount_sats), 0) AS total FROM naira_payouts
+         WHERE status IN ('booking', 'sending', 'processing', 'refund_pending', 'completed') AND created_at >= ? AND id != ?`,
+      )
+      .get(since, excludePaymentId) as { total: number };
+    return row.total + payouts.total;
   }
 
   // limits

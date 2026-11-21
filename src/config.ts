@@ -43,6 +43,8 @@ export interface AppConfig {
   evmUsdt?: { chains: string[]; rpc: Record<string, string> };
   /** Swaps through Textile's RFQ venue, on when TEXTILE_LIVE_API is set and the EVM balance is on. Mainnet only. */
   textile?: { apiKey: string };
+  /** Payouts from cNGN to Nigerian banks: its own switch, because this step hands funds to Textile and Busha. Needs `textile`. */
+  nairaPayouts?: boolean;
 }
 
 function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], fallback: T): T {
@@ -130,6 +132,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     tronUsdt: tronUsdtConfig(env, network),
     evmUsdt,
     ...(network === "mainnet" && evmUsdt && textileKey ? { textile: { apiKey: textileKey } } : {}),
+    ...(network === "mainnet" && evmUsdt && textileKey && env.BITDRUM_NAIRA_PAYOUTS?.trim() === "on" ? { nairaPayouts: true } : {}),
   };
 }
 

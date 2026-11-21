@@ -6,7 +6,9 @@ import { PROMPTS, buildGuide } from "./guide.js";
 import type { ElicitResult, RequestContext } from "./payments.js";
 import { log, type Runtime } from "./runtime.js";
 
-const REDACT = new Set(["confirmation_code", "code"]);
+const REDACT = new Set(["confirmation_code", "code", "account_number", "bank_code", "search"]);
+/** Their answers name a person's bank, which Bitdrum doesn't keep, so the audit log records only that they ran. */
+const WITHHOLD_RESULT = new Set(["find_naira_bank", "quote_naira_payout"]);
 /** Passkey page tokens (`?t=`) stay out of the audit log. */
 const redactTokens = (text: string) => text.replace(/([?&]t=)[\w-]+/g, "$1<redacted>");
 
@@ -16,7 +18,8 @@ const SAFETY = "Only the human can approve payments; never invent, guess or rela
 
 /** Tools that reach the network, create invoices or prompt the human: limited per wallet (audit M9). */
 const COSTLY = new Set(["quote_payment", "pay", "fund_wallet", "set_limits", "add_payee", "list_payout_routes", "claim_deposit", "set_bitcoin_usd", "wallet_status", "get_started",
-  "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits", "quote_swap", "swap", "swap_status"]);
+  "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits", "quote_swap", "swap", "swap_status",
+  "find_naira_bank", "quote_naira_payout", "naira_payout", "naira_payout_status"]);
 const CALLS_PER_MINUTE = 120;
 const COSTLY_PER_MINUTE = 30;
 
@@ -89,7 +92,7 @@ export function createServer(rt: Runtime): McpServer {
             try {
               const result = await handler(args);
               const text = JSON.stringify(result, null, 2);
-              rt.store.audit(name, safeArgs, true, redactTokens(text));
+              rt.store.audit(name, safeArgs, true, WITHHOLD_RESULT.has(name) ? "(withheld)" : redactTokens(text));
               return { content: [{ type: "text", text }] };
             } catch (err) {
               // File paths say nothing useful to the agent and something to an attacker (audit M14).
@@ -115,7 +118,7 @@ export function createServer(rt: Runtime): McpServer {
     "get_started",
     "Tutorial and menu: the user's wallet summary, the best next step, and what they can ask (check balance, Lightning invoice, pay someone, Bitcoin USD, receipts, limits). Call it when the user is new or asks for help, a menu or what Bitdrum can do.",
     {},
-    () => buildGuide(s, recoveryUrl(), Boolean(rt.config.textile)),
+    () => buildGuide(s, recoveryUrl(), Boolean(rt.config.textile), Boolean(rt.config.nairaPayouts)),
     { readOnlyHint: true },
   );
 
@@ -235,6 +238,42 @@ export function createServer(rt: Runtime): McpServer {
       "Where a swap stands, with what was received and its transaction. Without swap_id, lists recent swaps.",
       { swap_id: z.string().optional() },
       (a) => s.swapStatus(a.swap_id),
+      { readOnlyHint: true },
+    );
+  }
+
+  if (rt.config.nairaPayouts) {
+    tool(
+      "find_naira_bank",
+      "Find a Nigerian bank's code for a Naira payout, by name (e.g. GTBank, Access, OPay, Moniepoint).",
+      { search: z.string().max(60).optional().describe("Part of the bank's name") },
+      (a) => s.findNairaBank(a.search),
+      { readOnlyHint: true },
+    );
+    tool(
+      "quote_naira_payout",
+      "Prepare a payout from this wallet's cNGN on BNB Smart Chain to a Nigerian bank account. Checks the account and the balance. Books nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
+      {
+        amount_cngn: z.number().positive().describe("cNGN to send, to two decimals"),
+        bank_code: z.string().regex(/^\d{3,6}$/, "a bank code from find_naira_bank").describe("From find_naira_bank"),
+        account_number: z.string().regex(/^\d{6,12}$/, "6 to 12 digits").describe("The recipient's account number"),
+        min_naira: z.number().positive().optional().describe("The least the bank account may receive. Defaults to 97% of the amount. Only lower it if the human agreed to a specific amount"),
+      },
+      (a) => s.quoteNairaPayout({ amount: a.amount_cngn, bankCode: a.bank_code, accountNumber: a.account_number, ...(a.min_naira === undefined ? {} : { minNaira: a.min_naira }) }),
+      { readOnlyHint: true },
+    );
+    tool(
+      "naira_payout",
+      `Start a quoted Naira payout. The human always approves it, seeing the account holder's name, the amount and the least the bank receives, and accepts Busha's terms. ${SAFETY}`,
+      { payout_id: z.string().describe("From quote_naira_payout") },
+      (a) => s.nairaPayout(a.payout_id, ctx()),
+      { destructiveHint: true },
+    );
+    tool(
+      "naira_payout_status",
+      "Where a Naira payout stands, with what the bank receives and the transaction hash. Without payout_id, lists recent payouts.",
+      { payout_id: z.string().optional() },
+      (a) => s.nairaPayoutStatus(a.payout_id),
       { readOnlyHint: true },
     );
   }

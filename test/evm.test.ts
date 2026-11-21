@@ -517,7 +517,7 @@ describe("Celo: network fee in CELO or USDT", () => {
     const { evm, chain, dir } = await setup(["celo"], { native: 0n });
     const real = await wdkSigner({ type: "mnemonic", mnemonic: MNEMONIC });
     const swapped = new EvmUsdt({
-      signer: { address: real.address, dispose: () => real.dispose(), signTransaction: (tx) => real.signTransaction(tx.type === CIP64_TYPE ? { ...tx, feeCurrency: CELO_USDT } : tx) },
+      signer: { address: real.address, dispose: () => real.dispose(), signTypedData: (d) => real.signTypedData(d), signTransaction: (tx) => real.signTransaction(tx.type === CIP64_TYPE ? { ...tx, feeCurrency: CELO_USDT } : tx) },
       chains: [EVM_CHAINS.celo!],
       rpc: () => chain,
       dataDir: dir,

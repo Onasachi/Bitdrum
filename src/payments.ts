@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
 import type { ApprovalMode } from "./config.js";
-import { LIMIT_CAPS, now, type Currency, type LimitsRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
+import { LIMIT_CAPS, now, type Currency, type LimitsRow, type NairaPayoutRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import type { Prompt, PromptRow } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
@@ -9,7 +9,7 @@ import { fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
-import type { Balance, FeeChoice, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { Balance, FeeChoice, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -28,6 +28,8 @@ const PAYOUT_TOLERANCE = 0.01;
 const SWAP_QUOTE_SECS = 120;
 /** A swap still marked as running this long after its last step, with no transaction, was interrupted. */
 const SWAP_STALE_SECS = 300;
+/** A Naira payout quote only checks the account. The price is set when the human has approved and it's booked. */
+const NAIRA_QUOTE_SECS = 300;
 
 export type ElicitResult = "accept" | "decline" | "unsupported";
 
@@ -108,6 +110,10 @@ export class PaymentService {
   private shown = new Map<string, string>();
   /** Swaps this process is running right now. */
   private activeSwaps = new Set<string>();
+  /** Naira payouts this process is running right now. */
+  private activeNairaPayouts = new Set<string>();
+  /** Where each quoted payout goes. Only ever in memory, and dropped as soon as the payout ends. */
+  private nairaRecipients = new Map<string, { to: NairaRecipient; until: number }>();
 
   constructor(private readonly deps: ServiceDeps) {}
 
@@ -141,6 +147,14 @@ export class PaymentService {
           await this.reconcileSwap(row, swaps).catch((err) => this.deps.log?.(`reconciling swap ${row.id}: ${errorMessage(err)}`));
         }
       }).catch((err) => this.deps.log?.(`reconciling swaps: ${errorMessage(err)}`));
+    }
+    if (wallet.nairaPayouts) {
+      const payouts = wallet.nairaPayouts;
+      void this.operation(async () => {
+        for (const row of this.deps.store.unsettledNairaPayouts()) {
+          await this.reconcileNairaPayout(row, payouts).catch((err) => this.deps.log?.(`reconciling payout ${row.id}: ${errorMessage(err)}`));
+        }
+      }).catch((err) => this.deps.log?.(`reconciling payouts: ${errorMessage(err)}`));
     }
   }
 
@@ -683,6 +697,171 @@ export class PaymentService {
       ...(r.sold_units !== null ? { spent: `${fmtToken(BigInt(r.sold_units), sell.decimals)} ${sell.symbol}` } : {}),
       ...(r.fee_paid !== null ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${swapFeeAsset(r)}` } : {}),
       ...(r.swap_tx ? { tx_hash: r.swap_tx } : {}),
+      ...(r.error ? { error: r.error } : {}),
+    };
+  }
+
+  // ---- Naira payouts ----
+
+  private async payoutsApi(): Promise<NairaPayoutApi> {
+    const payouts = (await this.deps.wallet()).nairaPayouts;
+    if (!payouts) throw new UserError("Naira payouts aren't enabled on this wallet.");
+    return payouts;
+  }
+
+  /** Banks Busha can pay, for picking a bank code. */
+  async findNairaBank(search?: string) {
+    return this.operation(async () => {
+      const banks = await (await this.payoutsApi()).banks(search);
+      return { banks, ...(banks.length === 25 ? { note: "Showing the first 25. Search by name to narrow it down." } : {}) };
+    });
+  }
+
+  /** Prices a payout and checks the account. Books nothing and moves nothing. */
+  async quoteNairaPayout(input: NairaPayoutInput) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      const wallet = await this.deps.wallet();
+      if (!wallet.nairaPayouts) throw new UserError("Naira payouts aren't enabled on this wallet.");
+      const q = await wallet.nairaPayouts.quote(input);
+      const amountSats = Math.max(1, usdToSats(q.amountUsd, await wallet.btcUsdRate()));
+      const decision = evaluatePayment({ amountSats, feeSats: 0, spentLast24h: store.spentSince(now() - 86_400), isApprovedPayee: false, limits: this.limits() });
+      if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent. Only the human can raise limits (set_limits needs their approval).`);
+      const at = now();
+      const row: NairaPayoutRow = {
+        // Also Textile's idempotency key, which must be 12 to 64 characters.
+        id: `po_${crypto.randomUUID()}`,
+        chain: q.chain,
+        send_units: q.sendUnits.toString(),
+        min_kobo: q.minKobo.toString(),
+        amount_sats: amountSats,
+        max_fee: q.maxFee.toString(),
+        status: "quoted",
+        approval: null,
+        textile_id: null,
+        target_kobo: null,
+        deposit_tx: null,
+        fee_paid: null,
+        error: null,
+        created_at: at,
+        expires_at: at + NAIRA_QUOTE_SECS,
+        updated_at: at,
+      };
+      store.insertNairaPayout(row);
+      for (const [id, r] of this.nairaRecipients) if (r.until < at) this.nairaRecipients.delete(id);
+      this.nairaRecipients.set(row.id, { to: q.recipient, until: row.expires_at + APPROVAL_WINDOW_SECS });
+      return {
+        ...this.nairaPayoutView(row),
+        bank: q.recipient.bankName,
+        account_ending: q.recipient.accountNumber.slice(-4),
+        needs_human_approval: true,
+        next: "Call naira_payout with this payout_id. The human sees the account holder's name on the approval screen and approves with their passkey.",
+      };
+    });
+  }
+
+  /** Runs a quoted payout once the human approves. Every payout asks, whatever the automatic-payment settings. */
+  async nairaPayout(id: string, ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      const row = store.getNairaPayout(id);
+      if (!row) throw new UserError(`No payout ${id}. Call quote_naira_payout first.`);
+      if (row.status !== "quoted") return { ...this.nairaPayoutView(row), note: "This payout was already started." };
+      if (row.expires_at <= now()) {
+        store.transitionNairaPayout(id, "quoted", "expired");
+        this.nairaRecipients.delete(id);
+        throw new UserError("This payout quote expired. Call quote_naira_payout again.");
+      }
+      const payouts = await this.payoutsApi();
+      const saved = this.nairaRecipients.get(id);
+      if (!saved) throw new UserError("Bitdrum doesn't keep bank details, and this quote's are gone. Call quote_naira_payout again.");
+      // A code goes out through a notification channel or a log, which would carry the person's bank details.
+      if ((await this.pickMethod(ctx)) === "code") throw new UserError("A Naira payout needs a passkey or passphrase approval on the Bitdrum page. Nothing was sent.");
+      // What runs is this copy, as the human saw it, not whatever the database says later (audit H6).
+      const plan = nairaPlan(row);
+      if (!store.transitionNairaPayout(id, "quoted", "awaiting_approval")) return { ...this.nairaPayoutView(store.getNairaPayout(id)!), note: "This payout was already started." };
+      try {
+        return await this.approveThen(ctx, nairaPrompt(row, saved.to), "call naira_payout_status", (approvedBy) => this.runNairaPayout(payouts, row, plan, saved.to, approvedBy));
+      } catch (err) {
+        this.nairaRecipients.delete(id);
+        if (store.transitionNairaPayout(id, "awaiting_approval", "failed")) store.updateNairaPayout(id, { error: "It wasn't approved, so your cNGN didn't move." });
+        throw err;
+      }
+    });
+  }
+
+  private async runNairaPayout(payouts: NairaPayoutApi, row: NairaPayoutRow, plan: NairaPayoutPlan, to: NairaRecipient, approvedBy: string) {
+    const { store } = this.deps;
+    try {
+      if (now() > row.expires_at + APPROVAL_WINDOW_SECS) {
+        store.transitionNairaPayout(row.id, "awaiting_approval", "expired");
+        throw new UserError("This approval came too late. Nothing was sent. Quote again.");
+      }
+      // Limits again at send time: other payments may have gone out while this one waited.
+      const decision = evaluatePayment({ amountSats: row.amount_sats, feeSats: 0, spentLast24h: store.spentSince(now() - 86_400, row.id), isApprovedPayee: false, limits: this.limits() });
+      if (!decision.allowed) {
+        if (store.transitionNairaPayout(row.id, "awaiting_approval", "failed")) store.updateNairaPayout(row.id, { error: `${decision.reason}. Nothing was sent.` });
+        return this.nairaPayoutView(store.getNairaPayout(row.id)!);
+      }
+      if (!store.transitionNairaPayout(row.id, "awaiting_approval", "booking")) throw new UserError("This payout was already started.");
+      store.updateNairaPayout(row.id, { approval: approvedBy });
+      this.activeNairaPayouts.add(row.id);
+      try {
+        store.updateNairaPayout(row.id, await payouts.execute(row.id, plan, to, (p) => store.updateNairaPayout(row.id, p)));
+      } catch (err) {
+        // If the cNGN transaction exists its outcome is on-chain, whatever went wrong around it.
+        const onChain = await payouts.settle(row.id, plan, store.getNairaPayout(row.id)?.textile_id ?? null).catch(() => undefined);
+        if (!(err instanceof UserError)) this.deps.log?.(`payout ${row.id}: ${errorMessage(err)}`);
+        store.updateNairaPayout(row.id, onChain ?? { status: "failed", error: err instanceof UserError ? err.message : "The payout stopped before any cNGN left the wallet." });
+      } finally {
+        this.activeNairaPayouts.delete(row.id);
+      }
+      return this.nairaPayoutView(store.getNairaPayout(row.id)!);
+    } finally {
+      this.nairaRecipients.delete(row.id);
+    }
+  }
+
+  /** One payout's status, or the most recent ones. */
+  async nairaPayoutStatus(id?: string) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      if (!id) return { payouts: store.listNairaPayouts(20).map((r) => this.nairaPayoutView(r)) };
+      const row = store.getNairaPayout(id);
+      if (!row) throw new UserError(`No payout ${id}.`);
+      if (["awaiting_approval", "booking", "sending", "processing", "refund_pending"].includes(row.status)) {
+        const payouts = (await this.deps.wallet()).nairaPayouts;
+        if (payouts) await this.reconcileNairaPayout(row, payouts).catch((err) => this.deps.log?.(`reconciling payout ${id}: ${errorMessage(err)}`));
+      }
+      return this.nairaPayoutView(store.getNairaPayout(id)!);
+    });
+  }
+
+  private async reconcileNairaPayout(row: NairaPayoutRow, payouts: NairaPayoutApi): Promise<void> {
+    const { store } = this.deps;
+    if (this.activeNairaPayouts.has(row.id)) return;
+    if (row.status === "awaiting_approval") {
+      if (row.expires_at + APPROVAL_WINDOW_SECS < now() && store.transitionNairaPayout(row.id, "awaiting_approval", "expired")) this.nairaRecipients.delete(row.id);
+      return;
+    }
+    const progress = await payouts.settle(row.id, nairaPlan(row), row.textile_id);
+    if (progress) store.updateNairaPayout(row.id, progress);
+    else if (row.updated_at < now() - SWAP_STALE_SECS) store.updateNairaPayout(row.id, { status: "failed", error: "It was interrupted before any cNGN was sent, so your cNGN didn't move." });
+  }
+
+  private nairaPayoutView(r: NairaPayoutRow) {
+    return {
+      payout_id: r.id,
+      status: r.status,
+      you_send: `${fmtToken(BigInt(r.send_units), 6, 2)} cNGN`,
+      bank_gets_at_least: fmtNaira(r.min_kobo),
+      // Only while it's still what the bank gets: the error says what a stopped payout was offered.
+      ...(r.target_kobo !== null && !["failed", "refunded", "cancelled"].includes(r.status) ? { bank_gets: fmtNaira(r.target_kobo) } : {}),
+      network_fee_at_most: `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${EVM_CHAINS[r.chain]?.gas ?? "gas coin"}`,
+      ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
+      ...(r.fee_paid !== null ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${EVM_CHAINS[r.chain]?.gas ?? "gas coin"}` } : {}),
+      ...(r.deposit_tx ? { tx_hash: r.deposit_tx } : {}),
+      ...(r.textile_id ? { textile_transfer_id: r.textile_id } : {}),
       ...(r.error ? { error: r.error } : {}),
     };
   }
@@ -1551,6 +1730,36 @@ function swapPrompt(r: SwapRow, market: SwapMarket): Prompt {
       { label: "Textile fee", value: `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}, included` },
     ],
     detail: ["The result stays in this wallet. If the price falls below the minimum, nothing is swapped."],
+    action: "Approve with passkey",
+    tone: "pay",
+  };
+}
+
+/** A payout's approved limits, from its record. */
+function nairaPlan(r: NairaPayoutRow): NairaPayoutPlan {
+  return { sendUnits: BigInt(r.send_units), minKobo: BigInt(r.min_kobo), maxFee: BigInt(r.max_fee) };
+}
+
+const fmtNaira = (kobo: string) => `₦${fmtToken(BigInt(kobo), 2, 2)}`;
+
+/** The only place the account holder's name appears: the human checks it here. */
+function nairaPrompt(r: NairaPayoutRow, to: NairaRecipient): Prompt {
+  return {
+    title: "Send Naira to this bank account?",
+    rows: [
+      { label: "You send", value: `${fmtToken(BigInt(r.send_units), 6, 2)} cNGN` },
+      { label: "Account holder", value: to.accountName },
+      { label: "Bank", value: to.bankName },
+      { label: "Account number", value: to.accountNumber },
+      { label: "Bank receives", value: `at least ${fmtNaira(r.min_kobo)}` },
+      { label: "Network", value: chainName(r.chain) },
+      { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${EVM_CHAINS[r.chain]?.gas ?? "gas coin"}, paid from this wallet` },
+    ],
+    detail: [
+      "Check the name. A bank transfer can't be pulled back once it lands.",
+      "Textile and Busha handle this step. If Busha can't deliver, it returns the cNGN to this wallet.",
+      "By approving you accept Busha's terms: https://busha.io/terms-of-use",
+    ],
     action: "Approve with passkey",
     tone: "pay",
   };

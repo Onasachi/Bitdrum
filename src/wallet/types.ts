@@ -169,6 +169,64 @@ export interface SwapApi {
   settle(id: string, plan: SwapPlan): Promise<SwapProgress | undefined>;
 }
 
+/** A Nigerian bank Busha can pay out to. */
+export interface NairaBank {
+  code: string;
+  name: string;
+}
+
+export interface NairaPayoutInput {
+  /** cNGN to send, to two decimals. */
+  amount: number;
+  bankCode: string;
+  accountNumber: string;
+  /** The least the bank account may receive, in Naira. By default, 97% of the amount. */
+  minNaira?: number;
+}
+
+/** Where a payout goes. Held in memory for that one payout: never stored or logged. */
+export interface NairaRecipient {
+  bankCode: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+}
+
+/** What the human approves. */
+export interface NairaPayoutPlan {
+  sendUnits: bigint;
+  minKobo: bigint;
+  maxFee: bigint;
+}
+
+export interface NairaPayoutQuote extends NairaPayoutPlan {
+  chain: string;
+  feeAsset: string;
+  /** For spending limits, from the independent market price. */
+  amountUsd: number;
+  recipient: NairaRecipient;
+}
+
+export type NairaPayoutProgressStatus = "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed";
+
+/** Fields of a payout's record as it advances. */
+export interface NairaPayoutProgress {
+  status?: NairaPayoutProgressStatus;
+  textile_id?: string;
+  target_kobo?: string;
+  deposit_tx?: string;
+  fee_paid?: string;
+  error?: string;
+}
+
+/** cNGN to a Nigerian bank account, when enabled. */
+export interface NairaPayoutApi {
+  banks(search?: string): Promise<NairaBank[]>;
+  quote(input: NairaPayoutInput): Promise<NairaPayoutQuote>;
+  execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;
+  settle(id: string, plan: NairaPayoutPlan, textileId: string | null): Promise<NairaPayoutProgress | undefined>;
+}
+
 export interface PreparedSend {
   destination: ParsedDestination;
   amountSats: number;
@@ -254,6 +312,8 @@ export interface WalletProvider {
   readonly name: string;
   /** Swaps inside this wallet, when a swap venue is configured. */
   readonly swaps?: SwapApi;
+  /** Payouts from cNGN to a Nigerian bank account, when enabled. */
+  readonly nairaPayouts?: NairaPayoutApi;
   /** `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls. */
   getBalance(opts?: { ownBalances?: boolean }): Promise<Balance>;
   /** USD per BTC. */

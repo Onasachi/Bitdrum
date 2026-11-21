@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { mnemonicToSeedSync } from "@scure/bip39";
-import { Interface, Transaction, formatUnits, getAddress, hexlify, parseUnits } from "ethers";
+import { Interface, Transaction, formatUnits, getAddress, hexlify, parseUnits, randomBytes } from "ethers";
 import { UserError, errorMessage } from "../errors.js";
 import { CIP64_TYPE, cip64Unsigned, parseCip64, signCip64, type Cip64Tx } from "./celo-tx.js";
 import { EVM_CHAINS, OP_GAS_PRICE_ORACLE, withVariants, type EvmChain } from "./evm-chains.js";
@@ -171,6 +171,7 @@ export function jsonRpc(url: string, timeoutMs = 15_000): EvmRpc {
 export interface EvmSigner {
   readonly address: string;
   signTransaction(tx: EvmTx): Promise<string>;
+  signTypedData(data: { domain: Record<string, unknown>; types: Record<string, Array<{ name: string; type: string }>>; message: Record<string, unknown> }): Promise<string>;
   dispose(): void;
 }
 
@@ -333,6 +334,7 @@ export async function wdkSigner(seed: WalletSeed): Promise<EvmSigner> {
       if (!key) throw new Error("The EVM account is closed.");
       return signCip64(tx, key);
     },
+    signTypedData: (data) => account.signTypedData(data as never),
     dispose: () => account.dispose(),
   };
 }
@@ -585,7 +587,7 @@ export class EvmUsdt {
     const estimating = rpc.estimateGas({ from: this.address, to, data, ...(feeCurrency ? { feeCurrency } : {}) }).catch((err) => {
       // The node ran it and it reverted (e.g. a frozen address): say so plainly.
       if (err instanceof RpcError) {
-        if (data.startsWith(ERC20.getFunction("transfer")!.selector)) throw new UserError(`The USDT contract on ${c.name} would reject this transfer (${err.message}). Nothing was sent.`);
+        if (getAddress(to) === getAddress(c.usdt) && data.startsWith(ERC20.getFunction("transfer")!.selector)) throw new UserError(`The USDT contract on ${c.name} would reject this transfer (${err.message}). Nothing was sent.`);
         // A revert reason can be written by whoever built the call: it stays out of what the agent reads.
         this.log?.(`${c.name} rejected a contract call: ${JSON.stringify(err.message).slice(0, 300)}`);
         throw new UserError(`${c.name} would reject this transaction. Nothing was sent.`);
@@ -723,6 +725,54 @@ export class EvmUsdt {
       await rpc.sendRaw(e.raw).catch(() => {});
     }
     return { status: "pending", txHash: e.txHash };
+  }
+
+  /** Like `send`, but a lost answer isn't an error: it may be out, and `settled` finds out. A refusal still throws. */
+  async sendOrKeep(key: string, q: EvmQuote): Promise<EvmSendStatus | undefined> {
+    try {
+      return await this.send(key, q);
+    } catch (err) {
+      if (!this.has(key) || this.notSent(key)) throw err;
+      return undefined;
+    }
+  }
+
+  /** Polls a journaled send until it settles or `waitMs` passes. */
+  async settled(key: string, waitMs: number, pollMs = 1_500): Promise<EvmSendStatus> {
+    const until = Date.now() + waitMs;
+    for (;;) {
+      let s: EvmSendStatus | undefined;
+      try {
+        s = await this.status(key);
+      } catch {
+        // Unknown for now: ask again.
+      }
+      if (s && s.status !== "pending") return s;
+      if (Date.now() >= until) return s ?? { status: "pending" };
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+  }
+
+  /**
+   * Proves to Textile that this wallet holds its key: a fixed challenge that
+   * moves nothing and approves nothing. It's the only typed data this wallet signs.
+   */
+  async takerControlProof(chainId: number): Promise<{ nonce: string; issuedAt: number; signature: string }> {
+    const nonce = hexlify(randomBytes(32));
+    const issuedAt = Date.now();
+    const signature = await this.signer.signTypedData({
+      domain: { name: "Textile Taker Control", version: "1", chainId },
+      types: {
+        TakerControl: [
+          { name: "taker", type: "address" },
+          { name: "chainId", type: "uint256" },
+          { name: "nonce", type: "bytes32" },
+          { name: "issuedAt", type: "uint256" },
+        ],
+      },
+      message: { taker: this.address, chainId, nonce, issuedAt },
+    });
+    return { nonce, issuedAt, signature };
   }
 
   /** The calldata of a journaled transaction. */
