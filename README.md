@@ -1,8 +1,10 @@
 # Bitdrum
 
-**Your AI agent pays people in sats or Bitcoin USD, over Lightning, and only when you approve with Face ID.**
+**Your AI agent pays people in sats, Bitcoin USD or USD₮, and only when you approve with Face ID.**
 
-Bitdrum is an [MCP](https://modelcontextprotocol.io) server that gives Claude (or any MCP client) a Bitcoin wallet built on [Breez SDK – Spark](https://sdk-doc-spark.breez.technology/). You ask Claude to pay someone; Bitdrum quotes it, you approve it with your passkey, and the money arrives in seconds.
+Bitdrum is an [MCP](https://modelcontextprotocol.io) server that gives Claude (or any MCP client) a self-custodial wallet. You ask Claude to pay someone; Bitdrum quotes it, you approve it with your passkey, and the money arrives in seconds.
+
+It runs on two stacks: [Breez SDK – Spark](https://sdk-doc-spark.breez.technology/) for Lightning, Spark and Bitcoin on-chain, and [Tether's Wallet Development Kit](https://wdk.tether.io/) for USD₮ on Tron and 21 EVM chains.
 
 **Try it:** open **[bitdrum.xyz](https://bitdrum.xyz)**, or add this connector in Claude:
 
@@ -12,9 +14,9 @@ https://bitdrum.xyz/mcp
 
 Built for the Bitcoin Build-a-thon 2026, Track 1 (Greenfield).
 
-## Two units: sats and Bitcoin USD
+## Three balances: sats, Bitcoin USD and USD₮
 
-Bitdrum works in two units. Both live in the same wallet and both pay out over Lightning.
+Sats and Bitcoin USD live in the same wallet and both pay out over Lightning. USD₮ is held separately, per chain, and is spent directly on that chain.
 
 | | **Sats** (default) | **Bitcoin USD (USDB)** |
 |---|---|---|
@@ -40,13 +42,29 @@ Receipt     Amount     : 3,012 sats ($3.00 @ $99,602.00/BTC)
 
 **Dollar amounts without holding dollars.** You can ask for a dollar amount ("pay $5") while holding sats. Bitdrum converts at the live rate and shows the sats amount before you approve.
 
+### USD₮, on Tether's WDK
+
+Bitdrum can also hold USD₮ itself, through [Tether's Wallet Development Kit](https://wdk.tether.io/). These balances are separate from your sats and are not part of the totals above: each one is spent on its own chain, with no conversion and no Bitdrum fee.
+
+| | **Tron USD₮** | **EVM USD₮** |
+|---|---|---|
+| Module | `@tetherto/wdk-wallet-tron-gasfree` | `@tetherto/wdk-wallet-evm` |
+| Chains | Tron (Nile on regtest) | 21 chains from one address, **Plasma** and **Stable** among them |
+| Gas | None: GasFree pays the TRC-20 transfer and takes its fee in USD₮, so you never hold TRX | The chain's own gas coin — or USD₮ itself on Celo, via CIP-64 |
+| How you pay | *"Send Kofi 20 USD₮ on Tron"* | *"Send Kofi 20 USD₮ on Plasma"* |
+| Settlement | Read back through Tether's WDK Indexer | Read back from the chain |
+
+Both are off until you configure them (see [Configuration](#configuration)). Your passkey derives the key for these wallets exactly as it does for the Lightning wallet: there is still no seed phrase.
+
 ## What you can ask Claude
 
 - *"What's my Bitdrum balance?"* (in sats and Bitcoin USD)
 - *"Fund my wallet with 20,000 sats over Lightning."* (or an on-chain / Spark address)
 - *"Save Amaka as a payee, her Lightning address is amaka@…"*
 - *"Send Amaka 5,000 sats for the logo revisions."* or *"Pay Amaka $3."*
-- *"Send Kofi 20 USDC on Base."* (stablecoin payout to another chain, funded from your sats)
+- *"Send Kofi 20 USD₮ on Tron."* (from your Tron USD₮ balance — no TRX needed)
+- *"Send Kofi 20 USD₮ on Plasma."* (from your EVM USD₮ balance, one address across 21 chains)
+- *"Send Kofi 20 USDC on Base."* (stablecoin payout converted from your sats)
 - *"Show me the receipt."* (with the Lightning preimage as proof of payment)
 - *"Do I have any on-chain deposits waiting?"*
 
@@ -99,13 +117,17 @@ Claude (web, desktop, iOS, Android)
 Bitdrum server  ── bitdrum.xyz ─────────────────────────────────────────┐
    │  per-user wallet · policy engine (limits, payees) · quotes ·        │
    │  receipts · audit log (SQLite)                                      │
-   ▼                                                                     │
-Breez SDK – Spark ──▶ Lightning · Spark (sats, USDB) · Bitcoin on-chain · cross-chain payouts
+   ├──▶ Breez SDK – Spark ──▶ Lightning · Spark (sats, USDB) · on-chain  │
+   └──▶ Tether WDK ─────────▶ USD₮ on Tron (GasFree) · 21 EVM chains     │
                                                                          │
 Passkey page on bitdrum.xyz ◀── you approve with Face ID ────────────────┘
 ```
 
-**Keys.** Your wallet's seed is derived from your passkey (Breez passkey login, WebAuthn PRF) every time the wallet unlocks. A second signed passkey check verifies its payment approval authority; that authority stays in memory for the session. The seed is never written to disk. The passkey is bound to `bitdrum.xyz`.
+**Keys.** Your wallet's seed is derived from your passkey (WebAuthn PRF) every time the wallet unlocks, and is never written to disk. The approval authority is a second PRF output, held in memory for the session. The passkey is bound to `bitdrum.xyz`.
+
+On the Breez backend this uses Breez's passkey login, which needs two ceremonies. The WDK backend uses Bitdrum's own signer instead: a plain WebAuthn registration, then **one** assertion that evaluates two PRF salts — the approval salt, and `bitdrum/passkey-wallet/v1`, whose 32 bytes are used directly as BIP39 entropy. The wallet is therefore 24 standard words that any BIP39 wallet can restore, WDK included, while nothing is stored and there is nothing to write down. One prompt instead of two, and the wallet key and the approval proof come from the same signed ceremony.
+
+**USD₮ on Tether's WDK.** Your USD₮ balances are opened from that same passkey-derived seed. `@tetherto/wdk-wallet-evm` holds USD₮ at one address (`m/44'/60'/0'/0/0`) across 21 EVM chains, Plasma and Stable included, and on Celo can pay the network fee in USD₮ itself through CIP-64. `@tetherto/wdk-wallet-tron-gasfree` sends TRC-20 USD₮ from a GasFree address without you ever holding TRX, taking its fee in USD₮; sends are journaled on disk before submission, because a GasFree authorization carries a nonce and a five-minute deadline and a blind retry would be a second payment. Tron settlement is confirmed through Tether's WDK Indexer.
 
 **Approvals.** By default, you approve each payment on the Bitdrum page with your passkey, after checking its amount, payee, address and network fee, each in its own labelled row. Hosted payments covered by automatic-payment settings you previously approved can go out without another prompt, including from a newly connected app. Text your agent writes (a memo, a payee's name) can only fill a value: it must be one line, with no control or invisible characters, so it can't pose as another row. Each approval is a WebAuthn assertion: your authenticator signs a challenge that covers exactly the prompt you see, and the server checks that signature against your passkey's public key and the approval key only your authenticator can produce. An agent that read a malicious web page can't approve for you, even if it sees the link, and an old approval can't be replayed for a new payment. Raising limits, switching between sats and Bitcoin USD, and claiming on-chain deposits need the same approval.
 
@@ -125,25 +147,29 @@ Passkey page on bitdrum.xyz ◀── you approve with Face ID ─────�
 |---|---|
 | `get_started` | Tutorial: wallet summary in sats and Bitcoin USD, the best next step, and the menu of things to ask |
 | `wallet_status` | Network, key type, lock state; starts a passkey unlock if needed |
-| `get_balance` | Sats, Bitcoin USD (USDB) balance, BTC/USD rate and the total in both units |
+| `get_balance` | Sats, Bitcoin USD (USDB) balance, BTC/USD rate and the total in both units, plus any Tron and EVM USD₮ balances |
 | `fund_wallet` | Lightning invoice (in sats or dollars), Bitcoin address or Spark address to top up |
 | `set_bitcoin_usd` | Hold the balance in Bitcoin USD (USDB) or back in sats; needs approval |
 | `list_deposits` / `claim_deposit` | On-chain deposits waiting to be claimed (e.g. when fees were high), and claiming one; needs approval |
 | `add_payee` / `list_payees` / `remove_payee` | Payee book: Lightning address, LNURL, Spark address, or stablecoin address + chain + asset. While auto-approve is on, saving a payee needs approval |
 | `list_payout_routes` | Chains and assets a stablecoin address can be paid on |
-| `quote_payment` | Amount in sats or USD, converted at the live rate; fees, payout estimate and limit check. Moves no money |
+| `quote_payment` | Amount in sats or USD, converted at the live rate; fees, payout estimate and limit check. `pay_from` picks the source balance (`sats`, `tron_usdt`, `evm_usdt`). Moves no money |
 | `pay` | Start a payment; the human approves it |
 | `payment_status` / `get_receipt` / `list_payments` | Status, receipt (sats, USD, fee, preimage or destination-chain tx), history |
 | `get_limits` / `set_limits` | Spending policy |
-| `confirm_payment` / `confirm_action` | Code approval mode only (clients without a passkey page) |
+| `confirm_payment` / `confirm_action` / `confirm_limits` | Code approval mode only (clients without a passkey page) |
 
 ## Fees
 
+**Paying from one of your own USD₮ balances carries no Bitdrum fee.** The 0.5% below applies to one route only: a stablecoin payout converted from your sats.
+
 - **Lightning, Spark and Bitcoin USD payments:** network fees only, shown in every quote (usually a few sats).
 - **Switching between sats and Bitcoin USD:** Breez's conversion fee and slippage (default limit 0.1%).
-- **Cross-chain stablecoin payouts** (USDC/USDT to other chains): the provider's fee plus a **0.5% Bitdrum fee**, shown as the service fee in every quote and receipt.
+- **USD₮ from your Tron balance** (`pay_from: "tron_usdt"`): the GasFree fee, in USD₮. No Bitdrum fee. The first payment from a new GasFree address also pays a one-time activation fee.
+- **USD₮ from your EVM balance** (`pay_from: "evm_usdt"`): the chain's gas. No Bitdrum fee. On Celo, `pay_fee_in` chooses whether gas comes out of USD₮ (CIP-64) or CELO.
+- **Stablecoin payouts funded from your sats** (`pay_from: "sats"`): the provider's fee plus a **0.5% Bitdrum fee**, shown as the service fee in every quote and receipt.
 
-The Bitdrum fee is charged by Breez under the partner program, not by this code. To set it, sign in to the Breez partner portal with the account that owns your `BREEZ_API_KEY`, set **Fee Percentage** (0.01–10%), and choose a **Payout Destination** (USDC on Solana or USDB on Spark). `BITDRUM_PARTNER_FEE_PCT` only labels the fee in quotes, so keep it equal to the portal value.
+That 0.5% is charged by Breez under the partner program, not by this code. To set it, sign in to the Breez partner portal with the account that owns your `BREEZ_API_KEY`, set **Fee Percentage** (0.01–10%), and choose a **Payout Destination** (USDC on Solana or USDB on Spark). `BITDRUM_PARTNER_FEE_PCT` only labels the fee in quotes, so keep it equal to the portal value.
 
 ## Self-hosting
 
@@ -208,9 +234,13 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `BITDRUM_KEYS` | `passkey` | `mnemonic`: encrypted 12-word seed (AES-256-GCM, scrypt), unlocked with a passphrase you type in your browser |
 | `BITDRUM_PASSPHRASE` | — | Scripted `setup --mnemonic` only. The server refuses it: it would sit where your agent can read it |
 | `BITDRUM_APPROVAL` | `auto` | `auto` = passkey, else a code. Or force `passkey` or `code`. `elicit` uses your MCP client's own approval dialog: the client itself could approve, so not for real money. Hosted mode only allows passkeys |
-| `BITDRUM_PARTNER_FEE_PCT` | `0.5` | Label for the cross-chain fee (see Fees) |
+| `BITDRUM_PARTNER_FEE_PCT` | `0.5` | Label for the sats-funded payout fee (see Fees) |
+| `BITDRUM_EVM_CHAINS` | — | Turns on the EVM USD₮ balance: `all`, or a list like `ethereum,plasma,stable` |
+| `GASFREE_API_KEY` / `GASFREE_API_SECRET` | — | Turn on the Tron USD₮ balance; set both or neither. On regtest, `TESTNET_`-prefixed (Tron Nile) |
+| `TRONGRID_API_KEY` | — | Optional TronGrid key for Tron reads |
+| `WDK_API_KEY` | — | Optional key for Tether's WDK Indexer, used to confirm Tron USD₮ settlement |
 | `BITDRUM_NTFY_TOPIC` | — | Send confirmation codes to `ntfy.sh/<topic>`. Topics are public, so at least 20 random characters |
-| `BITDRUM_WALLET` | `breez` | `fake` for an offline demo |
+| `BITDRUM_WALLET` | `breez` | `wdk` for the experimental Tether WDK Spark backend; `fake` for an offline demo |
 
 A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a "did you mean" message instead of silently using defaults. `.env` in the repo root or `src/` is loaded automatically; `LIGHTPAY_*` names from before the rename still work.
 
@@ -248,7 +278,7 @@ npm run dev -- setup   # run from source with tsx
 
 ## Dependencies
 
-[Breez SDK – Spark](https://github.com/breez/spark-sdk), [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk), [zod](https://zod.dev), [better-sqlite3](https://github.com/WiseLibs/better-sqlite3), [@scure/bip39](https://github.com/paulmillr/scure-bip39).
+[Breez SDK – Spark](https://github.com/breez/spark-sdk), [Tether WDK](https://github.com/tetherto/wdk) (`@tetherto/wdk-wallet-evm`, `@tetherto/wdk-wallet-tron-gasfree`, and optionally `@tetherto/wdk-wallet-spark`), [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk), [ethers](https://github.com/ethers-io/ethers.js), [@noble/curves](https://github.com/paulmillr/noble-curves), [zod](https://zod.dev), [better-sqlite3](https://github.com/WiseLibs/better-sqlite3), [@scure/bip39](https://github.com/paulmillr/scure-bip39), [undici](https://github.com/nodejs/undici).
 
 ## License
 
