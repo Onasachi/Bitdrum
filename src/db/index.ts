@@ -76,6 +76,36 @@ export interface PaymentRow {
   sent_at: number | null;
 }
 
+export type SwapStatus = "quoted" | "awaiting_approval" | "approving" | "swapping" | "completed" | "failed" | "expired";
+
+/** A swap inside this wallet. Token amounts are base units as decimal strings: they don't fit a double. */
+export interface SwapRow {
+  id: string;
+  chain: string;
+  sell_symbol: string;
+  buy_symbol: string;
+  sell_units: string;
+  quoted_buy_units: string;
+  min_buy_units: string;
+  textile_fee_units: string;
+  /** 18-decimal units of `fee_asset`. */
+  max_fee: string;
+  fee_asset: string;
+  fee_in: string;
+  status: SwapStatus;
+  approval: string | null;
+  rfq_id: string | null;
+  approve_tx: string | null;
+  swap_tx: string | null;
+  sold_units: string | null;
+  bought_units: string | null;
+  fee_paid: string | null;
+  error: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+}
+
 export interface LimitsRow {
   per_tx_sats: number;
   daily_sats: number;
@@ -162,6 +192,32 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   costly        INTEGER NOT NULL CHECK (costly IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS tool_calls_created_at ON tool_calls(created_at_ms);
+CREATE TABLE IF NOT EXISTS swaps (
+  id                TEXT PRIMARY KEY,
+  chain             TEXT NOT NULL,
+  sell_symbol       TEXT NOT NULL,
+  buy_symbol        TEXT NOT NULL,
+  sell_units        TEXT NOT NULL,
+  quoted_buy_units  TEXT NOT NULL,
+  min_buy_units     TEXT NOT NULL,
+  textile_fee_units TEXT NOT NULL,
+  max_fee           TEXT NOT NULL,
+  fee_asset         TEXT NOT NULL,
+  fee_in            TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  approval          TEXT,
+  rfq_id            TEXT,
+  approve_tx        TEXT,
+  swap_tx           TEXT,
+  sold_units        TEXT,
+  bought_units      TEXT,
+  fee_paid          TEXT,
+  error             TEXT,
+  created_at        INTEGER NOT NULL,
+  expires_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS swaps_status ON swaps(status);
 `;
 
 export const now = (): number => Math.floor(Date.now() / 1000);
@@ -224,6 +280,7 @@ export class Store {
   prune(): void {
     this.db.prepare("DELETE FROM quotes WHERE status != 'used' AND created_at < ? AND id NOT IN (SELECT quote_id FROM payments)").run(now() - 7 * 86_400);
     this.db.prepare("DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?").run(AUDIT_ROWS);
+    this.db.prepare("DELETE FROM swaps WHERE status IN ('quoted', 'expired') AND created_at < ?").run(now() - 7 * 86_400);
   }
 
   close(): void {
@@ -264,6 +321,38 @@ export class Store {
   deletePayee(id: string): boolean {
     this.db.prepare("UPDATE quotes SET payee_id = NULL WHERE payee_id = ?").run(id);
     return this.db.prepare("DELETE FROM payees WHERE id = ?").run(id).changes > 0;
+  }
+
+  // swaps
+
+  insertSwap(s: SwapRow): void {
+    const keys = Object.keys(s);
+    this.db.prepare(`INSERT INTO swaps (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(s);
+  }
+
+  getSwap(id: string): SwapRow | undefined {
+    return this.db.prepare("SELECT * FROM swaps WHERE id = ?").get(id) as SwapRow | undefined;
+  }
+
+  /** Atomically moves a swap between statuses. False if it wasn't in `from`, so two calls can't both run it. */
+  transitionSwap(id: string, from: SwapStatus, to: SwapStatus): boolean {
+    return this.db.prepare("UPDATE swaps SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+  }
+
+  updateSwap(id: string, fields: Partial<Omit<SwapRow, "id" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at"].join(", ");
+    this.db.prepare(`UPDATE swaps SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  listSwaps(limit: number): SwapRow[] {
+    return this.db.prepare("SELECT * FROM swaps WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as SwapRow[];
+  }
+
+  /** Swaps that were running when their outcome was last recorded. */
+  unsettledSwaps(): SwapRow[] {
+    return this.db.prepare("SELECT * FROM swaps WHERE status IN ('awaiting_approval', 'approving', 'swapping')").all() as SwapRow[];
   }
 
   // quotes

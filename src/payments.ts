@@ -1,14 +1,15 @@
 import crypto from "node:crypto";
 import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
 import type { ApprovalMode } from "./config.js";
-import { LIMIT_CAPS, now, type Currency, type LimitsRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store } from "./db/index.js";
+import { LIMIT_CAPS, now, type Currency, type LimitsRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import type { Prompt, PromptRow } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
-import { fmtSats, fmtUsd, satsToUsd, usdToSats } from "./units.js";
+import { fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
+import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
-import type { Balance, FeeChoice, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { Balance, FeeChoice, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapPlan, SwapQuoteInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -23,6 +24,10 @@ const APPROVAL_WINDOW_SECS = 600;
 const RECONCILE_AFTER_SECS = 600;
 /** Allowed drop in a cross-chain payout estimate between quote and send. */
 const PAYOUT_TOLERANCE = 0.01;
+/** A swap quote is an indicative price: it has to be started soon. The firm price is checked against its floor. */
+const SWAP_QUOTE_SECS = 120;
+/** A swap still marked as running this long after its last step, with no transaction, was interrupted. */
+const SWAP_STALE_SECS = 120;
 
 export type ElicitResult = "accept" | "decline" | "unsupported";
 
@@ -101,6 +106,8 @@ export class PaymentService {
    * can't redirect an approved payment (audit H6).
    */
   private shown = new Map<string, string>();
+  /** Swaps this process is running right now. */
+  private activeSwaps = new Set<string>();
 
   constructor(private readonly deps: ServiceDeps) {}
 
@@ -126,6 +133,12 @@ export class PaymentService {
     });
     // Sends interrupted before this wallet opened (a crash, a restart) settle from the wallet's own records.
     void this.reconcile(wallet).catch((err) => this.deps.log?.(`reconciling payments: ${errorMessage(err)}`));
+    if (wallet.swaps) {
+      const swaps = wallet.swaps;
+      void this.operation(async () => {
+        for (const row of this.deps.store.unsettledSwaps()) await this.reconcileSwap(row, swaps);
+      }).catch((err) => this.deps.log?.(`reconciling swaps: ${errorMessage(err)}`));
+    }
   }
 
   /**
@@ -534,6 +547,139 @@ export class PaymentService {
         },
       );
     });
+  }
+
+  // ---- swaps ----
+
+  /** Prices a swap between two tokens in this wallet. Moves nothing. */
+  async quoteSwap(input: SwapQuoteInput) {
+    return this.operation(async () => {
+      const swaps = (await this.deps.wallet()).swaps;
+      if (!swaps) throw new UserError("Swaps aren't enabled on this wallet.");
+      const q = await swaps.quote(input);
+      const at = now();
+      const row: SwapRow = {
+        id: `sw_${shortId()}`,
+        chain: q.chain,
+        sell_symbol: q.sell,
+        buy_symbol: q.buy,
+        sell_units: q.sellUnits.toString(),
+        quoted_buy_units: q.buyUnits.toString(),
+        min_buy_units: q.minBuyUnits.toString(),
+        textile_fee_units: q.textileFeeUnits.toString(),
+        max_fee: q.maxFee.toString(),
+        fee_asset: q.feeAsset,
+        fee_in: q.feeIn,
+        status: "quoted",
+        approval: null,
+        rfq_id: null,
+        approve_tx: null,
+        swap_tx: null,
+        sold_units: null,
+        bought_units: null,
+        fee_paid: null,
+        error: null,
+        created_at: at,
+        expires_at: at + SWAP_QUOTE_SECS,
+        updated_at: at,
+      };
+      this.deps.store.insertSwap(row);
+      return { ...this.swapView(row), needs_human_approval: true, next: "Call swap with this swap_id. The human approves it." };
+    });
+  }
+
+  /** Runs a quoted swap once the human approves. Swaps always ask: no automatic-payment setting covers them. */
+  async swap(id: string, ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      const row = store.getSwap(id);
+      if (!row) throw new UserError(`No swap ${id}. Call quote_swap first.`);
+      if (row.status !== "quoted") return { ...this.swapView(row), note: "This swap was already started." };
+      if (row.expires_at <= now()) {
+        store.transitionSwap(id, "quoted", "expired");
+        throw new UserError("This swap quote expired. Call quote_swap again for a fresh price.");
+      }
+      const swaps = (await this.deps.wallet()).swaps;
+      if (!swaps) throw new UserError("Swaps aren't enabled on this wallet.");
+      if (!store.transitionSwap(id, "quoted", "awaiting_approval")) return { ...this.swapView(store.getSwap(id)!), note: "This swap was already started." };
+      // What runs is this copy, as the human saw it, not whatever the database says later (audit H6).
+      const plan = swapPlan(row);
+      try {
+        return await this.approveThen(ctx, swapPrompt(row), "call swap_status", (approvedBy) => this.runSwap(swaps, row, plan, approvedBy));
+      } catch (err) {
+        if (store.transitionSwap(id, "awaiting_approval", "failed")) store.updateSwap(id, { error: "It wasn't approved, so your tokens didn't move." });
+        throw err;
+      }
+    });
+  }
+
+  private async runSwap(swaps: SwapApi, row: SwapRow, plan: SwapPlan, approvedBy: string) {
+    const { store } = this.deps;
+    if (now() > row.expires_at + APPROVAL_WINDOW_SECS) {
+      store.transitionSwap(row.id, "awaiting_approval", "expired");
+      throw new UserError("This approval came too late for the quoted price. Nothing was swapped. Quote again.");
+    }
+    if (!store.transitionSwap(row.id, "awaiting_approval", "approving")) throw new UserError("This swap was already started.");
+    store.updateSwap(row.id, { approval: approvedBy });
+    this.activeSwaps.add(row.id);
+    try {
+      store.updateSwap(row.id, await swaps.execute(row.id, plan, (p) => store.updateSwap(row.id, p)));
+    } catch (err) {
+      // If the swap transaction exists its outcome is on-chain, whatever went wrong around it.
+      const onChain = await swaps.settle(row.id, plan).catch(() => undefined);
+      if (!(err instanceof UserError)) this.deps.log?.(`swap ${row.id}: ${errorMessage(err)}`);
+      store.updateSwap(row.id, onChain ?? { status: "failed", error: err instanceof UserError ? err.message : "The swap stopped before it went out, so your tokens didn't move." });
+    } finally {
+      this.activeSwaps.delete(row.id);
+    }
+    return this.swapView(store.getSwap(row.id)!);
+  }
+
+  /** One swap's status, or the most recent ones. */
+  async swapStatus(id?: string) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      if (!id) return { swaps: store.listSwaps(20).map((r) => this.swapView(r)) };
+      const row = store.getSwap(id);
+      if (!row) throw new UserError(`No swap ${id}.`);
+      const swaps = ["awaiting_approval", "approving", "swapping"].includes(row.status) ? (await this.deps.wallet()).swaps : undefined;
+      if (swaps) await this.reconcileSwap(row, swaps);
+      return this.swapView(store.getSwap(id)!);
+    });
+  }
+
+  private async reconcileSwap(row: SwapRow, swaps: SwapApi): Promise<void> {
+    const { store } = this.deps;
+    if (this.activeSwaps.has(row.id)) return;
+    if (row.status === "awaiting_approval") {
+      if (row.expires_at + APPROVAL_WINDOW_SECS < now()) store.transitionSwap(row.id, "awaiting_approval", "expired");
+      return;
+    }
+    const onChain = await swaps.settle(row.id, swapPlan(row));
+    if (onChain) store.updateSwap(row.id, onChain);
+    else if (row.updated_at < now() - SWAP_STALE_SECS) store.updateSwap(row.id, { status: "failed", error: "It was interrupted before the swap went out, so your tokens didn't move." });
+  }
+
+  private swapView(r: SwapRow) {
+    const venue = SWAP_VENUES[r.chain]!;
+    const sell = swapToken(venue, r.sell_symbol)!;
+    const buy = swapToken(venue, r.buy_symbol)!;
+    return {
+      swap_id: r.id,
+      status: r.status,
+      chain: r.chain,
+      you_sell: `${fmtToken(BigInt(r.sell_units), sell.decimals)} ${sell.symbol}`,
+      you_get_about: `${fmtToken(BigInt(r.quoted_buy_units), buy.decimals)} ${buy.symbol}`,
+      you_get_at_least: `${fmtToken(BigInt(r.min_buy_units), buy.decimals)} ${buy.symbol}`,
+      textile_fee_included: `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}`,
+      network_fee_at_most: `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${r.fee_asset}`,
+      ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
+      ...(r.bought_units !== null ? { received: `${fmtToken(BigInt(r.bought_units), buy.decimals)} ${buy.symbol}` } : {}),
+      ...(r.sold_units !== null ? { spent: `${fmtToken(BigInt(r.sold_units), sell.decimals)} ${sell.symbol}` } : {}),
+      ...(r.fee_paid !== null ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${r.fee_asset}` } : {}),
+      ...(r.swap_tx ? { tx_hash: r.swap_tx } : {}),
+      ...(r.error ? { error: r.error } : {}),
+    };
   }
 
   // ---- quotes & payments ----
@@ -1367,6 +1513,40 @@ function ownSource(q: QuoteRow): OwnSource | undefined {
   return ownSourceOf(q.payout_provider);
 }
 
+/** A swap's approved limits, from its record. */
+function swapPlan(r: SwapRow): SwapPlan {
+  return {
+    chain: r.chain,
+    sell: r.sell_symbol,
+    buy: r.buy_symbol,
+    sellUnits: BigInt(r.sell_units),
+    minBuyUnits: BigInt(r.min_buy_units),
+    maxFee: BigInt(r.max_fee),
+    feeIn: r.fee_in === "usdt" ? "usdt" : "native",
+  };
+}
+
+/** Every value here is computed by Bitdrum. */
+function swapPrompt(r: SwapRow): Prompt {
+  const venue = SWAP_VENUES[r.chain]!;
+  const sell = swapToken(venue, r.sell_symbol)!;
+  const buy = swapToken(venue, r.buy_symbol)!;
+  return {
+    title: "Swap in your wallet?",
+    rows: [
+      { label: "You swap", value: `${fmtToken(BigInt(r.sell_units), sell.decimals)} ${sell.symbol}` },
+      { label: "You get", value: `at least ${fmtToken(BigInt(r.min_buy_units), buy.decimals)} ${buy.symbol}` },
+      { label: "Expected", value: `about ${fmtToken(BigInt(r.quoted_buy_units), buy.decimals)} ${buy.symbol}` },
+      { label: "Network", value: chainName(r.chain) },
+      { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${r.fee_asset}, paid from this wallet` },
+      { label: "Textile fee", value: `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}, included` },
+    ],
+    detail: ["The result stays in this wallet. If the price falls below the minimum, nothing is swapped."],
+    action: "Approve with passkey",
+    tone: "pay",
+  };
+}
+
 const chainName = (id: string | null) => (id ? (EVM_CHAINS[id]?.name ?? id) : "the chain");
 
 /** A gas-coin amount in plain decimals (no exponent), to 3 significant digits. */
@@ -1375,7 +1555,7 @@ const fmtGas = (n: number | null) =>
 
 function evmBalanceView(b: Balance["evmUsdt"]) {
   if (!b) return null;
-  const held = b.chains.filter((c) => (c.usdt ?? 0) > 0 || (c.gas ?? 0) > 0);
+  const held = b.chains.filter((c) => (c.usdt ?? 0) > 0 || (c.gas ?? 0) > 0 || c.tokens?.some((t) => (t.amount ?? 0) > 0));
   const total = b.chains.reduce((s, c) => s + (c.usdt ?? 0), 0);
   return {
     address: b.address,
@@ -1383,7 +1563,7 @@ function evmBalanceView(b: Balance["evmUsdt"]) {
     chains: held.map((c) => {
       // A bridged contract spends the gas coin its network's own row reports.
       const gas = c.variantOf ? (b.chains.find((x) => x.chain === c.variantOf)?.gas ?? null) : c.gas;
-      return { chain: c.chain, usdt: c.usdt, gas: c.gasFromUsdt ? `paid from ${c.gasAsset}` : gas, gas_coin: c.gasAsset, ...(c.gasOrUsdt ? { fee_also_payable_in: "USDT" } : {}), ...(c.variantOf ? { kind: "bridged USDT" } : {}) };
+      return { chain: c.chain, usdt: c.usdt, gas: c.gasFromUsdt ? `paid from ${c.gasAsset}` : gas, gas_coin: c.gasAsset, ...(c.gasOrUsdt ? { fee_also_payable_in: "USDT" } : {}), ...(c.variantOf ? { kind: "bridged USDT" } : {}), ...(c.tokens?.some((t) => (t.amount ?? 0) > 0) ? { other_tokens: Object.fromEntries(c.tokens.filter((t) => (t.amount ?? 0) > 0).map((t) => [t.symbol, t.amount])) } : {}) };
     }),
     unreachable: b.chains.filter((c) => c.usdt === null).map((c) => c.chain),
     note: 'One address on every chain, each chain with its own balance. Chains not listed hold nothing, except any under unreachable, which didn\'t answer. Pay with pay_from "evm_usdt" and the chain. A chain ending in -bridged is that network\'s older USDT contract: pay from it under that name.',

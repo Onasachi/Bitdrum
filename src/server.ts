@@ -16,7 +16,7 @@ const SAFETY = "Only the human can approve payments; never invent, guess or rela
 
 /** Tools that reach the network, create invoices or prompt the human: limited per wallet (audit M9). */
 const COSTLY = new Set(["quote_payment", "pay", "fund_wallet", "set_limits", "add_payee", "list_payout_routes", "claim_deposit", "set_bitcoin_usd", "wallet_status", "get_started",
-  "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits"]);
+  "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits", "quote_swap", "swap", "swap_status"]);
 const CALLS_PER_MINUTE = 120;
 const COSTLY_PER_MINUTE = 30;
 
@@ -115,7 +115,7 @@ export function createServer(rt: Runtime): McpServer {
     "get_started",
     "Tutorial and menu: the user's wallet summary, the best next step, and what they can ask (check balance, Lightning invoice, pay someone, Bitcoin USD, receipts, limits). Call it when the user is new or asks for help, a menu or what Bitdrum can do.",
     {},
-    () => buildGuide(s, recoveryUrl()),
+    () => buildGuide(s, recoveryUrl(), Boolean(rt.config.textile)),
     { readOnlyHint: true },
   );
 
@@ -209,6 +209,35 @@ export function createServer(rt: Runtime): McpServer {
 
   const chain = z.string().optional().describe("Stablecoin addresses only: destination chain, e.g. base, ethereum, arbitrum, polygon, plasma, solana, tron");
   const asset = z.string().optional().describe("Stablecoin addresses only: USDC or USDT");
+
+  if (rt.config.textile) {
+    tool(
+      "quote_swap",
+      "Price a swap between USDT and cNGN (a Naira stablecoin) inside this wallet, on BNB Smart Chain (bsc) or Celo. Moves nothing. Returns a swap_id to start with `swap`.",
+      {
+        chain: z.enum(["bsc", "celo"]).describe("Network the tokens are on"),
+        sell: z.enum(["USDT", "cNGN"]).describe("Token to swap from"),
+        buy: z.enum(["USDT", "cNGN"]).describe("Token to get"),
+        amount: z.number().positive().describe("How much of the `sell` token to swap"),
+      },
+      (a) => s.quoteSwap(a),
+      { readOnlyHint: true },
+    );
+    tool(
+      "swap",
+      `Start a quoted swap. The human always approves it, seeing the amount, the minimum they get and the fees. ${SAFETY}`,
+      { swap_id: z.string().describe("From quote_swap") },
+      (a) => s.swap(a.swap_id, ctx()),
+      { destructiveHint: true },
+    );
+    tool(
+      "swap_status",
+      "Where a swap stands, with what was received and its transaction. Without swap_id, lists recent swaps.",
+      { swap_id: z.string().optional() },
+      (a) => s.swapStatus(a.swap_id),
+      { readOnlyHint: true },
+    );
+  }
 
   tool(
     "list_deposits",
