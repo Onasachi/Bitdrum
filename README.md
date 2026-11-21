@@ -56,6 +56,12 @@ Bitdrum can also hold USD₮ itself, through [Tether's Wallet Development Kit](h
 
 Both are off until you configure them (see [Configuration](#configuration)). Your passkey derives the key for these wallets exactly as it does for the Lightning wallet, so the same recovery phrase restores them (see [Back up your wallet](#back-up-your-wallet)).
 
+### Swaps, through Textile
+
+With a [Textile](https://fx-docs.textilecredit.com/) API key, Bitdrum can swap between USD₮ and cNGN (a Naira stablecoin) inside your wallet, on BNB Smart Chain and Celo. You approve the amount and the least you'll receive with Face ID, every time. The price comes from Textile's market makers and settles in one on-chain transaction, so a swap either happens in full or not at all.
+
+Textile sends back the transaction to sign, and Bitdrum doesn't take its word for it: it checks that the transaction calls Textile's known contract, spends no more than you approved and pays you at least your minimum, then simulates it before signing. It also compares Textile's price with independent market prices and refuses one more than 2% worse. Swaps are off until you set `TEXTILE_LIVE_API`.
+
 ## What you can ask Claude
 
 - *"What's my Bitdrum balance?"* (in sats and Bitcoin USD)
@@ -65,6 +71,7 @@ Both are off until you configure them (see [Configuration](#configuration)). You
 - *"Send Kofi 20 USD₮ on Tron."* (from your Tron USD₮ balance — no TRX needed)
 - *"Send Kofi 20 USD₮ on Plasma."* (from your EVM USD₮ balance, one address across 21 chains)
 - *"Send Kofi 20 USDC on Base."* (stablecoin payout converted from your sats)
+- *"Swap 20 USDT to cNGN on BNB Chain."* (when swaps are enabled)
 - *"Show me the receipt."* (with the Lightning preimage as proof of payment)
 - *"Do I have any on-chain deposits waiting?"*
 
@@ -155,6 +162,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 | `list_payout_routes` | Chains and assets a stablecoin address can be paid on |
 | `quote_payment` | Amount in sats or USD, converted at the live rate; fees, payout estimate and limit check. `pay_from` picks the source balance (`sats`, `tron_usdt`, `evm_usdt`). Moves no money |
 | `pay` | Start a payment; the human approves it |
+| `quote_swap` / `swap` / `swap_status` | Swap USDT and cNGN inside the wallet, when enabled. The human approves every swap |
 | `payment_status` / `get_receipt` / `list_payments` | Status, receipt (sats, USD, fee, preimage or destination-chain tx), history |
 | `get_limits` / `set_limits` | Spending policy |
 | `confirm_payment` / `confirm_action` / `confirm_limits` | Code approval mode only (clients without a passkey page) |
@@ -167,6 +175,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 - **Switching between sats and Bitcoin USD:** Breez's conversion fee and slippage (default limit 0.1%).
 - **USD₮ from your Tron balance** (`pay_from: "tron_usdt"`): the GasFree fee, in USD₮. No Bitdrum fee. The first payment from a new GasFree address also pays a one-time activation fee.
 - **USD₮ from your EVM balance** (`pay_from: "evm_usdt"`): the chain's gas. No Bitdrum fee. On Celo, `pay_fee_in` chooses whether gas comes out of USD₮ (CIP-64) or CELO.
+- **Swaps:** Textile's fee (0.02% on BNB Smart Chain and Celo), already inside the quoted price, plus the chain's gas. No Bitdrum fee.
 - **Stablecoin payouts funded from your sats** (`pay_from: "sats"`): the provider's fee plus a **0.5% Bitdrum fee**, shown as the service fee in every quote and receipt.
 
 That 0.5% is charged by Breez under the partner program, not by this code. To set it, sign in to the Breez partner portal with the account that owns your `BREEZ_API_KEY`, set **Fee Percentage** (0.01–10%), and choose a **Payout Destination** (USDC on Solana or USDB on Spark). `BITDRUM_PARTNER_FEE_PCT` only labels the fee in quotes, so keep it equal to the portal value.
@@ -237,6 +246,7 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `BITDRUM_PARTNER_FEE_PCT` | `0.5` | Label for the sats-funded payout fee (see Fees) |
 | `BITDRUM_EVM_CHAINS` | — | Turns on the EVM USD₮ balance: `all`, or a list like `ethereum,plasma,stable`. Mainnet only. A value it doesn't recognize stops the server at startup |
 | `EVM_RPC_<CHAIN>` | a public RPC | Your own RPC URL for one chain, e.g. `EVM_RPC_ARBITRUM` |
+| `TEXTILE_LIVE_API` | — | Turns on swaps between USDT and cNGN. Needs mainnet and `BITDRUM_EVM_CHAINS` to include `bsc` or `celo` |
 | `GASFREE_API_KEY` / `GASFREE_API_SECRET` | — | Turn on the Tron USD₮ balance; set both or neither. On regtest, `TESTNET_`-prefixed (Tron Nile) |
 | `TRONGRID_API_KEY` | — | Optional TronGrid key for Tron reads |
 | `WDK_API_KEY` | — | Optional key for Tether's WDK Indexer, used to confirm Tron USD₮ settlement |

@@ -4,6 +4,15 @@ Bitdrum treats the AI agent as untrusted: it may be prompt-injected, run command
 
 Report a vulnerability privately to the maintainers through Bitbucket rather than in a public issue.
 
+## Swaps (21 November 2026)
+
+Textile's API is treated as untrusted, because it supplies both the price and the transaction the wallet signs. Swaps stay off until `TEXTILE_LIVE_API` is set. A security review ran the real contracts on local forks of BNB Smart Chain and Celo and found nine issues. All nine are fixed, and the attacks were replayed against the fix.
+
+- **Price.** Textile's quote is compared with CoinGecko and DefiLlama. With no independent price there is no swap. A quote more than 2% below the market, or an approved minimum more than 3% below it, is refused, and the human sees the market rate on the approval screen.
+- **Transaction.** Before signing, Bitdrum decodes every order. It must use the pinned reactor and validator, be reserved for this wallet, come from a plain-wallet maker, and stay within the approved amounts once the on-chain fee, read from the pinned fee contract, is counted.
+- **Outside text.** Nothing written by Textile or by a contract reaches the agent. Revert reasons go to the server log only, and replies are capped at 256 KB.
+- **Lost receipts.** A missing receipt never proves a transaction failed, because a lagging node looks the same. A USDT payment waits a full day before counting as failed. A swap counts as failed only when a block well past its order's deadline shows the order's one-time Permit2 nonce still unused.
+
 ## Sign-in links (21 November 2026)
 
 A sign-in page used to work for anyone holding its link. An attacker could pass the consent screen, including its unknown-app warning, and send a victim only the link; one passkey tap then sent an authorization code to the attacker's app. A sign-in or sign-up is now bound to the browser that started it with a private `HttpOnly` cookie. Any other browser is refused the page and its API until the flow ends. Approval and unlock links stay unbound, because an agent relays those to the human's device, and each is checked against the passkey.
@@ -102,6 +111,7 @@ Older cross-chain rows whose actual source principal was not saved temporarily r
 
 ## Known limits
 
+- **Swaps haven't run with real money yet.** The checks ran on local chain forks and in tests. Paying Celo gas in USDT during a swap has only run against a simulated chain. The price check relies on public price feeds, so if both were wrong in the same direction, a bad price could still pass within the 3% limit.
 - **The link is known to the agent.** Claude relays the passkey page link, so a client holding it can still see a prompt, or claim and decline it. That only blocks a payment, which an agent can always do by not passing the link on; it can't approve, unlock a different wallet, or answer a prompt the human's page holds.
 - **Stdio mode shares the machine with the agent** (C2, H6). As a stdio server, nothing Bitdrum stores can move money: auto-approve is off and every payment needs the passkey or the typed passphrase. But an agent that can read files can read the encrypted seed file (a mnemonic wallet is only as strong as its passphrase), and one that can write files can edit limits or swap in a wallet of its own. `scripts/install-service.sh` removes all of this by running Bitdrum as its own OS user (macOS launchd, Linux systemd), on localhost only, from a root-owned copy of the code and Node; it refuses folders anyone but root can write. Root on the machine can still do anything.
 - **Older passkeys.** Approvals and sign-ins require a verified public key. ES256 migration first proves the committed wallet seed on the same pinned page. Unsupported legacy keys require trusted recovery; the server never falls back to PRF-only approval.
