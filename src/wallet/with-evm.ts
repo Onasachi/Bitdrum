@@ -13,6 +13,7 @@ import type {
   PayoutTarget,
   PreparedSend,
   SentPayment,
+  SwapApi,
   WalletPaymentUpdate,
   WalletProvider,
 } from "./types.js";
@@ -40,6 +41,7 @@ export class WithEvmUsdt implements WalletProvider {
     private readonly base: WalletProvider,
     readonly evm: EvmUsdt,
     private readonly prices?: GasUsdPrices,
+    readonly swaps?: SwapApi,
   ) {
     this.name = `${base.name}+evm-usdt`;
   }

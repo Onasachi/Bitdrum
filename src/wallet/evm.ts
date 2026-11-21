@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { mnemonicToSeedSync } from "@scure/bip39";
-import { Interface, Transaction, formatUnits, getAddress, parseUnits } from "ethers";
+import { Interface, Transaction, formatUnits, getAddress, hexlify, parseUnits } from "ethers";
 import { UserError, errorMessage } from "../errors.js";
 import { CIP64_TYPE, cip64Unsigned, parseCip64, signCip64, type Cip64Tx } from "./celo-tx.js";
 import { EVM_CHAINS, OP_GAS_PRICE_ORACLE, withVariants, type EvmChain } from "./evm-chains.js";
@@ -36,7 +36,11 @@ const BALANCE_CONCURRENCY = 12;
 /** How long a balance read waits for all chains together: get_balance must not wait on the slowest public RPC. */
 const BALANCE_TIMEOUT_MS = 8_000;
 
-const ERC20 = new Interface(["function transfer(address to, uint256 amount) returns (bool)", "function balanceOf(address owner) view returns (uint256)"]);
+const ERC20 = new Interface([
+  "function transfer(address to, uint256 amount) returns (bool)",
+  "function balanceOf(address owner) view returns (uint256)",
+  "function allowance(address owner, address spender) view returns (uint256)",
+]);
 const GAS_ORACLE = new Interface(["function getL1Fee(bytes data) view returns (uint256)"]);
 
 /** A JSON-RPC error answer: the node processed the request and refused it. */
@@ -59,12 +63,15 @@ export interface EvmReceipt {
   effectiveGasPrice: bigint;
   /** L1 data fee charged on top of gas (OP Stack), else 0. */
   l1Fee: bigint;
+  /** The transaction's event logs. */
+  logs?: Array<{ address: string; topics: string[]; data: string }>;
 }
 
 /** The chain calls used here. `jsonRpc` in production; a fake chain in tests. */
 export interface EvmRpc {
   balance(address: string): Promise<bigint>;
   tokenBalance(token: string, address: string): Promise<bigint>;
+  allowance(token: string, owner: string, spender: string): Promise<bigint>;
   nonce(address: string, tag: "latest" | "pending"): Promise<number>;
   /** With `feeCurrency`, includes the gas that currency's fee handling costs. */
   estimateGas(tx: { from: string; to: string; data: string; feeCurrency?: string }): Promise<bigint>;
@@ -100,6 +107,7 @@ export function jsonRpc(url: string, timeoutMs = 15_000): EvmRpc {
   return {
     balance: async (address) => big(await call("eth_getBalance", [address, "latest"])),
     tokenBalance: async (token, address) => big(await ethCall(token, ERC20.encodeFunctionData("balanceOf", [address]))),
+    allowance: async (token, owner, spender) => big(await ethCall(token, ERC20.encodeFunctionData("allowance", [owner, spender]))),
     nonce: async (address, tag) => Number(big(await call("eth_getTransactionCount", [address, tag]))),
     estimateGas: async (tx) => big(await call("eth_estimateGas", [{ ...tx, value: "0x0" }])),
     async fees(feeCurrency) {
@@ -122,9 +130,9 @@ export function jsonRpc(url: string, timeoutMs = 15_000): EvmRpc {
     },
     sendRaw: async (raw) => void (await call("eth_sendRawTransaction", [raw])),
     async receipt(hash) {
-      const r = (await call("eth_getTransactionReceipt", [hash])) as { status?: string; gasUsed: string; effectiveGasPrice?: string; l1Fee?: string } | null;
+      const r = (await call("eth_getTransactionReceipt", [hash])) as { status?: string; gasUsed: string; effectiveGasPrice?: string; l1Fee?: string; logs?: EvmReceipt["logs"] } | null;
       if (!r) return null;
-      return { status: Number(big(r.status ?? "0x0")), gasUsed: big(r.gasUsed), effectiveGasPrice: big(r.effectiveGasPrice ?? "0x0"), l1Fee: r.l1Fee ? big(r.l1Fee) : 0n };
+      return { status: Number(big(r.status ?? "0x0")), gasUsed: big(r.gasUsed), effectiveGasPrice: big(r.effectiveGasPrice ?? "0x0"), l1Fee: r.l1Fee ? big(r.l1Fee) : 0n, logs: r.logs };
     },
     async txBlock(hash) {
       const t = (await call("eth_getTransactionByHash", [hash])) as { blockNumber?: string | null } | null;
@@ -171,6 +179,8 @@ export interface EvmQuote {
   feeAsset: string;
   /** Set when gas is charged in USDT through this adapter (Celo). */
   feeCurrency?: string;
+  /** A contract call to sign instead of a USDT transfer. */
+  call?: { to: string; data: string };
 }
 
 interface EvmPrice {
@@ -330,13 +340,16 @@ export interface EvmUsdtOptions {
   rpc: (chain: EvmChain) => EvmRpc;
   dataDir: string;
   now?: () => number;
+  /** Other tokens to read with the balance, by chain name. */
+  tokens?: Readonly<Record<string, ReadonlyArray<{ symbol: string; address: string; decimals: number }>>>;
 }
 
 export class EvmUsdt {
   readonly address: string;
   readonly chains: readonly EvmChain[];
   private readonly signer: EvmSigner;
-  private readonly rpcFor: (chain: EvmChain) => EvmRpc;
+  readonly rpcFor: (chain: EvmChain) => EvmRpc;
+  private readonly tokens: NonNullable<EvmUsdtOptions["tokens"]>;
   private readonly dir: string;
   private readonly now: () => number;
   /** One send at a time: a nonce is read, signed and journaled before the next payment reads one. */
@@ -349,12 +362,13 @@ export class EvmUsdt {
     this.address = getAddress(opts.signer.address);
     this.chains = opts.chains;
     this.rpcFor = opts.rpc;
+    this.tokens = opts.tokens ?? {};
     this.dir = path.join(opts.dataDir, JOURNAL_DIR);
     this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
   }
 
   /** Derives the EVM account from the wallet seed with WDK; touches no network. */
-  static async connect(o: { seed: WalletSeed; chains: readonly string[]; rpc?: Record<string, string>; dataDir: string; log?: (m: string) => void }): Promise<EvmUsdt> {
+  static async connect(o: { seed: WalletSeed; chains: readonly string[]; rpc?: Record<string, string>; dataDir: string; log?: (m: string) => void; tokens?: EvmUsdtOptions["tokens"] }): Promise<EvmUsdt> {
     const chains = withVariants(o.chains).map((id) => {
       const c = EVM_CHAINS[id];
       if (!c) throw new Error(`Unknown EVM chain "${id}".`);
@@ -369,7 +383,7 @@ export class EvmUsdt {
     };
     const networks = chains.filter((c) => !c.variantOf).length;
     o.log?.(`EVM USDT (WDK) ready on ${networks} chain${networks === 1 ? "" : "s"}`);
-    return new EvmUsdt({ signer, chains, rpc, dataDir: o.dataDir });
+    return new EvmUsdt({ signer, chains, rpc, dataDir: o.dataDir, tokens: o.tokens });
   }
 
   /** An enabled chain by Bitdrum name, e.g. "arbitrum". */
@@ -394,10 +408,22 @@ export class EvmUsdt {
       const rpc = this.rpcFor(c);
       const flag = { ...(c.gasIsUsdt ? { gasFromUsdt: true } : c.feeCurrency ? { gasOrUsdt: true } : {}), ...(c.variantOf ? { variantOf: c.variantOf } : {}) };
       const gasToo = readGas && !c.gasIsUsdt;
+      const others = (this.tokens[c.id] ?? []).filter((t) => t.address !== c.usdt);
       try {
         if (expired) throw new Error("timeout");
-        const [usdt, gas] = await Promise.race([Promise.all([rpc.tokenBalance(c.usdt, this.address), gasToo ? rpc.balance(this.address) : Promise.resolve(0n)]), deadline]);
-        return { chain: c.id, name: c.name, usdt: unitsToNumber(usdt, c.decimals), gas: gasToo ? unitsToNumber(gas, GAS_DECIMALS) : null, gasAsset: c.gas, ...flag };
+        const [usdt, gas, held] = await Promise.race([
+          Promise.all([
+            rpc.tokenBalance(c.usdt, this.address),
+            gasToo ? rpc.balance(this.address) : Promise.resolve(0n),
+            // One token that doesn't answer doesn't lose the USDT row.
+            Promise.all(others.map((t) => rpc.tokenBalance(t.address, this.address).then((v) => unitsToNumber(v, t.decimals), () => null))),
+          ]),
+          deadline,
+        ]);
+        return {
+          chain: c.id, name: c.name, usdt: unitsToNumber(usdt, c.decimals), gas: gasToo ? unitsToNumber(gas, GAS_DECIMALS) : null, gasAsset: c.gas, ...flag,
+          ...(others.length ? { tokens: others.map((t, i) => ({ symbol: t.symbol, amount: held[i] ?? null })) } : {}),
+        };
       } catch {
         return { chain: c.id, name: c.name, usdt: null, gas: null, gasAsset: c.gas, ...flag };
       }
@@ -499,13 +525,38 @@ export class EvmUsdt {
     return quoted(p, feeCurrency);
   }
 
-  /** Gas limit and fee cap for the transfer, with gas charged in the chain's gas coin or through `feeCurrency`. */
-  private async price(c: EvmChain, data: string, feeCurrency?: string, approvedMaxFee?: bigint): Promise<EvmPrice> {
+  /**
+   * Prices a contract call from this wallet, to cost at most `approvedMaxFee`.
+   * The gas estimate doubles as a simulation: a call that would revert is
+   * refused here, before anything is signed.
+   */
+  async quoteCall(chainId: string, to: string, data: string, feeIn: FeeChoice, approvedMaxFee: bigint): Promise<EvmQuote> {
+    const c = this.chain(chainId);
+    if (feeIn === "usdt" && !c.feeCurrency) throw new UserError(`${c.name} charges its network fee in ${c.gas} only.`);
+    const feeCurrency = feeIn === "usdt" ? c.feeCurrency : undefined;
+    const target = getAddress(to);
+    const { gasNeed: _, ...p } = await this.price(c, hexlify(data), feeCurrency, approvedMaxFee, target);
+    return { chain: c, recipient: target, units: 0n, ...p, feeAsset: feeCurrency ? "USDT" : c.gas, ...(feeCurrency ? { feeCurrency } : {}), call: { to: target, data: hexlify(data) } };
+  }
+
+  /** The most `gas` units can cost right now, in 18-decimal units of the fee asset. */
+  async gasBudget(chainId: string, gas: bigint, feeIn: FeeChoice): Promise<{ maxFee: bigint; feeAsset: string }> {
+    const c = this.chain(chainId);
+    const feeCurrency = feeIn === "usdt" ? c.feeCurrency : undefined;
+    const fees = await this.rpcFor(c).fees(feeCurrency);
+    const perGas = !c.legacy && fees.baseFee !== undefined ? fees.baseFee * 2n + fees.tip! : (fees.gasPrice * 12n + 9n) / 10n;
+    return { maxFee: roundUpFee(gas * perGas), feeAsset: feeCurrency ? "USDT" : c.gas };
+  }
+
+  /** Gas limit and fee cap for a call (by default a USDT transfer), with gas charged in the chain's gas coin or through `feeCurrency`. */
+  private async price(c: EvmChain, data: string, feeCurrency?: string, approvedMaxFee?: bigint, to: string = c.usdt): Promise<EvmPrice> {
     const rpc = this.rpcFor(c);
     const asset = feeCurrency ? "USDT" : c.gas;
-    const estimating = rpc.estimateGas({ from: this.address, to: c.usdt, data, ...(feeCurrency ? { feeCurrency } : {}) }).catch((err) => {
-      // The node ran the transfer and it reverted (e.g. a frozen address): say so plainly.
-      if (err instanceof RpcError) throw new UserError(`The USDT contract on ${c.name} would reject this transfer (${err.message}). Nothing was sent.`);
+    const estimating = rpc.estimateGas({ from: this.address, to, data, ...(feeCurrency ? { feeCurrency } : {}) }).catch((err) => {
+      // The node ran it and it reverted (e.g. a frozen address): say so plainly.
+      if (err instanceof RpcError) {
+        throw new UserError(data.startsWith(ERC20.getFunction("transfer")!.selector) ? `The USDT contract on ${c.name} would reject this transfer (${err.message}). Nothing was sent.` : `${c.name} would reject this transaction (${err.message}). Nothing was sent.`);
+      }
       throw err;
     });
     const [estimate, fees, nonce] = await Promise.all([estimating, rpc.fees(feeCurrency), rpc.nonce(this.address, "pending")]);
@@ -515,7 +566,7 @@ export class EvmUsdt {
     let feePerGas: FeePerGas = eip1559
       ? { type: 2, maxFeePerGas: fees.baseFee! * 2n + fees.tip!, maxPriorityFeePerGas: fees.tip! }
       : { type: 0, gasPrice: (fees.gasPrice * 12n + 9n) / 10n };
-    const l1Fee = c.l1Fee ? await rpc.l1Fee(unsignedBytes(this.txFields(c, nonce, data, gasLimit, feePerGas, feeCurrency))) : 0n;
+    const l1Fee = c.l1Fee ? await rpc.l1Fee(unsignedBytes(this.txFields(c, nonce, data, gasLimit, feePerGas, feeCurrency, to))) : 0n;
     // Celo charges no L1 fee today. One would be billed in USDT at a rate this cap doesn't account for: don't guess.
     if (feeCurrency && l1Fee > 0n) throw new UserError(`${c.name} now charges an L1 fee this wallet can't price in USDT. Nothing was sent.`);
     const perGas = (f: FeePerGas) => (f.type === 2 ? f.maxFeePerGas : f.gasPrice);
@@ -538,8 +589,8 @@ export class EvmUsdt {
     return { gasLimit, feePerGas, l1Fee, maxFee, gasNeed: gasLimit * perGas(feePerGas) + l1Fee };
   }
 
-  private txFields(c: EvmChain, nonce: number, data: string, gasLimit: bigint, f: FeePerGas, feeCurrency?: string): EvmTx {
-    const base = { chainId: c.chainId, nonce, to: c.usdt, value: 0n, data, gasLimit };
+  private txFields(c: EvmChain, nonce: number, data: string, gasLimit: bigint, f: FeePerGas, feeCurrency?: string, to: string = c.usdt): EvmTx {
+    const base = { chainId: c.chainId, nonce, to, value: 0n, data, gasLimit };
     if (f.type === 0) return { ...base, type: 0, gasPrice: f.gasPrice };
     const fees = { maxFeePerGas: f.maxFeePerGas, maxPriorityFeePerGas: f.maxPriorityFeePerGas };
     return feeCurrency ? { ...base, ...fees, type: CIP64_TYPE, feeCurrency } : { ...base, ...fees, type: 2 };
@@ -566,14 +617,15 @@ export class EvmUsdt {
     if (existing && !existing.notSent) return this.status(key);
     const c = q.chain;
     const rpc = this.rpcFor(c);
-    const data = ERC20.encodeFunctionData("transfer", [q.recipient, q.units]);
+    const to = q.call?.to ?? c.usdt;
+    const data = q.call?.data ?? ERC20.encodeFunctionData("transfer", [q.recipient, q.units]);
     const nonce = await rpc.nonce(this.address, "pending");
-    const raw = await this.signer.signTransaction(this.txFields(c, nonce, data, q.gasLimit, q.feePerGas, q.feeCurrency));
+    const raw = await this.signer.signTransaction(this.txFields(c, nonce, data, q.gasLimit, q.feePerGas, q.feeCurrency, to));
     // Check what was signed before it can leave.
     const tx = q.feeCurrency ? parseCip64(raw) : Transaction.from(raw);
     const cost = tx.gasLimit * (tx.maxFeePerGas ?? tx.gasPrice ?? 0n) + 2n * q.l1Fee;
     const feeCurrency = tx instanceof Transaction ? undefined : tx.feeCurrency;
-    if (tx.from !== this.address || tx.to !== c.usdt || tx.data !== data || tx.nonce !== nonce || tx.chainId !== BigInt(c.chainId) || tx.value !== 0n || feeCurrency !== q.feeCurrency || cost > q.maxFee || !tx.hash) {
+    if (tx.from !== this.address || tx.to !== to || tx.data !== data || tx.nonce !== nonce || tx.chainId !== BigInt(c.chainId) || tx.value !== 0n || feeCurrency !== q.feeCurrency || cost > q.maxFee || !tx.hash) {
       throw new Error("The signed transaction doesn't match the payment. Nothing was sent.");
     }
     const entry: JournalEntry = {
@@ -587,7 +639,7 @@ export class EvmUsdt {
       if (ALREADY_KNOWN.test(errorMessage(err))) return { status: "pending", txHash: tx.hash };
       if (err instanceof RpcError && REFUSED.test(err.message)) {
         this.write(key, { ...entry, notSent: true });
-        throw new UserError(`${c.name} refused the USDT payment (${err.message}). Nothing was sent.`);
+        throw new UserError(`${c.name} refused the ${q.call ? "transaction" : "USDT payment"} (${err.message}). Nothing was sent.`);
       }
       // Ambiguous (timeout, 5xx): it may be in a mempool. It stays journaled; status() rebroadcasts it.
       throw err;

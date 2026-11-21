@@ -41,6 +41,8 @@ export interface AppConfig {
    * replaces a chain's public RPC endpoint.
    */
   evmUsdt?: { chains: string[]; rpc: Record<string, string> };
+  /** Swaps through Textile's RFQ venue, on when TEXTILE_LIVE_API is set and the EVM balance is on. Mainnet only. */
+  textile?: { apiKey: string };
 }
 
 function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], fallback: T): T {
@@ -109,6 +111,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error("BITDRUM_NTFY_TOPIC must be at least 20 characters: anyone who guesses an ntfy topic can read its codes. Use a long random one.");
   }
   const walletBackend = oneOf("BITDRUM_WALLET", env.BITDRUM_WALLET, ["breez", "wdk", "fake"] as const, "breez");
+  const evmUsdt = evmUsdtConfig(env);
+  const textileKey = env.TEXTILE_LIVE_API?.trim();
   return {
     network,
     walletBackend,
@@ -124,7 +128,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     approvalTtlSecs: positiveInt("BITDRUM_APPROVAL_TTL_SECS", env.BITDRUM_APPROVAL_TTL_SECS, 600),
     partnerFeePct: percent("BITDRUM_PARTNER_FEE_PCT", env.BITDRUM_PARTNER_FEE_PCT, 0.5),
     tronUsdt: tronUsdtConfig(env, network),
-    evmUsdt: evmUsdtConfig(env),
+    evmUsdt,
+    ...(network === "mainnet" && evmUsdt && textileKey ? { textile: { apiKey: textileKey } } : {}),
   };
 }
 

@@ -110,6 +110,55 @@ export interface EvmUsdtChainBalance {
   gasOrUsdt?: boolean;
   /** A second USDT contract: the chain whose network and gas coin it shares. */
   variantOf?: string;
+  /** Other tokens this wallet can swap on the chain. Null amount: it didn't answer. */
+  tokens?: Array<{ symbol: string; amount: number | null }>;
+}
+
+export interface SwapQuoteInput {
+  chain: string;
+  sell: string;
+  buy: string;
+  /** In units of the sold token. */
+  amount: number;
+}
+
+/** What a human approves: the swap can spend at most `sellUnits`, must pay at least `minBuyUnits`, and costs at most `maxFee` in network fees. */
+export interface SwapPlan {
+  chain: string;
+  sell: string;
+  buy: string;
+  sellUnits: bigint;
+  minBuyUnits: bigint;
+  /** 18-decimal units of the fee asset. */
+  maxFee: bigint;
+  feeIn: FeeChoice;
+}
+
+export interface SwapQuoteResult extends SwapPlan {
+  chainName: string;
+  buyUnits: bigint;
+  /** Textile's fee, in the sold token, already inside the price. */
+  textileFeeUnits: bigint;
+  feeAsset: string;
+}
+
+/** Fields of a swap's record as it moves along. */
+export interface SwapProgress {
+  status?: "approving" | "swapping" | "completed" | "failed";
+  rfq_id?: string;
+  approve_tx?: string;
+  swap_tx?: string;
+  sold_units?: string;
+  bought_units?: string;
+  fee_paid?: string;
+  error?: string;
+}
+
+/** Swaps between tokens this wallet holds, when enabled. */
+export interface SwapApi {
+  quote(input: SwapQuoteInput): Promise<SwapQuoteResult>;
+  execute(id: string, plan: SwapPlan, note: (p: SwapProgress) => void): Promise<SwapProgress>;
+  settle(id: string, plan: SwapPlan): Promise<SwapProgress | undefined>;
 }
 
 export interface PreparedSend {
@@ -195,6 +244,8 @@ export interface FundingRequest {
  */
 export interface WalletProvider {
   readonly name: string;
+  /** Swaps inside this wallet, when a swap venue is configured. */
+  readonly swaps?: SwapApi;
   /** `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls. */
   getBalance(opts?: { ownBalances?: boolean }): Promise<Balance>;
   /** USD per BTC. */

@@ -49,6 +49,9 @@ class FakeChain implements EvmRpc {
   async tokenBalance(_t: string, a: string) {
     return this.token.get(a) ?? 0n;
   }
+  async allowance() {
+    return 0n;
+  }
   async nonce(a: string, tag: "latest" | "pending") {
     const latest = this.mined.get(a) ?? 0;
     return tag === "latest" ? latest : latest + [...this.mempool.values()].filter((t) => t.from === a).length;
