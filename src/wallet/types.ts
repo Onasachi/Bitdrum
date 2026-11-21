@@ -193,8 +193,11 @@ export interface FundingRequest {
  */
 export interface WalletProvider {
   readonly name: string;
-  /** `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls. */
-  getBalance(opts?: { ownBalances?: boolean }): Promise<Balance>;
+  /**
+   * `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls.
+   * `synced: true` waits for the first sync: a wallet just opened on empty storage otherwise reads 0.
+   */
+  getBalance(opts?: { ownBalances?: boolean; synced?: boolean }): Promise<Balance>;
   /** USD per BTC. */
   btcUsdRate(): Promise<number>;
   parseDestination(input: string): Promise<ParsedDestination>;

@@ -240,11 +240,12 @@ try {
   const heading = () => evaluate(`document.querySelector("#view h1").textContent`) as Promise<string>;
   const dirs: string[] = [];
   /** A wallet whose passkey is the only one on the authenticator, so the page's open passkey prompt picks it. */
-  const freshWallet = async (opts: { label?: string; derivation?: "native" } = {}) => {
-    await page("WebAuthn.clearCredentials", { authenticatorId });
+  const freshWallet = async (opts: { label?: string; derivation?: "native"; keepOthers?: boolean } = {}) => {
+    const { keepOthers, ...keyOpts } = opts;
+    if (!keepOthers) await page("WebAuthn.clearCredentials", { authenticatorId });
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-e2e-recovery-"));
     dirs.push(dataDir);
-    const keys = new PasskeyKeys({ dataDir, openBrowser: false, ...opts });
+    const keys = new PasskeyKeys({ dataDir, openBrowser: false, ...keyOpts });
     await keys.bridge.start();
     pressing = true;
     await page("Page.navigate", { url: keys.bridge.url });
@@ -257,9 +258,11 @@ try {
     const file = path.join(dataDir, "passkey.json");
     return { keys: reopened, phrase: (madeSeed as { mnemonic: string }).mnemonic, file, record: () => JSON.parse(fs.readFileSync(file, "utf8")) };
   };
-  const openRecovery = async (keys: PasskeyKeys) => {
-    await page("Page.navigate", { url: `${keys.bridge.origin}/recovery` });
-    await until(`[...document.querySelectorAll("#view button")].some((b) => b.textContent === "Show my recovery phrase")`, "the recovery page");
+  const openRecovery = async (keys: PasskeyKeys, fragment = "") => {
+    // Same-document navigation wouldn't reload the page: go through a blank one so each visit starts clean.
+    await page("Page.navigate", { url: "about:blank" });
+    await page("Page.navigate", { url: `${keys.bridge.origin}/recovery${fragment}` });
+    await until(`[...document.querySelectorAll("#view button")].some((b) => b.textContent === "Show my recovery phrase") && ticket !== null`, "the recovery page");
   };
 
   const plain = await freshWallet();
@@ -273,9 +276,10 @@ try {
   const sent = cdp.events.slice(before).filter((e) => e.sessionId === sessionId && e.method === "Network.requestWillBeSent").map((e) => e.params.request);
   // Fonts and the icon load when first needed: fixed files, with nothing in their address.
   const data = sent.filter((r) => !(r.method === "GET" && !r.postData && /^\/assets\/[\w.-]+$/.test(new URL(r.url).pathname) && !new URL(r.url).search));
+  const posted = data[0]?.postData ? JSON.parse(data[0].postData) : {};
   check(
-    data.length === 1 && data[0].method === "GET" && !data[0].postData && data[0].url === `${plain.keys.bridge.origin}/recovery/record?credential=${plain.record().credentialId}`,
-    "revealing them sent one request, carrying only the public passkey id",
+    data.length === 1 && data[0].url === `${plain.keys.bridge.origin}/recovery/record` && Object.keys(posted).sort().join() === "authenticatorData,challenge,clientDataJSON,credentialId,signature",
+    "revealing them sent one request: the passkey's signature, with no PRF output or words",
   );
   await tapButton("I've written them down");
   await until(`document.querySelectorAll("input.field").length === 2`, "the copy check");
@@ -293,12 +297,21 @@ try {
   const oldLabel = await freshWallet({ label: "LightPay" });
   await openRecovery(oldLabel.keys);
   await tapButton("Show my recovery phrase");
-  await until(`document.querySelector("#view h1").textContent === "One more check"`, "the second check for an older wallet");
-  check((await shownWords()) === "", "an older wallet's default-label words were never shown");
-  await tapButton("Continue with passkey");
   await until(`!!document.querySelector("ol.words")`, "the older wallet's words");
-  check((await shownWords()) === oldLabel.phrase, "an older wallet showed its own words");
+  check((await shownWords()) === oldLabel.phrase, "a wallet from before the rename showed its own words, in one passkey prompt");
+  check(/Checked/.test(await evaluate(`document.querySelector("#view").innerText`)), "and they were checked against its record");
   await oldLabel.keys.close();
+
+  // A label the page didn't ask for up front takes one more prompt, and shows nothing until it has it.
+  const otherLabel = await freshWallet({ label: "Custom" });
+  await openRecovery(otherLabel.keys);
+  await tapButton("Show my recovery phrase");
+  await until(`document.querySelector("#view h1").textContent === "One more check"`, "the second check");
+  check((await shownWords()) === "", "another label's words wait for a second check");
+  await tapButton("Continue with passkey");
+  await until(`!!document.querySelector("ol.words")`, "the custom label's words");
+  check((await shownWords()) === otherLabel.phrase, "and are then that wallet's");
+  await otherLabel.keys.close();
 
   const native = await freshWallet({ derivation: "native" });
   await openRecovery(native.keys);
@@ -315,14 +328,35 @@ try {
   check((await shownWords()) === "" && !(await evaluate(`document.body.innerText`) as string).includes(mismatch.phrase), "words that don't match the wallet's record are refused");
   await mismatch.keys.close();
 
-  const noRecord = await freshWallet();
+  // A passkey the server lost: it could be either wallet, so neither is presented as confirmed.
+  const noRecord = await freshWallet({ label: "LightPay" });
+  const defaultRecord = noRecord.record();
   fs.rmSync(noRecord.file);
   await openRecovery(noRecord.keys);
   await tapButton("Show my recovery phrase");
+  await until(`document.querySelector("#view h1").textContent === "Bitdrum has no record of this passkey"`, "the no-record screen");
+  check((await shownWords()) === "", "a passkey with no record shows no words until asked");
+  await tapButton("Show the words anyway");
   await until(`!!document.querySelector("ol.words")`, "the words of a passkey with no record");
-  check((await shownWords()) === noRecord.phrase, "a passkey the server lost still gets its words back");
-  check(/no record/.test(await evaluate(`document.querySelector("#view").innerText`)), "and the page says it couldn't double-check");
+  const newerGuess = await shownWords();
+  check(newerGuess !== noRecord.phrase && /Not confirmed/.test(await evaluate(`document.querySelector("#view").innerText`)) && !/Checked/.test(await evaluate(`document.querySelector("#view").innerText`)), "the unconfirmed words are never called checked");
+  await tapButton("My wallet is from 29 October 2026 or earlier");
+  await until(`[...document.querySelectorAll("ol.words li")].map((x) => x.textContent).join(" ") !== ${JSON.stringify(newerGuess)}`, "the older wallet's words");
+  check((await shownWords()) === noRecord.phrase, "and a wallet from before the rename can still get its real words");
+  void defaultRecord;
   await noRecord.keys.close();
+
+  // Sent from one wallet's backup step, the page asks for that wallet's passkey even if the device has another.
+  const walletA = await freshWallet();
+  await walletA.keys.close();
+  const walletB = await freshWallet({ keepOthers: true });
+  fs.copyFileSync(walletA.file, walletB.file);
+  await openRecovery(walletB.keys, `#c=${walletA.record().credentialId}`);
+  await tapButton("Show my recovery phrase");
+  await until(`!!document.querySelector("ol.words")`, "the words for the named passkey");
+  check((await shownWords()) === walletA.phrase, "a backup link opens the wallet it was made for, not another passkey on the device");
+  await walletB.keys.close();
+
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
   pressing = true;
 

@@ -237,21 +237,33 @@
     throw new Error(`unknown method ${job.method}`);
   }
 
+  // Asks the human to save their recovery phrase, on its own page. Nothing secret passes through this one.
+  function backupStep({ detail, action, credentialId }) {
+    return new Promise((resolve) => {
+      const href = credentialId ? `/recovery#c=${credentialId}` : "/recovery";
+      const open = el("a", { className: "btn btn-block btn-primary", href, target: "_blank", rel: "noopener" }, "Show my recovery phrase");
+      const next = el("button", { className: "btn btn-block btn-secondary" }, action);
+      next.onclick = () => resolve();
+      render({ title: "Save your recovery phrase", detail, button: open, secondary: next });
+      document.title = "• Save your recovery phrase";
+    });
+  }
+
   async function handle(job) {
     if (job.prompt.walletReady) rememberWallet();
     renamePasskey(job.prompt.passkeyName);
-    if (job.method === "backup") {
-      return new Promise((resolve) => {
-        const open = el("a", { className: "btn btn-block btn-primary", href: "/recovery", target: "_blank", rel: "noopener" }, "Show my recovery phrase");
-        const next = el("button", { className: "btn btn-block btn-secondary" }, job.prompt.action);
-        next.onclick = async () => {
-          next.disabled = true;
-          await post(job, { ok: true, value: null });
-          resolve();
-        };
-        render({ title: job.prompt.title, detail: job.prompt.detail, button: open, secondary: next });
-        document.title = `• ${job.prompt.title}`;
-      });
+    if (job.prompt.backup) {
+      // The server's part ends here, so no open job holds its capacity while the human writes.
+      await post(job, { ok: true, value: null });
+      const shownAt = Date.now();
+      await backupStep(job.prompt.backup);
+      if (job.method !== "redirect") return render({ title: job.prompt.title, detail: job.prompt.detail, copy: job.prompt.copy, tone: "ok" });
+      if (job.prompt.backup.validForSecs && Date.now() - shownAt > job.prompt.backup.validForSecs * 1000) {
+        return render({ title: "Connect again", detail: ["Your wallet is ready, but that took long enough for the connection link to expire. Go back to your app, connect Bitdrum again, and choose Sign in."], tone: "ok" });
+      }
+      render({ title: job.prompt.title, detail: job.prompt.detail, tone: "ok" });
+      window.location.assign(job.args[0]);
+      return new Promise(() => {}); // stop polling; the page is navigating away
     }
     if (job.method === "redirect") {
       render({ title: job.prompt.title, detail: job.prompt.detail, tone: "ok" });
@@ -306,7 +318,11 @@
   for (;;) {
     try {
       const res = await fetch("/api/next", { headers });
-      if (res.status === 403) { render({ title: "Session ended", status: "Open the latest link from Bitdrum.", tone: "err" }); break; }
+      if (res.status === 403) {
+        // A connector URL on screen stays there: this wallet may have closed while the human was reading it.
+        if (!view.querySelector(".code-box")) render({ title: "Session ended", status: "Open the latest link from Bitdrum.", tone: "err" });
+        break;
+      }
       if (!res.ok) { await new Promise((r) => setTimeout(r, 3000)); continue; }
       const job = await res.json();
       if (job.id) { await handle(job); idleShown = false; document.title = "Bitdrum Passkey"; continue; }

@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { AppConfig } from "../config.js";
 import type { PasskeyDerivation } from "../passkey/index.js";
 import type { WalletProvider, WalletSeed } from "./types.js";
@@ -75,6 +78,26 @@ async function createBaseWallet(config: AppConfig, seed: WalletSeed | undefined,
       const { WdkWallet } = await import("./wdk.js");
       return WdkWallet.connect({ network: config.network, seed, log });
     }
+  }
+}
+
+/**
+ * Whether a wallet that isn't otherwise open holds anything, read fresh from
+ * the network on throwaway storage. Throws if the base balance can't be read.
+ * A chain that doesn't answer counts as empty.
+ */
+export async function walletHoldsFunds(config: AppConfig, seed: WalletSeed, log?: (msg: string) => void): Promise<boolean> {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-funds-"));
+  try {
+    const wallet = await createWallet({ ...config, dataDir }, seed, log);
+    try {
+      const b = await wallet.getBalance({ synced: true });
+      return b.sats > 0 || b.stableUsd > 0 || (b.tronUsdt ?? 0) > 0 || !!b.evmUsdt?.chains.some((c) => (c.usdt ?? 0) > 0 || (c.gas ?? 0) > 0);
+    } finally {
+      await wallet.close();
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 }
 

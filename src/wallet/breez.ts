@@ -106,8 +106,8 @@ export class BreezWallet implements WalletProvider {
     this.listeners.push(listener);
   }
 
-  async getBalance(): Promise<Balance> {
-    const info = await this.sdk.getInfo({ ensureSynced: false });
+  async getBalance(opts?: { synced?: boolean }): Promise<Balance> {
+    const info = await this.sdk.getInfo({ ensureSynced: opts?.synced === true });
     const supported = this.network === "mainnet";
     let stableUsd = 0;
     let active = false;

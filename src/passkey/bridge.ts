@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { sendNotice, serveAsset } from "../web/static.js";
-import { handleRecovery, type RecoverySource } from "./recovery.js";
+import { RecoveryPage, type RecoverySource } from "./recovery.js";
 
 /**
  * Runs WebAuthn ceremonies for a Node process.
@@ -45,6 +45,18 @@ export interface Prompt {
   walletReady?: boolean;
   /** A clearer name for the passkey that just signed in, where the browser can update it. */
   passkeyName?: string;
+  /**
+   * Offer the recovery phrase before this job's own screen. The page answers
+   * the job first, so nothing on the server waits while the human writes.
+   */
+  backup?: {
+    detail: string[];
+    action: string;
+    /** The wallet just made: the recovery page asks for this passkey and no other. */
+    credentialId?: string;
+    /** A redirect carries a one-time code that stops working after this long. */
+    validForSecs?: number;
+  };
 }
 
 /**
@@ -52,9 +64,8 @@ export interface Prompt {
  * `redirect` sends the browser to `args[0]` (e.g. back to Claude after OAuth sign-in).
  * `approve` runs an assertion over a challenge from Node and returns it signed, with the PRF output.
  * `passphrase` asks the human to type their wallet passphrase (mnemonic mode) and returns it.
- * `backup` points the human to the recovery phrase page and resolves when they continue. The words never pass through here.
  */
-export type BridgeMethod = "deriveSeeds" | "createPasskey" | "createNative" | "approve" | "passphrase" | "isSupported" | "show" | "redirect" | "backup";
+export type BridgeMethod = "deriveSeeds" | "createPasskey" | "createNative" | "approve" | "passphrase" | "isSupported" | "show" | "redirect";
 
 interface Job {
   id: string;
@@ -84,7 +95,7 @@ export interface BridgeOptions {
   /** What the human approves with on this page: their passkey (default) or their wallet passphrase. */
   factor?: "passkey" | "passphrase";
   /** Local mode: serve the recovery phrase page. A hosted server serves it itself. */
-  recovery?: RecoverySource;
+  recovery?: Omit<RecoverySource, "origin">;
   log?: (msg: string) => void;
   jobTimeoutMs?: number;
 }
@@ -112,8 +123,11 @@ export class PasskeyBridge {
   private pins = new Map<string, string>();
   private lastSeen = 0;
   private lastOpened = 0;
+  private readonly recovery?: RecoveryPage;
 
-  constructor(private readonly opts: BridgeOptions) {}
+  constructor(private readonly opts: BridgeOptions) {
+    if (opts.recovery) this.recovery = new RecoveryPage({ ...opts.recovery, origin: () => this.origin });
+  }
 
   /** Session token: identifies this bridge's page and API calls. */
   get sessionToken(): string {
@@ -211,10 +225,10 @@ export class PasskeyBridge {
    * complete it. Pass `group` to keep several ceremonies on one page: once a
    * page claims the first, the others go only to that page.
    */
-  async call<T>(method: BridgeMethod, args: unknown[], prompt: Prompt, opts: { group?: string; timeoutMs?: number } = {}): Promise<T> {
+  async call<T>(method: BridgeMethod, args: unknown[], prompt: Prompt, opts: { group?: string } = {}): Promise<T> {
     await this.start();
     if (this.stopped) throw new Error("passkey bridge stopped");
-    const timeoutMs = this.opts.jobTimeoutMs ?? opts.timeoutMs ?? 5 * 60_000;
+    const timeoutMs = this.opts.jobTimeoutMs ?? 5 * 60_000;
     const result = new Promise<T>((resolve, reject) => {
       const job: Job = {
         id: crypto.randomUUID(),
@@ -302,7 +316,7 @@ export class PasskeyBridge {
       return true;
     }
     // Takes no session token on purpose: the agent knows that token, and this page must not depend on it.
-    if (this.opts.recovery && handleRecovery(req, res, this.opts.recovery)) return true;
+    if (this.recovery && (await this.recovery.handle(req, res))) return true;
     if (url.pathname !== "/" && !url.pathname.startsWith("/api/")) return false;
 
     const authed = url.searchParams.get("t") === this.token || req.headers["x-bitdrum-token"] === this.token;

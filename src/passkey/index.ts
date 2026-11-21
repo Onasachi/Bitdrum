@@ -8,7 +8,7 @@ import type { CreatePasskeyOutput, DeriveSeedOptions, DeriveSeedsResult, PrfProv
 import { UserError, errorMessage } from "../errors.js";
 import type { WalletSeed } from "../wallet/types.js";
 import { PasskeyBridge, type Prompt } from "./bridge.js";
-import type { RecoveryParams, RecoveryRecord } from "./recovery.js";
+import type { RecoveryParams, StoredRecovery } from "./recovery.js";
 import { ES256, acceptablePublicKey, approvalChallenge, checkCeremony, recoverP256Keys, verifySignature, type Assertion, type Expected } from "./webauthn.js";
 
 const META_FILE = "passkey.json";
@@ -22,6 +22,10 @@ const APPROVAL_SALT = "lightpay/payment-approval/v1";
  */
 export const WALLET_SALT = "bitdrum/passkey-wallet/v1";
 export const DEFAULT_LABEL = "Bitdrum";
+/** Labels the earliest wallets were created under. The same passkey under another label is another wallet. */
+export const OLDER_LABELS = ["LightPay"];
+/** WebAuthn's limit on a credential id. Anything longer is a made-up answer, and these get stored. */
+const MAX_CREDENTIAL_ID = 1023;
 
 /**
  * How a passkey becomes a wallet key. `breez`: Breez's PasskeyClient (every
@@ -45,13 +49,24 @@ export function recoveryParams(derivation: PasskeyDerivation = "breez", label: s
   return derivation === "native" ? { salt: WALLET_SALT, bytes: 32 } : { salt: label, bytes: 16 };
 }
 
-/** What the recovery page may know about the wallet in `dataDir`, if `credentialId` is its passkey. */
-export function recoveryRecord(dataDir: string, credentialId: string): RecoveryRecord | undefined {
+/** How the earliest wallets derived, for a passkey whose record is gone. */
+export function olderRecoveryParams(derivation: PasskeyDerivation = "breez", label: string = DEFAULT_LABEL): RecoveryParams[] {
+  return derivation === "native" ? [] : OLDER_LABELS.filter((l) => l !== label).map((l) => recoveryParams("breez", l));
+}
+
+/** The record of the wallet in `dataDir`, if `credentialId` is its passkey. The recovery page reads it only after a signature from that passkey. */
+export function recoveryRecord(dataDir: string, credentialId: string): StoredRecovery | undefined {
   const file = path.join(dataDir, META_FILE);
   if (!fs.existsSync(file)) return undefined;
   const meta = JSON.parse(fs.readFileSync(file, "utf8")) as PasskeyMeta;
   if (meta.credentialId !== credentialId) return undefined;
-  return { ...recoveryParams(meta.derivation, meta.label), walletCheck: meta.walletCheck ?? null };
+  return {
+    ...recoveryParams(meta.derivation, meta.label),
+    walletCheck: meta.walletCheck ?? null,
+    createdAt: meta.createdAt,
+    publicKeys: meta.publicKeys,
+    publicKeyAlg: meta.publicKeyAlg,
+  };
 }
 
 const DEFAULT_PROMPT: Prompt = { title: "Unlock your Bitdrum wallet", action: "Continue with passkey" };
@@ -155,6 +170,7 @@ class BridgePrfProvider implements PrfProvider {
     };
     // The SDK gets exactly what it expects; the public key is ours.
     const { publicKey, publicKeyAlg, ...output } = res;
+    if ((output.credential?.credentialId?.length ?? 0) > MAX_CREDENTIAL_ID) throw new UserError("The passkey page sent back a malformed answer. Nothing was created.");
     const spki = acceptablePublicKey(publicKey, publicKeyAlg);
     this.created = spki ? { spki, alg: publicKeyAlg! } : undefined;
     return output;
@@ -192,7 +208,7 @@ class BridgePrfProvider implements PrfProvider {
       publicKey?: Uint8Array;
       publicKeyAlg?: number;
     };
-    if (!(res?.credentialId instanceof Uint8Array) || res.credentialId.length === 0) {
+    if (!(res?.credentialId instanceof Uint8Array) || res.credentialId.length === 0 || res.credentialId.length > MAX_CREDENTIAL_ID) {
       throw new UserError("The passkey page sent back a malformed answer. Nothing was created.");
     }
     const spki = acceptablePublicKey(res.publicKey, res.publicKeyAlg);
@@ -243,6 +259,7 @@ export class PasskeyKeys {
             recovery: {
               rpId: "localhost",
               fallback: recoveryParams(opts.derivation, opts.label),
+              older: olderRecoveryParams(opts.derivation, opts.label),
               records: (id: string) => {
                 const record = recoveryRecord(opts.dataDir, id);
                 return record ? [record] : [];
@@ -343,11 +360,16 @@ export class PasskeyKeys {
    * e.g. after restoring a disk snapshot. The wallet is whatever this passkey
    * derives, so like a sign-up it can only ever open the presenter's own
    * wallet: it creates a new record and never touches an existing one.
+   *
+   * The same passkey under another label is another wallet, and the record
+   * that said which is gone. With `holdsFunds`, an older label's wallet that
+   * holds anything is the one used: otherwise the human would get an empty
+   * wallet, and a recovery phrase for it, while their money sat in the other.
    */
-  async adopt(who: PasskeyIdentity, group: string): Promise<void> {
+  async adopt(who: PasskeyIdentity, group: string, holdsFunds?: (seed: WalletSeed) => Promise<boolean>): Promise<void> {
     if (fs.existsSync(this.metaPath)) throw new Error(`A passkey wallet already exists at ${this.metaPath}; refusing to overwrite it.`);
     const credentialId = new Uint8Array(Buffer.from(who.credentialId, "base64url"));
-    const label = this.opts.label ?? DEFAULT_LABEL;
+    let label = this.opts.label ?? DEFAULT_LABEL;
     const native = this.opts.derivation === "native";
     const prompt: Prompt = {
       title: "Reconnect your wallet",
@@ -364,8 +386,19 @@ export class PasskeyKeys {
       proof = await this.assertFor(credentialId, prompt, group, WALLET_SALT);
       seed = { type: "mnemonic", mnemonic: passkeyMnemonic(proof.answer.walletPrf!) };
     } else {
-      const res = await this.provider.withPrompt(prompt, () => this.client.signIn({ label, allowCredentials: [credentialId] }), group);
-      seed = res.wallet.seed;
+      const labels = [label, ...(holdsFunds ? OLDER_LABELS.filter((l) => l !== label) : [])];
+      const { seeds } = await this.provider.withPrompt(prompt, () => this.provider.deriveSeeds(labels, { allowCredentials: [credentialId] } as DeriveSeedOptions), group);
+      // Breez's derivation: the first 16 bytes of the label's PRF, as BIP39 entropy. A test holds the SDK to this.
+      const wallets = seeds.map((prf): WalletSeed => ({ type: "mnemonic", mnemonic: entropyToMnemonic(prf.subarray(0, 16), wordlist) }));
+      let chosen = 0;
+      for (let i = 1; i < wallets.length; i++) {
+        if (await holdsFunds!(wallets[i]!)) {
+          chosen = i;
+          break;
+        }
+      }
+      seed = wallets[chosen]!;
+      label = labels[chosen]!;
       proof = await this.assertFor(credentialId, { title: "Confirm it's your wallet", detail: ["One more passkey check to enable payment approvals."], action: "Continue with passkey" }, group);
     }
     // Every ceremony of this reconnect must be the passkey that signed in.
@@ -382,6 +415,10 @@ export class PasskeyKeys {
       ...(native ? { derivation: "native" as const } : {}),
       createdAt: new Date().toISOString(),
     };
+    // A signature can only reveal the public key of an ES256 passkey.
+    if (!recoverP256Keys(proof.answer.signature, checkCeremony(proof.answer, proof.expected)).length) {
+      throw new UserError("This type of passkey can't be reconnected, because the server no longer has its public key. Your recovery phrase still restores the wallet: open the recovery page and use this passkey.");
+    }
     Object.assign(meta, enrollPublicKeys(meta, proof.answer, proof.expected));
     fs.mkdirSync(this.opts.dataDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(this.metaPath, JSON.stringify(meta, null, 2), { mode: 0o600, flag: "wx" });
@@ -627,7 +664,7 @@ export async function identifyPasskey(bridge: PasskeyBridge, prompt: Prompt, gro
   const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
   const answer = decode(await bridge.call("approve", [encode(challenge), [], APPROVAL_SALT], prompt, { group })) as Partial<Assertion>;
   const bytes = (v: unknown) => v instanceof Uint8Array && v.length > 0;
-  if (!bytes(answer?.prf) || answer.prf!.length !== 32 || ![answer.credentialId, answer.authenticatorData, answer.clientDataJSON, answer.signature].every(bytes)) {
+  if (!bytes(answer?.prf) || answer.prf!.length !== 32 || ![answer.credentialId, answer.authenticatorData, answer.clientDataJSON, answer.signature].every(bytes) || answer.credentialId!.length > MAX_CREDENTIAL_ID) {
     throw new UserError("The passkey didn't return a usable answer. Try again.");
   }
   return {

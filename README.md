@@ -249,14 +249,14 @@ A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a
 
 Open `/recovery` on your Bitdrum site (for example https://bitdrum.xyz/recovery) and approve with your passkey. It shows the 12 words your wallet is made from. Write them on paper.
 
-- **Only you see them.** They're worked out in your browser. The page sends the server nothing but the passkey's public id, to check the words are this wallet's, and it won't show words that don't match. Your agent can't reach them through any tool.
+- **The page keeps them on your device.** It works them out in your browser and doesn't send them anywhere. To check they're this wallet's it sends only a signature from your passkey, and it won't show words that don't match. No tool gives them to your agent. While your wallet is unlocked, the hosted server does hold the same key in memory to make payments.
 - **Never paste them into a chat, including Claude.** Anyone with the words has the wallet. If an AI assistant can see or control your browser, turn it off first.
 
 | If this happens | What gets you back |
 |---|---|
 | You lose your passkey or device | Your recovery phrase |
 | The bitdrum.xyz domain or server goes away | Your recovery phrase |
-| The server's disk is lost or restored from an older snapshot | Your passkey: **Sign in**, then **Reconnect**. Your balance returns; saved payees, limits and history may not |
+| The server's disk is lost or restored from an older snapshot | Your passkey: **Sign in**, then **Reconnect**. Your balance returns; saved payees, limits and history may not. A passkey that isn't ES256 (some Windows Hello keys) can't reconnect, so it needs the phrase |
 | You send USDT on a network Bitdrum doesn't list (like Base), another token, or want leftover gas coins | Your recovery phrase, in a standard wallet |
 
 **Restoring.** For USDT and any other EVM coin, enter the words in a standard wallet such as MetaMask or Rabby: its first account (`m/44'/60'/0'/0/0`) is your Bitdrum `0x` address on every EVM network. For sats and Bitcoin USD, run Bitdrum yourself: put your own [Breez API key](https://breez.technology/request-api-key/) in `.env`, then enter the words when asked.
