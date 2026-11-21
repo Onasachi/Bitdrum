@@ -3,13 +3,15 @@ import path from "node:path";
 import { mnemonicToSeedSync } from "@scure/bip39";
 import { Interface, Transaction, formatUnits, getAddress, parseUnits } from "ethers";
 import { UserError, errorMessage } from "../errors.js";
+import { CIP64_TYPE, cip64Unsigned, parseCip64, signCip64, type Cip64Tx } from "./celo-tx.js";
 import { EVM_CHAINS, OP_GAS_PRICE_ORACLE, type EvmChain } from "./evm-chains.js";
 import type { EvmUsdtChainBalance, WalletSeed } from "./types.js";
 
 /**
  * A USDT balance on EVM chains through Tether's WDK (`@tetherto/wdk-wallet-evm`).
  * The wallet's own key (m/44'/60'/0'/0/0) holds USDT at one address on every
- * chain and pays each chain's network fee in that chain's gas coin.
+ * chain and pays each chain's network fee in that chain's gas coin, or in USDT
+ * itself on Celo (a fee-currency transaction) and Stable (USDT0 is its gas coin).
  *
  * Sending is guarded by a journal on disk, one file per payment. A payment's
  * transaction is signed, journaled with its hash and nonce, and only then
@@ -61,8 +63,10 @@ export interface EvmRpc {
   balance(address: string): Promise<bigint>;
   tokenBalance(token: string, address: string): Promise<bigint>;
   nonce(address: string, tag: "latest" | "pending"): Promise<number>;
-  estimateGas(tx: { from: string; to: string; data: string }): Promise<bigint>;
-  fees(): Promise<EvmFees>;
+  /** With `feeCurrency`, includes the gas that currency's fee handling costs. */
+  estimateGas(tx: { from: string; to: string; data: string; feeCurrency?: string }): Promise<bigint>;
+  /** With `feeCurrency`, every price is in that currency's units. */
+  fees(feeCurrency?: string): Promise<EvmFees>;
   l1Fee(unsignedTx: string): Promise<bigint>;
   sendRaw(raw: string): Promise<void>;
   receipt(hash: string): Promise<EvmReceipt | null>;
@@ -95,7 +99,13 @@ export function jsonRpc(url: string, timeoutMs = 15_000): EvmRpc {
     tokenBalance: async (token, address) => big(await ethCall(token, ERC20.encodeFunctionData("balanceOf", [address]))),
     nonce: async (address, tag) => Number(big(await call("eth_getTransactionCount", [address, tag]))),
     estimateGas: async (tx) => big(await call("eth_estimateGas", [{ ...tx, value: "0x0" }])),
-    async fees() {
+    async fees(feeCurrency) {
+      if (feeCurrency) {
+        // Asked in the fee currency, because a block's own base fee is in CELO. Its gas price is base fee + tip.
+        const [price, tip] = await Promise.all([call("eth_gasPrice", [feeCurrency]).then(big), call("eth_maxPriorityFeePerGas", [feeCurrency]).then(big)]);
+        if (tip >= price) throw new Error(`${host}: fee currency tip ${tip} isn't below its gas price ${price}`);
+        return { baseFee: price - tip, tip, gasPrice: price };
+      }
       const [block, gasPrice] = (await Promise.all([call("eth_getBlockByNumber", ["latest", false]), call("eth_gasPrice", [])])) as [{ baseFeePerGas?: string } | null, string];
       const price = big(gasPrice);
       if (!block?.baseFeePerGas) return { gasPrice: price };
@@ -130,18 +140,19 @@ export interface EvmSigner {
 
 export type FeePerGas = { type: 2; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint } | { type: 0; gasPrice: bigint };
 
-export interface EvmTx {
-  type: 0 | 2;
+interface EvmTxBase {
   chainId: number;
   nonce: number;
   to: string;
   value: bigint;
   data: string;
   gasLimit: bigint;
-  gasPrice?: bigint;
-  maxFeePerGas?: bigint;
-  maxPriorityFeePerGas?: bigint;
 }
+
+export type EvmTx =
+  | (EvmTxBase & { type: 0; gasPrice: bigint })
+  | (EvmTxBase & { type: 2; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint })
+  | (Cip64Tx & { type: typeof CIP64_TYPE });
 
 /** A priced payment, ready to sign. */
 export interface EvmQuote {
@@ -151,7 +162,7 @@ export interface EvmQuote {
   gasLimit: bigint;
   feePerGas: FeePerGas;
   l1Fee: bigint;
-  /** The most it can cost, in gas coin base units (wei): what the human approves. */
+  /** The most it can cost, in 18-decimal units of the chain's fee asset: what the human approves. */
   maxFee: bigint;
 }
 
@@ -160,7 +171,7 @@ export interface EvmSendStatus {
   txHash?: string;
   /** USDT delivered. */
   delivered?: number;
-  /** Gas coin actually paid, in wei. */
+  /** Fee actually paid, in 18-decimal units of the chain's fee asset. */
   feePaid?: bigint;
 }
 
@@ -261,10 +272,18 @@ export async function wdkSigner(seed: WalletSeed): Promise<EvmSigner> {
   const account = new WalletAccountEvm(evmMasterSeed(seed));
   return {
     address: await account.getAddress(),
-    signTransaction: (tx) => account.signTransaction(tx as never),
+    signTransaction: async (tx) => {
+      if (tx.type !== CIP64_TYPE) return account.signTransaction(tx as never);
+      const key = account.keyPair?.privateKey;
+      if (!key) throw new Error("The EVM account is closed.");
+      return signCip64(tx, key);
+    },
     dispose: () => account.dispose(),
   };
 }
+
+/** A transaction's bytes before signing, which is what an L1 fee oracle prices. */
+const unsignedBytes = (tx: EvmTx): string => (tx.type === CIP64_TYPE ? cip64Unsigned(tx) : Transaction.from(tx).unsignedSerialized);
 
 /** Errors from eth_sendRawTransaction that mean the node refused the transaction: it is in no mempool. */
 const REFUSED = new RegExp(
@@ -273,6 +292,8 @@ const REFUSED = new RegExp(
     "transaction underpriced", "replacement transaction underpriced", "fee cap less than block base fee", "max fee per gas less than block base fee",
     "max priority fee per gas higher than max fee per gas", "tip higher than fee cap", "invalid sender", "invalid chain id",
     "only replay-protected", "exceeds the configured cap", "oversized data",
+    // Celo's fee-currency transactions, worded as its mainnet nodes answer them.
+    "insufficient fee-currency balance", "unregistered fee-currency",
   ].join("|"),
   "i",
 );
@@ -368,21 +389,21 @@ export class EvmUsdt {
       throw new UserError(`Not enough USDT on ${c.name}: need ${unitsToNumber(units, c.decimals)}, have ${unitsToNumber(usdt, c.decimals)}. Top up with fund_wallet method evm_usdt.`);
     }
     const data = ERC20.encodeFunctionData("transfer", [to, units]);
-    const estimating = rpc.estimateGas({ from: this.address, to: c.usdt, data }).catch((err) => {
+    const estimating = rpc.estimateGas({ from: this.address, to: c.usdt, data, ...(c.feeCurrency ? { feeCurrency: c.feeCurrency } : {}) }).catch((err) => {
       // The node ran the transfer and it reverted (e.g. a frozen address): say so plainly.
       if (err instanceof RpcError) throw new UserError(`The USDT contract on ${c.name} would reject this transfer (${err.message}). Nothing was sent.`);
       throw err;
     });
-    const [estimate, fees, nonce] = await Promise.all([estimating, rpc.fees(), rpc.nonce(this.address, "pending")]);
+    const [estimate, fees, nonce] = await Promise.all([estimating, rpc.fees(c.feeCurrency), rpc.nonce(this.address, "pending")]);
     const gasLimit = (estimate * GAS_LIMIT_PCT + 99n) / 100n;
     const eip1559 = !c.legacy && fees.baseFee !== undefined;
     // EIP-1559: room for the base fee to double before inclusion. Legacy: 20% over the current price.
     let feePerGas: FeePerGas = eip1559
       ? { type: 2, maxFeePerGas: fees.baseFee! * 2n + fees.tip!, maxPriorityFeePerGas: fees.tip! }
       : { type: 0, gasPrice: (fees.gasPrice * 12n + 9n) / 10n };
-    const l1Fee = c.l1Fee
-      ? await rpc.l1Fee(Transaction.from({ ...this.txFields(c, nonce, data, gasLimit, feePerGas) }).unsignedSerialized)
-      : 0n;
+    const l1Fee = c.l1Fee ? await rpc.l1Fee(unsignedBytes(this.txFields(c, nonce, data, gasLimit, feePerGas))) : 0n;
+    // Celo charges no L1 fee today. One would be billed in USDT at a rate this cap doesn't account for: don't guess.
+    if (c.feeCurrency && l1Fee > 0n) throw new UserError(`${c.name} now charges an L1 fee this wallet can't price in USDT. Nothing was sent.`);
     const perGas = (f: FeePerGas) => (f.type === 2 ? f.maxFeePerGas : f.gasPrice);
     // The L1 data fee is set at inclusion, outside the transaction's own limits: count it twice.
     const ceiling = (f: FeePerGas) => gasLimit * perGas(f) + 2n * l1Fee;
@@ -402,9 +423,11 @@ export class EvmUsdt {
     }
     const gasNeed = gasLimit * perGas(feePerGas) + l1Fee;
     if (c.gasIsUsdt) {
-      // Stable: the gas coin is the same balance as the token, at 18 decimals.
-      const need = units * 10n ** BigInt(GAS_DECIMALS - c.decimals) + gasNeed;
-      if (native < need) throw new UserError(`Not enough USDT0 on ${c.name} for the payment and its network fee: need ${gasText(need)}, have ${gasText(native)}.`);
+      // The fee comes out of the USDT. Stable's native balance is that same USDT0 at 18 decimals; Celo's adapter charges in 18-decimal units.
+      const scale = 10n ** BigInt(GAS_DECIMALS - c.decimals);
+      const have = c.feeCurrency ? usdt * scale : native;
+      const need = units * scale + gasNeed;
+      if (have < need) throw new UserError(`Not enough ${c.gas} on ${c.name} for the payment and its network fee: need ${gasText(need)}, have ${gasText(have)}.`);
     } else if (native < gasNeed) {
       throw new UserError(
         `Not enough ${c.gas} on ${c.name} to pay the network fee: need about ${gasText(gasNeed)} ${c.gas}, have ${gasText(native)}. ` +
@@ -416,7 +439,9 @@ export class EvmUsdt {
 
   private txFields(c: EvmChain, nonce: number, data: string, gasLimit: bigint, f: FeePerGas): EvmTx {
     const base = { chainId: c.chainId, nonce, to: c.usdt, value: 0n, data, gasLimit };
-    return f.type === 2 ? { ...base, type: 2, maxFeePerGas: f.maxFeePerGas, maxPriorityFeePerGas: f.maxPriorityFeePerGas } : { ...base, type: 0, gasPrice: f.gasPrice };
+    if (f.type === 0) return { ...base, type: 0, gasPrice: f.gasPrice };
+    const fees = { maxFeePerGas: f.maxFeePerGas, maxPriorityFeePerGas: f.maxPriorityFeePerGas };
+    return c.feeCurrency ? { ...base, ...fees, type: CIP64_TYPE, feeCurrency: c.feeCurrency } : { ...base, ...fees, type: 2 };
   }
 
   has(key: string): boolean {
@@ -444,9 +469,10 @@ export class EvmUsdt {
     const nonce = await rpc.nonce(this.address, "pending");
     const raw = await this.signer.signTransaction(this.txFields(c, nonce, data, q.gasLimit, q.feePerGas));
     // Check what was signed before it can leave.
-    const tx = Transaction.from(raw);
+    const tx = c.feeCurrency ? parseCip64(raw) : Transaction.from(raw);
     const cost = tx.gasLimit * (tx.maxFeePerGas ?? tx.gasPrice ?? 0n) + 2n * q.l1Fee;
-    if (tx.from !== this.address || tx.to !== c.usdt || tx.data !== data || tx.nonce !== nonce || tx.chainId !== BigInt(c.chainId) || tx.value !== 0n || cost > q.maxFee || !tx.hash) {
+    const feeCurrency = tx instanceof Transaction ? undefined : tx.feeCurrency;
+    if (tx.from !== this.address || tx.to !== c.usdt || tx.data !== data || tx.nonce !== nonce || tx.chainId !== BigInt(c.chainId) || tx.value !== 0n || feeCurrency !== c.feeCurrency || cost > q.maxFee || !tx.hash) {
       throw new Error("The signed transaction doesn't match the payment. Nothing was sent.");
     }
     const entry: JournalEntry = {

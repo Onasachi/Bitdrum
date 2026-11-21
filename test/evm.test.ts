@@ -9,6 +9,7 @@ import { Store } from "../src/db/index.js";
 import { PaymentService } from "../src/payments.js";
 import { FakeWallet } from "../src/wallet/fake.js";
 import { EVM_CHAINS, EVM_CHAIN_IDS, EVM_USDT_PROVIDER, type EvmChain } from "../src/wallet/evm-chains.js";
+import { CIP64_TYPE, cip64Serialized, parseCip64, type SignedCip64 } from "../src/wallet/celo-tx.js";
 import { EvmUsdt, RpcError, evmMasterSeed, gasToWei, roundUpFee, usdtUnits, wdkSigner, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
 import { WithEvmUsdt } from "../src/wallet/with-evm.js";
 
@@ -19,13 +20,18 @@ const ME = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 const TO = "0x52908400098527886E0F7030069857D2E4169EE7";
 const ERC20 = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
 const GWEI = 1_000_000_000n;
+/** Celo's USDT fee adapter prices gas at about 1/20 of its CELO price. */
+const ADAPTER_DISCOUNT = 20n;
+
+type ChainTx = Transaction | SignedCip64;
+const decode = (raw: string): ChainTx => (raw.startsWith("0x7b") ? parseCip64(raw) : Transaction.from(raw));
 
 /** One EVM chain in memory: a mempool, a miner, nonces, balances and receipts. */
 class FakeChain implements EvmRpc {
   native = new Map<string, bigint>();
   token = new Map<string, bigint>();
   mined = new Map<string, number>();
-  mempool = new Map<string, Transaction>();
+  mempool = new Map<string, ChainTx>();
   receipts = new Map<string, { status: number; gasUsed: bigint; effectiveGasPrice: bigint; l1Fee: bigint }>();
   baseFee = 1n * GWEI;
   tip = GWEI / 10n;
@@ -34,7 +40,8 @@ class FakeChain implements EvmRpc {
   gas = 50_000n;
   broadcasts = 0;
   /** ok: accepted. lost: accepted, but the answer never came back. timeout: never arrived. refuse: the node said no. */
-  onSend: (tx: Transaction) => "ok" | "lost" | "timeout" | "refuse" = () => "ok";
+  onSend: (tx: ChainTx) => "ok" | "lost" | "timeout" | "refuse" = () => "ok";
+  refusal = "insufficient funds for gas * price + value";
 
   async balance(a: string) {
     return this.native.get(a) ?? 0n;
@@ -46,10 +53,11 @@ class FakeChain implements EvmRpc {
     const latest = this.mined.get(a) ?? 0;
     return tag === "latest" ? latest : latest + [...this.mempool.values()].filter((t) => t.from === a).length;
   }
-  async estimateGas() {
-    return this.gas;
+  async estimateGas(tx: { feeCurrency?: string }) {
+    return this.gas + (tx.feeCurrency ? 85_000n : 0n); // the adapter's intrinsic gas
   }
-  async fees() {
+  async fees(feeCurrency?: string) {
+    if (feeCurrency) return { baseFee: this.baseFee / ADAPTER_DISCOUNT, tip: this.tip / ADAPTER_DISCOUNT, gasPrice: (this.baseFee + this.tip) / ADAPTER_DISCOUNT };
     return this.legacy ? { gasPrice: 2n * GWEI } : { baseFee: this.baseFee, tip: this.tip, gasPrice: this.baseFee + this.tip };
   }
   async l1Fee() {
@@ -57,11 +65,11 @@ class FakeChain implements EvmRpc {
   }
   async sendRaw(raw: string) {
     this.broadcasts++;
-    const tx = Transaction.from(raw);
+    const tx = decode(raw);
     if (this.receipts.has(tx.hash!) || this.mempool.has(tx.hash!)) throw new RpcError("already known");
     if (tx.nonce < (this.mined.get(tx.from!) ?? 0)) throw new RpcError("nonce too low");
     const outcome = this.onSend(tx);
-    if (outcome === "refuse") throw new RpcError("insufficient funds for gas * price + value");
+    if (outcome === "refuse") throw new RpcError(this.refusal);
     if (outcome === "timeout") throw new Error("The operation was aborted due to timeout");
     this.mempool.set(tx.hash!, tx);
     if (outcome === "lost") throw new Error("fetch failed");
@@ -78,8 +86,12 @@ class FakeChain implements EvmRpc {
       const from = tx.from!;
       if (tx.nonce !== (this.mined.get(from) ?? 0)) continue;
       const [to, amount] = ERC20.decodeFunctionData("transfer", tx.data) as unknown as [string, bigint];
-      const price = tx.type === 2 ? (this.baseFee + this.tip < tx.maxFeePerGas! ? this.baseFee + this.tip : tx.maxFeePerGas!) : tx.gasPrice!;
-      this.native.set(from, (this.native.get(from) ?? 0n) - (this.gas * price + this.l1));
+      const inUsdt = tx.type === CIP64_TYPE;
+      const market = (this.baseFee + this.tip) / (inUsdt ? ADAPTER_DISCOUNT : 1n);
+      const price = tx.maxFeePerGas ? (market < tx.maxFeePerGas ? market : tx.maxFeePerGas) : tx.gasPrice!;
+      // A fee-currency transaction pays in USDT (6 decimals) what the adapter prices in 18; it never touches the gas coin.
+      if (inUsdt) this.token.set(from, (this.token.get(from) ?? 0n) - (this.gas * price + 10n ** 12n - 1n) / 10n ** 12n);
+      else this.native.set(from, (this.native.get(from) ?? 0n) - (this.gas * price + this.l1));
       const ok = (this.token.get(from) ?? 0n) >= amount;
       if (ok) {
         this.token.set(from, this.token.get(from)! - amount);
@@ -128,6 +140,7 @@ describe("EVM USDT (WDK)", () => {
       expect(getAddress(c.usdt)).toBe(c.usdt);
       expect(c.decimals).toBe(id === "bsc" ? 18 : 6);
     }
+    expect(getAddress(EVM_CHAINS.celo!.feeCurrency!)).toBe(EVM_CHAINS.celo!.feeCurrency);
     expect(usdtUnits(5, 6)).toBe(5_000_000n);
     expect(usdtUnits(5, 18)).toBe(5n * 10n ** 18n);
     expect(usdtUnits(0.01, 6)).toBe(10_000n);
@@ -284,6 +297,128 @@ describe("EVM USDT (WDK)", () => {
   });
 });
 
+describe("Celo: gas paid in USDT (CIP-64)", () => {
+  const CELO_USDT = EVM_CHAINS.celo!.usdt;
+  const ADAPTER = EVM_CHAINS.celo!.feeCurrency!;
+  const sentTx = (c: FakeChain) => [...c.mempool.values()][0] as SignedCip64;
+
+  it("encodes a real mainnet transaction byte for byte", () => {
+    // A USDT transfer that paid its gas in USDT on Celo mainnet: its hash commits to every field.
+    const raw = cip64Serialized(
+      {
+        chainId: 42220, nonce: 479, maxPriorityFeePerGas: 57_435n, maxFeePerGas: 10_521_414_701n, gasLimit: 155_874n, to: CELO_USDT, value: 0n,
+        data: "0xa9059cbb0000000000000000000000007be752e51eb4e6762c458a0b71724646240ee42b00000000000000000000000000000000000000000000000000000000000f6950",
+        feeCurrency: ADAPTER,
+      },
+      { yParity: 1, r: 0xe42a8c8df1a7177e21880642b3ecd415900dc39dc931dd6dd3b64f1dbdddb951n, s: 0x31b56ed8f2ce0b214cdc2a0a84a3bd893001592bad42830c1f50773ae9f03e6dn },
+    );
+    const tx = parseCip64(raw);
+    expect(tx.hash).toBe("0x7e8a312bb94ced7135fa471edb3504eff075403fd9f88a4b5690cd72103c1961");
+    expect(tx.from.toLowerCase()).toBe("0x46a2edc9ea249854591e2a4de89de335e74aefc3");
+    expect({ chainId: tx.chainId, nonce: tx.nonce, feeCurrency: tx.feeCurrency, to: tx.to }).toEqual({ chainId: 42220n, nonce: 479, feeCurrency: ADAPTER, to: CELO_USDT });
+  });
+
+  it("signs it with the wallet's WDK key", async () => {
+    const s = await wdkSigner({ type: "mnemonic", mnemonic: MNEMONIC });
+    const raw = await s.signTransaction({
+      type: CIP64_TYPE, chainId: 42220, nonce: 0, maxPriorityFeePerGas: 1n, maxFeePerGas: 2n, gasLimit: 200_000n, to: CELO_USDT, value: 0n, data: "0x", feeCurrency: ADAPTER,
+    });
+    expect(raw.startsWith("0x7b")).toBe(true);
+    expect(parseCip64(raw).from).toBe(ME);
+    s.dispose();
+  });
+
+  it("quotes and pays with USDT alone: no CELO, the fee comes out of the USDT", async () => {
+    const { evm, chain } = await setup(["celo"], { usdt: 10_000_000n, native: 0n });
+    const q = await evm.quote("celo", TO, 5);
+    // 30% over 50,000 + the adapter's 85,000, at 2 × 0.05 + 0.005 gwei in the adapter's units.
+    expect(q.gasLimit).toBe(175_500n);
+    expect(q.feePerGas).toEqual({ type: 2, maxFeePerGas: 105_000_000n, maxPriorityFeePerGas: 5_000_000n });
+    expect(q.maxFee).toBe(roundUpFee(175_500n * 105_000_000n));
+
+    const sent = await evm.send("pay_1", q);
+    const tx = sentTx(chain);
+    expect({ type: tx.type, feeCurrency: tx.feeCurrency, from: tx.from, to: tx.to, chainId: tx.chainId }).toEqual({ type: CIP64_TYPE, feeCurrency: ADAPTER, from: ME, to: CELO_USDT, chainId: 42220n });
+    chain.mine();
+    expect(await evm.status("pay_1")).toMatchObject({ status: "completed", txHash: sent.txHash, delivered: 5 });
+    expect(chain.token.get(TO)).toBe(5_000_000n);
+    expect(chain.token.get(ME)).toBe(5_000_000n - (50_000n * 55_000_000n + 10n ** 12n - 1n) / 10n ** 12n);
+    expect(chain.native.get(ME)).toBe(0n);
+  });
+
+  it("needs the USDT to cover the payment and its fee", async () => {
+    const { evm } = await setup(["celo"], { usdt: 5_000_000n, native: 10n ** 18n });
+    await expect(evm.quote("celo", TO, 5)).rejects.toThrow(/Not enough USDT on Celo for the payment and its network fee/);
+    expect((await evm.quote("celo", TO, 4.99)).units).toBe(4_990_000n);
+  });
+
+  it.each(["insufficient fee-currency balance: required 4203243100000000, available 0 for sender 0xabc in fee-currency 0xdef", "unregistered fee-currency address 0xabc"])(
+    "treats Celo's refusal as not sent: %s",
+    async (refusal) => {
+      const { evm, chain } = await setup(["celo"], { native: 0n });
+      chain.onSend = () => "refuse";
+      chain.refusal = refusal;
+      await expect(evm.send("pay_1", await evm.quote("celo", TO, 5))).rejects.toThrow(/Celo refused the USDT payment.*Nothing was sent/);
+      expect(evm.notSent("pay_1")).toBe(true);
+    },
+  );
+
+  it("sends one transaction even when the broadcast answer was lost", async () => {
+    const { evm, chain } = await setup(["celo"], { native: 0n });
+    chain.onSend = () => "lost";
+    await expect(evm.send("pay_1", await evm.quote("celo", TO, 5))).rejects.toThrow(/fetch failed/);
+    chain.onSend = () => "ok";
+    expect((await evm.send("pay_1", await evm.quote("celo", TO, 5))).status).toBe("pending");
+    expect(chain.mempool.size).toBe(1);
+    chain.mine();
+    expect(chain.token.get(TO)).toBe(5_000_000n);
+  });
+
+  it("won't send if what was signed names another fee currency", async () => {
+    const { evm, chain, dir } = await setup(["celo"], { native: 0n });
+    const real = await wdkSigner({ type: "mnemonic", mnemonic: MNEMONIC });
+    const swapped = new EvmUsdt({
+      signer: { address: real.address, dispose: () => real.dispose(), signTransaction: (tx) => real.signTransaction(tx.type === CIP64_TYPE ? { ...tx, feeCurrency: CELO_USDT } : tx) },
+      chains: [EVM_CHAINS.celo!],
+      rpc: () => chain,
+      dataDir: dir,
+    });
+    await expect(swapped.send("pay_1", await evm.quote("celo", TO, 5))).rejects.toThrow(/doesn't match the payment/);
+    expect(chain.broadcasts).toBe(0);
+    expect(swapped.has("pay_1")).toBe(false);
+    real.dispose();
+  });
+
+  it("refuses rather than guess if Celo starts charging an L1 fee", async () => {
+    const { evm, chain } = await setup(["celo"], { native: 0n });
+    chain.l1 = 1n;
+    await expect(evm.quote("celo", TO, 5)).rejects.toThrow(/L1 fee this wallet can't price in USDT/);
+  });
+
+  it("shows the fee in USDT through the whole payment flow", async () => {
+    const { evm, chain } = await setup(["celo"], { usdt: 10_000_000n, native: 0n });
+    const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000, feeSats: 3 }), evm, async () => ({ usd: 1 }));
+    const channel = new Capture();
+    const service = new PaymentService({ store: new Store(":memory:"), wallet: async () => wallet, approvalMode: "code", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [channel] });
+    service.attachWallet(wallet);
+
+    const quote = await service.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "celo" });
+    expect(quote.payout).toMatchObject({ chain: "celo", estimated_out: 5, service_fee_asset: "USDT", paid_from: "evm_usdt" });
+    expect(quote.summary).toMatch(/Network fee: at most [\d.]+ USDT \(under \$0\.01\)/);
+    const pending = await service.pay(quote.quote_id);
+    expect((await service.confirm(pending.payment_id, channel.last!)).status).toBe("pending");
+    chain.mine();
+    await service.reconcile(wallet, pending.payment_id);
+    expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", payout: { status: "completed", delivered: 5 } });
+
+    const bal = await service.balance();
+    expect(bal.evm_usdt!.chains[0]).toMatchObject({ chain: "celo", gas: "paid from USDT", gas_coin: "USDT" });
+    const fund = await service.fund("evm_usdt");
+    expect(fund.chains![0]).toMatchObject({ chain: "celo", gas_coin: "USDT (fees come out of the USDT balance)" });
+    expect(fund.instructions).toContain("No gas coin needed on Celo");
+  });
+});
+
 class Capture implements CodeChannel {
   readonly name = "test";
   last?: string;
@@ -369,6 +504,19 @@ describe("paying from the EVM USDT balance", () => {
     store.db.prepare("UPDATE quotes SET payout_service_fee = 1 WHERE id = ?").run(quote.quote_id);
     const sent = await service.confirm(pending.payment_id, channel.last!);
     expect(sent.error).toMatch(/no longer matches what was approved/);
+    expect(chain.broadcasts).toBe(0);
+  });
+
+  it("refuses at send time if the fee would be charged in another asset than approved", async () => {
+    const quote = await service.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "plasma" });
+    const pending = await service.pay(quote.quote_id);
+    const prepare = wallet.prepareSend.bind(wallet);
+    wallet.prepareSend = async (...args) => {
+      const p = await prepare(...args);
+      return { ...p, payout: { ...p.payout!, serviceFeeAsset: "USDT" } };
+    };
+    const sent = await service.confirm(pending.payment_id, channel.last!);
+    expect(sent.error).toMatch(/network fee's asset changed/);
     expect(chain.broadcasts).toBe(0);
   });
 

@@ -74,25 +74,25 @@ async function payNow(chain: string, to: string, usd: number) {
 try {
   switch (cmd) {
     case "info": {
-      console.log(`address: ${evm.address}   <- send USDT (and a little gas coin) here, on any chain below`);
+      console.log(`address: ${evm.address}   <- send USDT here on any chain below (plus a little gas coin, except on Celo and Stable)`);
       const bals = await evm.balances();
       const usd = await prices([...new Set(evm.chains.map((c) => c.gasPriceId))]);
-      // What a plain USDT transfer would be capped at now (≈55k gas), from each chain's live fee data.
+      // What a plain USDT transfer would be capped at now, from each chain's live fee data (Celo's limit includes its fee adapter's gas).
       const rows = [];
       for (const c of evm.chains) {
         const b = bals.find((x) => x.chain === c.id)!;
         let cap = "?";
         try {
           const rpc = jsonRpc(c.rpc);
-          const f = await rpc.fees();
+          const f = await rpc.fees(c.feeCurrency);
           const perGas = !c.legacy && f.baseFee !== undefined ? f.baseFee * 2n + f.tip! : (f.gasPrice * 12n) / 10n;
-          const wei = roundUpFee(72_000n * perGas);
+          const wei = roundUpFee((c.feeCurrency ? 192_000n : 72_000n) * perGas);
           const price = usd[c.gasPriceId];
           cap = `${gasText(wei)} ${c.gas}${price ? ` (≈ $${(Number(gasText(wei)) * price).toPrecision(2)})` : ""}`;
         } catch (err) {
           cap = `unavailable (${(err as Error).message.slice(0, 50)})`;
         }
-        rows.push(`${c.id.padEnd(10)} USDT ${String(b.usdt ?? "?").padEnd(10)} ${b.gasFromUsdt ? "gas from USDT0".padEnd(22) : `gas ${String(b.gas ?? "?").padEnd(12)} ${c.gas.padEnd(5)}`}  fee cap now ≈ ${cap}`);
+        rows.push(`${c.id.padEnd(10)} USDT ${String(b.usdt ?? "?").padEnd(10)} ${b.gasFromUsdt ? `gas from ${c.gas}`.padEnd(22) : `gas ${String(b.gas ?? "?").padEnd(12)} ${c.gas.padEnd(5)}`}  fee cap now ≈ ${cap}`);
       }
       console.log(rows.join("\n"));
       console.log(`test wallet: ${dir}`);
@@ -108,7 +108,7 @@ try {
       const c = evm.chain(arg1!);
       const b = (await evm.balances()).find((x) => x.chain === c.id);
       if (b?.usdt == null) throw new Error(`Couldn't read the USDT balance on ${c.name}.`);
-      // Whole cents (the service pays dollar amounts); on Stable the fee comes out of the same balance.
+      // Whole cents (the service pays dollar amounts); on Celo and Stable the fee comes out of the same balance.
       const left = Math.floor((b.usdt - (c.gasIsUsdt ? 0.01 : 0)) * 100) / 100;
       if (!(left >= 0.01)) throw new Error(`Nothing to sweep on ${c.name}: ${b.usdt} USDT.`);
       console.log(`sweeping ${left} USDT on ${c.name}`);

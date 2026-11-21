@@ -1,7 +1,7 @@
 /**
  * EVM chains the USDT balance holds and pays on. One key (m/44'/60'/0'/0/0)
  * has the same address on every chain; each chain keeps its own balance and
- * pays its network fees in its own gas coin.
+ * pays its network fees in its own gas coin, or in USDT on Celo and Stable.
  *
  * Token addresses are Tether's. USDT0 tokens were read on-chain from the OFT
  * contracts listed in @tetherto/wdk-protocol-bridge-usdt0-evm 1.0.0-beta.13,
@@ -34,8 +34,10 @@ export interface EvmChain {
   gasPriceId: string;
   /** No EIP-1559 fee market: legacy gasPrice transactions. */
   legacy?: boolean;
-  /** Fees come out of the USDT balance itself: Stable's gas coin is USDT0 (18-decimal native view of the same balance). */
+  /** Fees come out of the USDT balance itself: Stable's gas coin is USDT0 (18-decimal native view of the same balance), and Celo charges them through `feeCurrency`. */
   gasIsUsdt?: boolean;
+  /** Celo: the registered adapter that charges gas in USDT, in 18-decimal units (CIP-64 transactions). */
+  feeCurrency?: string;
   /** Charges an L1 data fee on top of gas, priced by OP_GAS_PRICE_ORACLE. */
   l1Fee?: boolean;
   /** Said to the human when the token isn't Tether's own. */
@@ -52,7 +54,10 @@ const chains: EvmChain[] = [
     id: "bsc", name: "BNB Smart Chain", chainId: 56, rpc: "https://bsc-dataseed.bnbchain.org", usdt: "0x55d398326f99059fF775485246999027B3197955", decimals: 18, gas: "BNB", gasPriceId: "binancecoin",
     note: "BNB Smart Chain's USDT is Binance-Peg USDT, issued by Binance, not Tether.",
   },
-  { id: "celo", name: "Celo", chainId: 42220, rpc: "https://forno.celo.org", usdt: "0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e", decimals: 6, gas: "CELO", gasPriceId: "celo", l1Fee: true },
+  {
+    id: "celo", name: "Celo", chainId: 42220, rpc: "https://forno.celo.org", usdt: "0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e", decimals: 6, gas: "USDT", gasPriceId: "usd", gasIsUsdt: true,
+    feeCurrency: "0x0E2A3e05bc9A16F5292A6170456A710cb89C6f72", l1Fee: true,
+  },
   { id: "plasma", name: "Plasma", chainId: 9745, rpc: "https://rpc.plasma.to", usdt: "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb", decimals: 6, gas: "XPL", gasPriceId: "plasma" },
   { id: "stable", name: "Stable", chainId: 988, rpc: "https://rpc.stable.xyz", usdt: "0x779Ded0c9e1022225f8E0630b35a9b54bE713736", decimals: 6, gas: "USDT0", gasPriceId: "usd", gasIsUsdt: true },
   { id: "berachain", name: "Berachain", chainId: 80094, rpc: "https://rpc.berachain.com", usdt: "0x779Ded0c9e1022225f8E0630b35a9b54bE713736", decimals: 6, gas: "BERA", gasPriceId: "berachain-bera" },

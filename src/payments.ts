@@ -343,7 +343,7 @@ export class PaymentService {
             : "") +
           (routes.some((r) => r.provider === EVM_USDT_PROVIDER)
             ? ' Routes with pay_from "evm_usdt" pay USDT from your EVM USDT balance on that chain: quote one with pay_from "evm_usdt", its chain and a usd amount. ' +
-              "The only fee is that chain's network fee, paid in its gas coin from the same address."
+              "The only fee is that chain's network fee, paid from the same address in its gas coin (in USDT on Celo and Stable)."
             : ""),
       };
     });
@@ -392,13 +392,15 @@ export class PaymentService {
         if (amountSats !== undefined || amountUsd !== undefined) throw new UserError("An EVM USDT deposit address takes no amount.");
         const req = await wallet.receive("evm_usdt");
         const chains = (req.chains ?? []).flatMap((id) => (EVM_CHAINS[id] ? [EVM_CHAINS[id]!] : []));
+        const usdtGas = chains.filter((c) => c.gasIsUsdt).map((c) => c.name);
         return {
           method,
           payment_request: req.paymentRequest,
-          chains: chains.map((c) => ({ chain: c.id, name: c.name, gas_coin: c.gasIsUsdt ? "USDT0 (fees come out of the USDT0 balance)" : c.gas, ...(c.note ? { note: c.note } : {}) })),
+          chains: chains.map((c) => ({ chain: c.id, name: c.name, gas_coin: c.gasIsUsdt ? `${c.gas} (fees come out of the ${c.gas} balance)` : c.gas, ...(c.note ? { note: c.note } : {}) })),
           instructions:
             "Send USDT to this address on any of the listed chains; each chain keeps its own balance. " +
             "Also send a little of that chain's gas coin (e.g. ETH on Arbitrum, POL on Polygon, XPL on Plasma) to the same address: it pays the network fee. " +
+            (usdtGas.length ? `No gas coin needed on ${usdtGas.join(" and ")}: fees there come out of the USDT. ` : "") +
             "Only USDT on the listed chains shows here. The same key controls this address on every EVM chain.",
         };
       }
@@ -1049,6 +1051,8 @@ export class PaymentService {
         }
         if (prepared.amountSats !== quote.amount_sats) return fail(`amount changed from ${fmtSats(quote.amount_sats)} to ${fmtSats(prepared.amountSats)}; quote again`);
         if (own) {
+          // The approved cap is a number in one asset: it says nothing about any other.
+          if (prepared.payout!.serviceFeeAsset !== quote.payout_fee_asset) return fail("the network fee's asset changed since the quote; quote again");
           // The fee is in its own asset (USDT, or a chain's gas coin): hold it to the fee the human approved, not to a sats value that moves with BTC.
           if (!(prepared.payout!.serviceFee <= (quote.payout_service_fee ?? -1))) {
             const where = own === "tron_usdt" ? "Tron" : chainName(quote.payout_chain);
@@ -1371,7 +1375,7 @@ function evmBalanceView(b: Balance["evmUsdt"]) {
   return {
     address: b.address,
     total_usdt: Math.round(total * 1e6) / 1e6,
-    chains: held.map((c) => ({ chain: c.chain, usdt: c.usdt, gas: c.gasFromUsdt ? "paid from USDT0" : c.gas, gas_coin: c.gasAsset })),
+    chains: held.map((c) => ({ chain: c.chain, usdt: c.usdt, gas: c.gasFromUsdt ? `paid from ${c.gasAsset}` : c.gas, gas_coin: c.gasAsset })),
     unreachable: b.chains.filter((c) => c.usdt === null).map((c) => c.chain),
     note: 'One address on every chain, each chain with its own balance. Chains not listed hold nothing, except any under unreachable, which didn\'t answer. Pay with pay_from "evm_usdt" and the chain.',
   };

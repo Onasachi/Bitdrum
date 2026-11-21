@@ -41,7 +41,7 @@ Environment:
   TRONGRID_API_KEY    Optional TronGrid key for the Tron USDT balance's lookups
   BITDRUM_EVM_CHAINS  "all", or e.g. "arbitrum,polygon,plasma": a USDT balance on EVM chains
                       (Tether WDK), one 0x address on all of them. Mainnet only. Fees are paid
-                      in each chain's gas coin. Chains: ${EVM_CHAIN_IDS.join(", ")}
+                      in each chain's gas coin (USDT on Celo and Stable). Chains: ${EVM_CHAIN_IDS.join(", ")}
   EVM_RPC_<CHAIN>     Optional RPC URL for one chain, e.g. EVM_RPC_ARBITRUM (default: a public one)
 
 Hosted mode (serve --http): anyone can create a wallet at the public URL.
