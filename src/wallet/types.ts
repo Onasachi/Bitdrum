@@ -106,6 +106,8 @@ export interface EvmUsdtChainBalance {
   gasFromUsdt?: boolean;
   /** Fees can be paid in the gas coin or in USDT (Celo). */
   gasOrUsdt?: boolean;
+  /** A second USDT contract: the chain whose network and gas coin it shares. */
+  variantOf?: string;
 }
 
 export interface PreparedSend {

@@ -68,7 +68,8 @@ export class WithEvmUsdt implements WalletProvider {
       throw err;
     });
     if (dest.family !== "evm") return base;
-    const own = this.evm.chains.map((c): PayoutRoute => ({ chain: c.id, asset: "USDT", provider: EVM_USDT_PROVIDER, decimals: c.decimals }));
+    const held = await this.evm.heldVariants();
+    const own = [...this.evm.chains.filter((c) => !c.variantOf), ...held].map((c): PayoutRoute => ({ chain: c.id, asset: "USDT", provider: EVM_USDT_PROVIDER, decimals: c.decimals }));
     return [...own, ...base];
   }
 
@@ -127,7 +128,7 @@ export class WithEvmUsdt implements WalletProvider {
 
   receive(method: FundingMethod, amountSats?: number, description?: string): Promise<FundingRequest> {
     if (method !== "evm_usdt") return this.base.receive(method, amountSats, description);
-    return Promise.resolve({ method, paymentRequest: this.evm.address, feeSats: 0, chains: this.evm.chains.map((c) => c.id) });
+    return Promise.resolve({ method, paymentRequest: this.evm.address, feeSats: 0, chains: this.evm.chains.filter((c) => !c.variantOf).map((c) => c.id) });
   }
 
   setStableBalance(enabled: boolean) {

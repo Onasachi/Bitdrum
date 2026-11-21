@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { EVM_CHAINS, EVM_CHAIN_IDS } from "./wallet/evm-chains.js";
+import { EVM_CHAIN_IDS } from "./wallet/evm-chains.js";
 
 export type Network = "mainnet" | "regtest";
 export type WalletBackend = "breez" | "wdk" | "fake";
@@ -132,7 +132,7 @@ function evmUsdtConfig(env: NodeJS.ProcessEnv): AppConfig["evmUsdt"] {
   const raw = env.BITDRUM_EVM_CHAINS?.trim();
   if (!raw) return undefined;
   const chains = raw.toLowerCase() === "all" ? [...EVM_CHAIN_IDS] : [...new Set(raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean))];
-  const unknown = chains.filter((id) => !EVM_CHAINS[id]);
+  const unknown = chains.filter((id) => !EVM_CHAIN_IDS.includes(id));
   if (unknown.length || chains.length === 0) {
     throw new Error(`BITDRUM_EVM_CHAINS: unknown chain ${unknown.join(", ") || "(none given)"}. Use "all" or a comma list of: ${EVM_CHAIN_IDS.join(", ")}.`);
   }

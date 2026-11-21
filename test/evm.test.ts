@@ -8,7 +8,7 @@ import { checkEnvNames, loadConfig } from "../src/config.js";
 import { Store } from "../src/db/index.js";
 import { PaymentService } from "../src/payments.js";
 import { FakeWallet } from "../src/wallet/fake.js";
-import { EVM_CHAINS, EVM_CHAIN_IDS, EVM_USDT_PROVIDER, type EvmChain } from "../src/wallet/evm-chains.js";
+import { EVM_CHAINS, EVM_CHAIN_IDS, EVM_USDT_PROVIDER, withVariants, type EvmChain } from "../src/wallet/evm-chains.js";
 import { CIP64_TYPE, cip64Serialized, parseCip64, type SignedCip64 } from "../src/wallet/celo-tx.js";
 import { EvmUsdt, RpcError, evmMasterSeed, feeChoice, gasToWei, roundUpFee, usdtUnits, wdkSigner, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
 import { WithEvmUsdt } from "../src/wallet/with-evm.js";
@@ -525,6 +525,74 @@ class Capture implements CodeChannel {
     this.body = body;
   }
 }
+
+describe("a network's second USDT contract", () => {
+  const dest = () => ({ type: "crosschain_address" as const, value: TO, family: "evm" as const });
+
+  it("is listed for the nine networks that have one, with its own checksummed address and decimals", () => {
+    const variants = Object.values(EVM_CHAINS).filter((c) => c.variantOf);
+    expect(variants.map((c) => c.variantOf).sort()).toEqual(["avalanche", "celo", "conflux", "flare", "mantle", "optimism", "rootstock", "sei", "xlayer"]);
+    for (const v of variants) {
+      const base = EVM_CHAINS[v.variantOf!]!;
+      expect(v.id).toBe(`${base.id}-bridged`);
+      expect(getAddress(v.usdt)).toBe(v.usdt);
+      expect(v.usdt).not.toBe(base.usdt);
+      expect({ chainId: v.chainId, rpc: v.rpc, gas: v.gas }).toEqual({ chainId: base.chainId, rpc: base.rpc, gas: base.gas });
+      expect(v.feeCurrency).toBeUndefined();
+    }
+    expect(EVM_CHAINS["conflux-bridged"]!.decimals).toBe(18);
+    expect(EVM_CHAINS["rootstock-bridged"]!.decimals).toBe(18);
+    expect(EVM_CHAIN_IDS.some((id) => id.endsWith("-bridged"))).toBe(false);
+    expect(withVariants(["celo", "arbitrum"])).toEqual(["celo", "celo-bridged", "arbitrum"]);
+    expect(() => loadConfig({ BITDRUM_EVM_CHAINS: "optimism-bridged" })).toThrow(/unknown chain/);
+  });
+
+  it("pays from its own contract, in its own decimals", async () => {
+    const { evm, chain } = await setup(["conflux-bridged"], { usdt: 7n * 10n ** 18n });
+    const q = await evm.quote("conflux-bridged", TO, 5);
+    expect(q.units).toBe(5n * 10n ** 18n);
+    await evm.send("pay_bridged", q);
+    const [tx] = [...chain.mempool.values()];
+    expect(tx!.to).toBe(EVM_CHAINS["conflux-bridged"]!.usdt);
+    expect(tx!.chainId).toBe(BigInt(EVM_CHAINS.conflux!.chainId));
+    chain.mine();
+    expect(await evm.status("pay_bridged")).toMatchObject({ status: "completed", delivered: 5 });
+  });
+
+  it("on Celo pays its fee in CELO: the USDT fee adapter only wraps the main token", async () => {
+    const { evm, chain } = await setup(["celo-bridged"]);
+    await expect(evm.quote("celo-bridged", TO, 1, undefined, "usdt")).rejects.toThrow(/in CELO only/);
+    const q = await evm.quote("celo-bridged", TO, 1);
+    expect(q.feeAsset).toBe("CELO");
+    expect(q.feeCurrency).toBeUndefined();
+    await evm.send("pay_celo_bridged", q);
+    expect([...chain.mempool.values()][0]!.type).toBe(2);
+  });
+
+  it("shows its balance on its own row, without counting the gas coin twice", async () => {
+    const { evm, chains } = await setup(["optimism", "optimism-bridged"], { usdt: 3_000_000n });
+    chains.get("optimism")!.token.set(ME, 0n);
+    const rows = await evm.balances();
+    expect(rows.find((r) => r.chain === "optimism")).toMatchObject({ usdt: 0, gas: 1 });
+    expect(rows.find((r) => r.chain === "optimism-bridged")).toMatchObject({ usdt: 3, gas: null, variantOf: "optimism" });
+  });
+
+  it("is offered as a route only while it holds something, and never for deposits", async () => {
+    const { evm, chains } = await setup(["optimism", "optimism-bridged"], { usdt: 3_000_000n });
+    const wallet = new WithEvmUsdt(new FakeWallet(), evm);
+    const offered = async () => (await wallet.listPayoutRoutes(dest())).filter((r) => r.provider === EVM_USDT_PROVIDER).map((r) => r.chain);
+    expect(await offered()).toEqual(["optimism", "optimism-bridged"]);
+    chains.get("optimism-bridged")!.token.set(ME, 0n);
+    expect(await offered()).toEqual(["optimism"]);
+    expect((await wallet.receive("evm_usdt")).chains).toEqual(["optimism"]);
+  });
+
+  it("is named when the main USDT is short, instead of saying the wallet has nothing", async () => {
+    const { evm, chains } = await setup(["optimism", "optimism-bridged"], { usdt: 3_000_000n });
+    chains.get("optimism")!.token.set(ME, 0n);
+    await expect(evm.quote("optimism", TO, 2)).rejects.toThrow(/holds 3 of Optimism's bridged USDT: quote with chain "optimism-bridged"/);
+  });
+});
 
 describe("paying from the EVM USDT balance", () => {
   let chain: FakeChain;
