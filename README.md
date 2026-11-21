@@ -64,9 +64,9 @@ Textile sends back the transaction to sign, and Bitdrum doesn't take its word fo
 
 ### Naira payouts, through Textile and Busha
 
-With swaps on and `BITDRUM_NAIRA_PAYOUTS=on`, Bitdrum can send cNGN on BNB Smart Chain to a Nigerian bank account. You see the account holder's name, the amount and the least the bank will receive, and approve with your passkey, which also accepts [Busha's terms](https://busha.io/terms-of-use). Only then does Bitdrum book the payout, check the booking against what you approved, and send the cNGN.
+With swaps on and `BITDRUM_NAIRA_PAYOUTS=on`, Bitdrum can send cNGN on BNB Smart Chain to a Nigerian bank account. Busha needs to know who is sending, so the first time you fill in your name, email, phone, date of birth and home address on your Bitdrum page and confirm them with your passkey. After that, for each payout you see the account holder's name, the amount and the least the bank will receive, and approve with your passkey, which also accepts [Busha's terms](https://busha.io/terms-of-use). Only then does Bitdrum book the payout, check the booking against what you approved, and send the cNGN.
 
-Bitdrum keeps the transaction hash, the amounts, the status and Textile's transfer ID. It doesn't collect the sender's name, email, phone, birth date or ID, and it doesn't store the recipient's bank details: they pass through to Textile for that one payout. Payouts count against your spending limits. If Busha can't deliver, it returns the cNGN to your wallet.
+Bitdrum keeps the transaction hash, the amounts, the status and Textile's transfer ID. Your agent never sees your details, and Bitdrum stores none of them: Textile keeps your name, email and phone, and your date of birth and address go on to Busha. Bitdrum doesn't ask for ID documents, and it doesn't store the recipient's bank details: they pass through to Textile for that one payout. Payouts count against your spending limits. If Busha can't deliver, it returns the cNGN to your wallet.
 
 - *"Send 5,000 cNGN to my GTBank account."* (when payouts are enabled)
 
@@ -171,7 +171,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 | `quote_payment` | Amount in sats or USD, converted at the live rate; fees, payout estimate and limit check. `pay_from` picks the source balance (`sats`, `tron_usdt`, `evm_usdt`). Moves no money |
 | `pay` | Start a payment; the human approves it |
 | `quote_swap` / `swap` / `swap_status` | Swap USDT and cNGN inside the wallet, when enabled. The human approves every swap |
-| `find_naira_bank` / `quote_naira_payout` / `naira_payout` / `naira_payout_status` | Send cNGN to a Nigerian bank account, when enabled. The human approves every payout |
+| `find_naira_bank` / `naira_sender_details` / `quote_naira_payout` / `naira_payout` / `naira_payout_status` | Send cNGN to a Nigerian bank account, when enabled. The human approves every payout |
 | `payment_status` / `get_receipt` / `list_payments` | Status, receipt (sats, USD, fee, preimage or destination-chain tx), history |
 | `get_limits` / `set_limits` | Spending policy |
 | `confirm_payment` / `confirm_action` / `confirm_limits` | Code approval mode only (clients without a passkey page) |
