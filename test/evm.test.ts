@@ -284,6 +284,22 @@ describe("EVM USDT (WDK)", () => {
     ]);
   });
 
+  it("answers within one deadline when some chains hang", async () => {
+    const ids = ["arbitrum", "polygon", "plasma", "stable", "bsc", "celo", "sei", "monad"];
+    const { evm, chains } = await setup(ids);
+    for (const id of ["arbitrum", "polygon"]) chains.get(id)!.tokenBalance = () => new Promise(() => {});
+    vi.useFakeTimers();
+    try {
+      const reading = evm.balances();
+      await vi.advanceTimersByTimeAsync(8_000);
+      const rows = await reading;
+      expect(rows.map((r) => r.chain)).toEqual(ids);
+      expect(rows.filter((r) => r.usdt === null).map((r) => r.chain)).toEqual(["arbitrum", "polygon"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("is off unless BITDRUM_EVM_CHAINS names chains", () => {
     expect(loadConfig({}).evmUsdt).toBeUndefined();
     expect(loadConfig({ BITDRUM_EVM_CHAINS: "all" }).evmUsdt?.chains).toEqual([...EVM_CHAIN_IDS]);

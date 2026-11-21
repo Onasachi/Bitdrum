@@ -32,6 +32,7 @@ const JOURNAL_DIR = "evm-usdt-sends";
 /** A pending transaction is rebroadcast at most this often while its status is polled. */
 const REBROADCAST_SECS = 30;
 const BALANCE_CONCURRENCY = 6;
+/** How long a balance read waits for all chains together: get_balance must not wait on the slowest public RPC. */
 const BALANCE_TIMEOUT_MS = 8_000;
 
 const ERC20 = new Interface(["function transfer(address to, uint256 amount) returns (bool)", "function balanceOf(address owner) view returns (uint256)"]);
@@ -375,24 +376,42 @@ export class EvmUsdt {
     return c;
   }
 
-  /** USDT and gas coin on every enabled chain; a chain that doesn't answer reads null. */
+  /** USDT and gas coin on every enabled chain, within one deadline: a chain that hasn't answered by then reads null. */
   async balances(): Promise<EvmChainBalance[]> {
+    let expired = false;
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        expired = true;
+        reject(new Error("timeout"));
+      }, BALANCE_TIMEOUT_MS);
+    });
+    deadline.catch(() => {}); // Nothing may be racing it when it fires.
     const one = async (c: EvmChain): Promise<EvmChainBalance> => {
       const rpc = this.rpcFor(c);
       const flag = c.gasIsUsdt ? { gasFromUsdt: true } : c.feeCurrency ? { gasOrUsdt: true } : {};
-      let timer: NodeJS.Timeout | undefined;
-      const timeout = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("timeout")), BALANCE_TIMEOUT_MS)));
       try {
-        const [usdt, gas] = await Promise.race([Promise.all([rpc.tokenBalance(c.usdt, this.address), c.gasIsUsdt ? Promise.resolve(0n) : rpc.balance(this.address)]), timeout]);
+        if (expired) throw new Error("timeout");
+        const [usdt, gas] = await Promise.race([Promise.all([rpc.tokenBalance(c.usdt, this.address), c.gasIsUsdt ? Promise.resolve(0n) : rpc.balance(this.address)]), deadline]);
         return { chain: c.id, name: c.name, usdt: unitsToNumber(usdt, c.decimals), gas: c.gasIsUsdt ? null : unitsToNumber(gas, GAS_DECIMALS), gasAsset: c.gas, ...flag };
       } catch {
         return { chain: c.id, name: c.name, usdt: null, gas: null, gasAsset: c.gas, ...flag };
-      } finally {
-        clearTimeout(timer);
       }
     };
-    const out: EvmChainBalance[] = [];
-    for (let i = 0; i < this.chains.length; i += BALANCE_CONCURRENCY) out.push(...(await Promise.all(this.chains.slice(i, i + BALANCE_CONCURRENCY).map(one))));
+    // A pool, not fixed batches: one slow chain holds up only its own slot.
+    const out = new Array<EvmChainBalance>(this.chains.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < this.chains.length) {
+        const i = next++;
+        out[i] = await one(this.chains[i]!);
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(BALANCE_CONCURRENCY, this.chains.length) }, worker));
+    } finally {
+      clearTimeout(timer);
+    }
     return out;
   }
 
