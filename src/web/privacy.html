@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy policy · Bitdrum</title>
+<meta name="description" content="What personal data Bitdrum handles, why, who receives it, how long it's kept, and your rights.">
+<meta name="theme-color" content="#17140f">
+<link rel="icon" href="/assets/favicon.png" type="image/png">
+<link rel="preload" href="/assets/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/brand.css">
+<style>
+  html { scroll-behavior: smooth; }
+  body { background: var(--bg); color: var(--body); }
+  :target { scroll-margin-top: 20px; }
+  .wrap { width: 100%; max-width: 760px; margin: 0 auto; padding: 0 20px; }
+
+  .top { border-bottom: 1px solid var(--line); background: var(--surface); }
+  .top .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 68px; }
+  .top .lockup { font-size: 22px; }
+  .top .back { color: var(--muted); font-size: 15px; font-weight: 500; }
+  .top .back:hover { color: var(--ink); }
+
+  main.wrap { padding-top: 48px; padding-bottom: 72px; }
+  h1 { margin: 10px 0 12px; font-size: clamp(42px, 10vw, 68px); color: var(--ink); }
+  .updated { margin-bottom: 32px; color: var(--muted); font-size: 15px; }
+  h2 { margin: 48px 0 14px; font-size: 26px; line-height: 1.15; color: var(--ink); scroll-margin-top: 20px; }
+  h3 { margin: 0 0 6px; font-size: 18px; line-height: 1.25; color: var(--ink); }
+  section > p + p, section > ul + p, section > p + ul { margin-top: 12px; }
+  ul { margin: 0; padding-left: 20px; }
+  li + li { margin-top: 7px; }
+  a { overflow-wrap: anywhere; text-decoration: underline; text-underline-offset: 2px; }
+  strong { color: var(--ink); }
+
+  .short { padding: 22px 24px; border-radius: var(--radius-lg); background: var(--ink); color: #e9e3d9; }
+  .short h2 { margin: 0 0 12px; font-size: 22px; color: #f5f2ec; }
+  .short a { color: var(--gold); }
+
+  .toc { margin-top: 28px; padding: 18px 22px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+  .toc ol { margin: 0; padding-left: 22px; columns: 2; column-gap: 28px; font-size: 15px; }
+  .toc li { margin: 0 0 5px; break-inside: avoid; }
+  .toc a { color: var(--body); text-decoration: none; }
+  .toc a:hover { color: var(--accent); }
+
+  .cards { display: grid; gap: 12px; margin-top: 16px; }
+  .card { padding: 18px 20px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+  .card.key { border-color: var(--gold); border-width: 2px; }
+  .card > p { margin-bottom: 12px; }
+  dl { display: grid; grid-template-columns: 6.5em 1fr; gap: 7px 14px; margin: 0; font-size: 15px; }
+  dt { color: var(--muted); font-size: 14px; }
+  dd { margin: 0; min-width: 0; }
+  code { font-size: 14px; color: var(--ink); overflow-wrap: anywhere; }
+
+  .contact { margin-top: 48px; padding: 22px 24px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); }
+  .contact h2 { margin: 0 0 8px; font-size: 22px; }
+
+  @media (max-width: 560px) {
+    main.wrap { padding-top: 32px; }
+    .toc ol { columns: 1; }
+    dl { grid-template-columns: 1fr; gap: 1px; }
+    dd + dt { margin-top: 8px; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="lockup" href="/" aria-label="Bitdrum home" style="text-decoration:none">
+      <img class="mark" src="/assets/bitdrum-mark.png" alt="" width="28" height="28">
+      <span class="wordmark">bitdrum</span>
+    </a>
+    <a class="back" href="/" style="text-decoration:none">Back to Bitdrum</a>
+  </div>
+</header>
+
+<main class="wrap">
+  <p class="eyebrow">Legal</p>
+  <h1 class="display">Privacy policy</h1>
+  <p class="updated">Last updated 21 November 2026</p>
+
+  <section class="short">
+    <h2>The short version</h2>
+    <ul>
+      <li>Your wallet key comes from your passkey and is never saved. While your wallet is unlocked, our server holds it in memory to sign payments.</li>
+      <li>We ask for your name, email, phone, date of birth and home address only if you send Naira to a bank. We pass them to Textile and Busha and keep none of them.</li>
+      <li>We don't sell your data, and we don't use ads, analytics or tracking.</li>
+      <li>To see, correct or delete your data, email <a href="mailto:supports@crackedstudios.xyz">supports@crackedstudios.xyz</a>.</li>
+    </ul>
+  </section>
+
+  <nav class="toc" aria-label="Contents">
+    <ol>
+      <li><a href="#who">Who we are</a></li>
+      <li><a href="#data">What we handle and why</a></li>
+      <li><a href="#never">What we never collect</a></li>
+      <li><a href="#ai">Your AI app</a></li>
+      <li><a href="#recipients">Who receives your data</a></li>
+      <li><a href="#abroad">Transfers outside Nigeria</a></li>
+      <li><a href="#retention">How long we keep it</a></li>
+      <li><a href="#cookies">Cookies</a></li>
+      <li><a href="#automated">Automated decisions</a></li>
+      <li><a href="#rights">Your rights</a></li>
+      <li><a href="#complaints">Complaints</a></li>
+      <li><a href="#security">Security and breaches</a></li>
+      <li><a href="#children">Children</a></li>
+      <li><a href="#changes">Changes to this policy</a></li>
+    </ol>
+  </nav>
+
+  <section>
+    <h2 id="who">1. Who we are</h2>
+    <p>Bitdrum is run by <strong>Cracked Studios</strong>, in <strong>Kaduna, Nigeria</strong>. For the hosted service at bitdrum.xyz, Cracked Studios is the data controller: we decide how and why your personal data is used. You can reach us at <a href="mailto:supports@crackedstudios.xyz">supports@crackedstudios.xyz</a>.</p>
+    <p>This policy is written under the Nigeria Data Protection Act 2023. If you run the open-source version of Bitdrum on your own computer, we don't receive your data and this policy doesn't apply.</p>
+  </section>
+
+  <section>
+    <h2 id="data">2. What we handle and why</h2>
+    <p>Here is each kind of data, why we use it, our legal basis under section 25 of the Act, and how long we keep it.</p>
+    <div class="cards">
+      <article class="card">
+        <h3>Your account</h3>
+        <p>Your passkey's ID and public key, one-way fingerprints of your approval key, wallet and connection tokens, and when you joined and last used Bitdrum.</p>
+        <dl>
+          <dt>Why</dt><dd>To sign you in and check that approvals really come from you.</dd>
+          <dt>Legal basis</dt><dd>Contract: we need it to provide the wallet you asked for.</dd>
+          <dt>Kept</dt><dd>Until you ask us to delete your account.</dd>
+        </dl>
+      </article>
+      <article class="card">
+        <h3>Your payments and balances</h3>
+        <p>Balances, amounts, fees, exchange rates, status, destination addresses, memos, receipts and transaction references for payments, swaps and payouts, plus your spending limits.</p>
+        <dl>
+          <dt>Why</dt><dd>To carry out payments, show your history and apply your limits.</dd>
+          <dt>Legal basis</dt><dd>Contract.</dd>
+          <dt>Kept</dt><dd>Until you ask us to delete your account. Payment and swap quotes you never used are removed after 7 days.</dd>
+        </dl>
+      </article>
+      <article class="card">
+        <h3>People you pay</h3>
+        <p>The names, payment addresses and notes you save for payees.</p>
+        <dl>
+          <dt>Why</dt><dd>So you can pay them by name.</dd>
+          <dt>Legal basis</dt><dd>Contract with you, and our legitimate interest in running the service.</dd>
+          <dt>Kept</dt><dd>Until you remove them or delete your account.</dd>
+        </dl>
+      </article>
+      <article class="card">
+        <h3>Activity log</h3>
+        <p>A record of what your AI app asked your wallet to do, and the result. Approval codes, page links and bank details are removed from it.</p>
+        <dl>
+          <dt>Why</dt><dd>To keep your wallet secure and look into problems.</dd>
+          <dt>Legal basis</dt><dd>Legitimate interests: security and preventing fraud.</dd>
+          <dt>Kept</dt><dd>The newest 20,000 entries for each wallet, until you ask us to delete your account.</dd>
+        </dl>
+      </article>
+      <article class="card key">
+        <h3>Your details for Naira payouts</h3>
+        <p>Your first and last name, email, phone number, date of birth and home address. You don't have to give these, but Busha can't pay a bank without them.</p>
+        <dl>
+          <dt>Why</dt><dd>Busha, which pays the bank, must know who is sending. We ask once per wallet.</dd>
+          <dt>Legal basis</dt><dd>Your consent on the form, and the contract to carry out the payout you asked for.</dd>
+          <dt>Kept</dt><dd><strong>We keep none of it.</strong> It passes through our server's memory on its way to Textile. Textile keeps your name, email and phone. Your date of birth and address go on to Busha.</dd>
+        </dl>
+      </article>
+      <article class="card key">
+        <h3>Bank details of the person you're paying</h3>
+        <p>Their bank, account number and account holder's name.</p>
+        <dl>
+          <dt>Why</dt><dd>To check the account, show you who you're paying and make the payout.</dd>
+          <dt>Legal basis</dt><dd>Contract.</dd>
+          <dt>Kept</dt><dd><strong>Never saved.</strong> Held in memory for that payout, and gone when it ends or your wallet closes.</dd>
+        </dl>
+      </article>
+      <article class="card">
+        <h3>Connection data</h3>
+        <p>Your IP address and basic request details, such as your browser.</p>
+        <dl>
+          <dt>Why</dt><dd>To deliver the site and stop abuse, such as repeated sign-in attempts.</dd>
+          <dt>Legal basis</dt><dd>Legitimate interests: security.</dd>
+          <dt>Kept</dt><dd>Bitdrum holds IP addresses in memory only, never in its database or logs. Render and Cloudflare keep their own logs under their policies.</dd>
+        </dl>
+      </article>
+      <article class="card">
+        <h3>Messages you send us</h3>
+        <p>Your email address and what you write.</p>
+        <dl>
+          <dt>Why</dt><dd>To answer you.</dd>
+          <dt>Legal basis</dt><dd>Legitimate interests.</dd>
+          <dt>Kept</dt><dd>Until your request is dealt with, and for as long as we need a record of it.</dd>
+        </dl>
+      </article>
+    </div>
+  </section>
+
+  <section>
+    <h2 id="never">3. What we never collect</h2>
+    <ul>
+      <li>Your Face ID, fingerprint or device PIN. They stay on your device.</li>
+      <li>Your passkey's private key.</li>
+      <li>Your recovery phrase. It is worked out and shown only in your browser.</li>
+      <li>ID documents or selfies.</li>
+      <li>Advertising or analytics data.</li>
+    </ul>
+    <p>Your wallet key is never saved to disk. On our hosted service, our server holds it in memory while your wallet is unlocked so it can sign payments. Idle wallets close after 20 minutes.</p>
+  </section>
+
+  <section>
+    <h2 id="ai">4. Your AI app</h2>
+    <p>Bitdrum works through an AI app such as Claude. That app sees what you type and what Bitdrum returns to it: your balances, payment history, payee names and any bank account number you give it. It doesn't receive the details you enter on Bitdrum's payout form. Your AI provider handles this data under its own privacy policy.</p>
+  </section>
+
+  <section>
+    <h2 id="recipients">5. Who receives your data</h2>
+    <p>We share data only with the companies needed to do what you ask:</p>
+    <ul>
+      <li><strong><a href="https://textilecredit.com" rel="noopener">Textile</a></strong> provides swaps and Naira payouts. It receives your wallet address, amounts, your payout details and the recipient's bank details.</li>
+      <li><strong>Busha Digital Limited</strong>, in Nigeria, pays the bank. It receives your payout details and the recipient's bank details. Read <a href="https://busha.io/privacy-policy" rel="noopener">Busha's privacy policy</a>.</li>
+      <li><strong>Breez, its cross-chain payment partners, and the Spark and Lightning networks</strong> move your Bitcoin and cross-chain payments. They see amounts, destinations and wallet identifiers.</li>
+      <li><strong>Blockchains and their node providers</strong>, such as BNB Chain and Celo, record stablecoin payments. Your wallet address and transactions on them are public and permanent.</li>
+      <li><strong>Render</strong> hosts our servers and stores backups. Read <a href="https://render.com/privacy" rel="noopener">Render's privacy policy</a>.</li>
+      <li><strong>Cloudflare</strong> protects and delivers the site, and sees IP addresses and request details. Read <a href="https://www.cloudflare.com/privacypolicy/" rel="noopener">Cloudflare's privacy policy</a>.</li>
+      <li><strong>Our email provider</strong> delivers and stores the messages you send us.</li>
+      <li><strong>Regulators, courts and law enforcement</strong>, only when the law requires it.</li>
+    </ul>
+    <p>Price services such as CoinGecko and DefiLlama receive token lookups only, with no personal data. We don't sell your data or share it for advertising.</p>
+  </section>
+
+  <section>
+    <h2 id="abroad">6. Transfers outside Nigeria</h2>
+    <p>Render, Cloudflare and some of the networks above operate outside Nigeria, so your data may be processed in countries that may not protect it to the same standard. We do this only where it is necessary to provide the service you asked for, as section 43(1)(b) of the Act allows.</p>
+  </section>
+
+  <section>
+    <h2 id="retention">7. How long we keep it</h2>
+    <p>Section 2 gives the period for each kind of data. Our storage also has daily backups, kept for 7 days, so data we delete can remain in a backup for up to 7 days. Payments recorded on a public blockchain or payment network can't be deleted by anyone.</p>
+  </section>
+
+  <section>
+    <h2 id="cookies">8. Cookies</h2>
+    <p>We use three small cookies, all needed for safe sign-in. We use no advertising or analytics cookies.</p>
+    <div class="cards">
+      <article class="card">
+        <h3><code>__Host-bd_browser</code></h3>
+        <dl>
+          <dt>Purpose</dt><dd>Security: makes sure a sign-in can only be finished in the browser that started it.</dd>
+          <dt>Lasts</dt><dd>1 hour.</dd>
+        </dl>
+      </article>
+      <article class="card">
+        <h3><code>bd_csrf</code></h3>
+        <dl>
+          <dt>Purpose</dt><dd>Security: protects the page that connects Bitdrum to your AI app from forged requests.</dd>
+          <dt>Lasts</dt><dd>30 minutes.</dd>
+        </dl>
+      </article>
+      <article class="card">
+        <h3><code>bd_wallet</code></h3>
+        <dl>
+          <dt>Purpose</dt><dd>Protects your access: remembers that this browser already has a wallet, so Bitdrum offers sign-in first and you don't create a second, empty wallet by mistake. It holds only the value 1.</dd>
+          <dt>Lasts</dt><dd>2 years.</dd>
+        </dl>
+      </article>
+    </div>
+    <p style="margin-top:12px">You can clear or block these in your browser settings, but signing in may not work without them.</p>
+  </section>
+
+  <section>
+    <h2 id="automated">9. Automated decisions</h2>
+    <p>Bitdrum automatically checks spending limits, prices and payout bookings, and can stop a transaction that fails those checks. It doesn't profile you or score you as a person. If a check stopped your payment and you think that was wrong, contact us and a person will review it. Busha may make its own decisions about whether to accept a payout.</p>
+  </section>
+
+  <section>
+    <h2 id="rights">10. Your rights</h2>
+    <p>Under the Act you can:</p>
+    <ul>
+      <li>ask what data we hold about you and get a copy;</li>
+      <li>have wrong or out-of-date data corrected;</li>
+      <li>have your data deleted;</li>
+      <li>limit how we use it while a request or objection is being resolved;</li>
+      <li>receive your data in a machine-readable format, or have it sent to another provider;</li>
+      <li>withdraw your consent at any time;</li>
+      <li>object to how we use your data; and</li>
+      <li>ask for a person to review a decision made automatically.</li>
+    </ul>
+    <p>Email <a href="mailto:supports@crackedstudios.xyz">supports@crackedstudios.xyz</a> to use any of these. Because we don't keep your email address, we may ask you to prove the wallet is yours, for example by signing in with your passkey. We'll reply as soon as we can, and within 30 days.</p>
+    <p><strong>Before you delete your account, save your recovery phrase.</strong> Deleting your data from our server doesn't move your funds, but it removes your payment history and saved payees, and we can't restore them. Textile and Busha keep their own records, so contact them as well.</p>
+  </section>
+
+  <section>
+    <h2 id="complaints">11. Complaints</h2>
+    <p>If you're unhappy with how we've handled your data, you can tell us first, but you don't have to. You have the right to complain to the <a href="https://ndpc.gov.ng" rel="noopener">Nigeria Data Protection Commission</a> at any time.</p>
+  </section>
+
+  <section>
+    <h2 id="security">12. Security and breaches</h2>
+    <p>We protect your data with encrypted connections, passkey sign-in and by storing as little as we can. No system is perfectly secure. If a breach is likely to put your rights at risk, we'll report it to the Commission within 72 hours. If it puts you at high risk, we'll tell you immediately. Because we don't keep your email address, we may do that through this website.</p>
+  </section>
+
+  <section>
+    <h2 id="children">13. Children</h2>
+    <p>Bitdrum is only for people aged 18 or over. If you believe a child has given us their details, contact us and we'll delete them.</p>
+  </section>
+
+  <section>
+    <h2 id="changes">14. Changes to this policy</h2>
+    <p>If this policy changes, we'll update this page and the date at the top.</p>
+  </section>
+
+  <section class="contact">
+    <h2>Contact us</h2>
+    <p>Cracked Studios, Kaduna, Nigeria<br><a href="mailto:supports@crackedstudios.xyz">supports@crackedstudios.xyz</a></p>
+  </section>
+</main>
+</body>
+</html>

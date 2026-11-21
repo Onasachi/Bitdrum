@@ -56,7 +56,7 @@
   </div>
   <div id="view"><h1>Connecting…</h1><p class="status">Waiting for the Bitdrum server.</p></div>
   <p class="foot">Approvals happen only here, with your passkey. Your AI agent can't approve on your behalf. Keep this tab open while the agent works.
-    <a id="backup-link" href="/recovery" target="_blank" rel="noopener">Save your recovery phrase</a></p>
+    <a id="backup-link" href="/recovery" target="_blank" rel="noopener">Save your recovery phrase</a> · <a href="https://bitdrum.xyz/privacy" target="_blank" rel="noopener">Privacy policy</a></p>
 </main>
 <script type="module">
   const CONFIG = __CONFIG__;
@@ -309,8 +309,13 @@
       }
       const accepted = el("input", { type: "checkbox", required: true });
       const consent = el("label", { className: "consent" });
-      const wording = el("span", {}, "I agree to share these details with Textile and Busha, and I accept ");
-      wording.append(el("a", { href: "https://busha.io/terms-of-use", target: "_blank", rel: "noopener" }, "Busha's terms"), ".");
+      const wording = el("span", {}, "I've read the ");
+      wording.append(
+        el("a", { href: "https://bitdrum.xyz/privacy", target: "_blank", rel: "noopener" }, "privacy policy"),
+        ". I agree to share these details with Textile and Busha, and I accept ",
+        el("a", { href: "https://busha.io/terms-of-use", target: "_blank", rel: "noopener" }, "Busha's terms"),
+        ".",
+      );
       consent.append(accepted, wording);
       form.append(consent);
 

@@ -17,6 +17,7 @@ import { createServer } from "./server.js";
 import { pageHeaders, sendNotice, serveAsset } from "./web/static.js";
 
 const LANDING_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "landing.html");
+const PRIVACY_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "privacy.html");
 const SIGNUPS_PER_IP_PER_HOUR = 10;
 /** Whatever addresses claim, sign-ups overall stay bounded. */
 const SIGNUPS_PER_HOUR = 300;
@@ -150,6 +151,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     allowToken: hourlyLimiter(1_200, 12_000, opts.trustedProxyIps) });
 
   const landing = landingPage(opts.origin);
+  const privacy = fs.readFileSync(PRIVACY_FILE, "utf8");
   const recovery = new RecoveryPage(hub.recoverySource());
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
@@ -280,6 +282,11 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
               return { show: connectorPrompt("Welcome back", mcpUrl(hub.registry.rotateToken(id)), apps > 0) };
             }, undefined, browser);
       res.writeHead(303, { Location: next }).end();
+      return;
+    }
+
+    if (p === "/privacy" && (req.method === "GET" || req.method === "HEAD")) {
+      res.writeHead(200, { ...pageHeaders(), "Cache-Control": "no-cache" }).end(privacy);
       return;
     }
 

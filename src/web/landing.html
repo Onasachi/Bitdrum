@@ -170,6 +170,11 @@
   .note b { color: var(--ink); }
 
   /* --- Footer --- */
+  /* Nigeria's data protection directive wants this seen without scrolling. Every cookie here is a necessary one, so there's nothing to accept. */
+  .cookie-note { padding: 8px 0; background: var(--ink); color: var(--bg); font-size: 13px; line-height: 1.4; text-align: center; }
+  .cookie-note a { color: var(--gold); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+  .cookie-note a:hover { color: var(--bg); }
+
   .site-footer { border-top: 1px solid var(--line); padding: 40px 0; }
   .site-footer .wrap { display: flex; flex-wrap: wrap; gap: 16px 32px; align-items: center; }
   .site-footer .lockup { font-size: 18px; margin-right: auto; }
@@ -180,6 +185,10 @@
 </style>
 </head>
 <body>
+
+<aside class="cookie-note" aria-label="Cookies and privacy">
+  <div class="wrap">Bitdrum only uses the cookies needed for safe sign-in. No ads or tracking. <a href="/privacy#cookies">Privacy policy</a></div>
+</aside>
 
 <header class="site-header">
   <div class="wrap">
@@ -411,6 +420,7 @@
     </span>
     <p>Built on Breez SDK and Spark for the Bitcoin Build-a-thon 2026.</p>
     <a href="/recovery">Recovery phrase</a>
+    <a href="/privacy">Privacy policy</a>
     <a href="https://bitbucket.org/crackedstudios/bitdrum">Source</a>
     <p>MIT licensed.</p>
   </div>
