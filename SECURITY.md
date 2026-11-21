@@ -4,6 +4,15 @@ Bitdrum treats the AI agent as untrusted: it may be prompt-injected, run command
 
 Report a vulnerability privately to the maintainers through Bitbucket rather than in a public issue.
 
+## Naira payouts (21 November 2026)
+
+Payouts have their own switch, `BITDRUM_NAIRA_PAYOUTS`, and are off by default. Unlike a swap this step isn't atomic: the wallet sends cNGN to a deposit address and Busha pays the bank.
+
+- **Approval comes first.** Nothing is booked, signed or sent until the human approves the account holder's name, the bank, the amount and the least the bank receives. A booking is then held to that approval: same amount, chain, token and account, a minimum the bank must get, and a valid deposit address. Any mismatch stops it before cNGN moves.
+- **Data.** The database keeps the amounts, status, transaction hash and Textile's transfer ID. Bank details stay in memory for one payout and are kept out of the database, journal, audit log and approval-code channels. No tool returns the account holder's name. It appears only on the approval page, which an agent holding that page's link could open.
+- **Outside text.** Textile's and Busha's messages never reach the agent. Bank and account names must look like names.
+- **Limits.** A payout counts against the hard per-payment and daily limits, at quote and again at send.
+
 ## Swaps (21 November 2026)
 
 Textile's API is treated as untrusted, because it supplies both the price and the transaction the wallet signs. Swaps stay off until `TEXTILE_LIVE_API` is set. A security review ran the real contracts on local forks of BNB Smart Chain and Celo and found nine issues. All nine are fixed, and the attacks were replayed against the fix.
@@ -111,6 +120,7 @@ Older cross-chain rows whose actual source principal was not saved temporarily r
 
 ## Known limits
 
+- **A Naira payout trusts Textile and Busha.** The deposit address can't be proved on-chain, so a compromised Textile could take the cNGN of a payout the human approved. No real payout has run yet, so the final rate is unconfirmed, and Textile's live API still lists customer details as required while its docs say a sell works without them. Whether payouts may run without collecting sender details is a compliance question for Textile or Busha.
 - **Swaps haven't run with real money yet.** The checks ran on local chain forks and in tests. Paying Celo gas in USDT during a swap has only run against a simulated chain. The price check relies on public price feeds, so if both were wrong in the same direction, a bad price could still pass within the 3% limit.
 - **The link is known to the agent.** Claude relays the passkey page link, so a client holding it can still see a prompt, or claim and decline it. That only blocks a payment, which an agent can always do by not passing the link on; it can't approve, unlock a different wallet, or answer a prompt the human's page holds.
 - **Stdio mode shares the machine with the agent** (C2, H6). As a stdio server, nothing Bitdrum stores can move money: auto-approve is off and every payment needs the passkey or the typed passphrase. But an agent that can read files can read the encrypted seed file (a mnemonic wallet is only as strong as its passphrase), and one that can write files can edit limits or swap in a wallet of its own. `scripts/install-service.sh` removes all of this by running Bitdrum as its own OS user (macOS launchd, Linux systemd), on localhost only, from a root-owned copy of the code and Node; it refuses folders anyone but root can write. Root on the machine can still do anything.

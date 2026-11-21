@@ -44,6 +44,7 @@ Environment:
                       in each chain's gas coin (USDT0 on Stable, CELO or USDT on Celo). Chains: ${EVM_CHAIN_IDS.join(", ")}
   EVM_RPC_<CHAIN>     Optional RPC URL for one chain, e.g. EVM_RPC_ARBITRUM (default: a public one)
   TEXTILE_LIVE_API    Textile API key: swaps between USDT and cNGN on bsc and celo (needs BITDRUM_EVM_CHAINS)
+  BITDRUM_NAIRA_PAYOUTS  on: payouts from cNGN to Nigerian banks through Busha (needs TEXTILE_LIVE_API and bsc)
 
 Hosted mode (serve --http): anyone can create a wallet at the public URL.
   BITDRUM_SECRET      Optional. Connector secret for the single pre-existing owner wallet

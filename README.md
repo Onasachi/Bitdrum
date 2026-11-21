@@ -62,6 +62,14 @@ With a [Textile](https://fx-docs.textilecredit.com/) API key, Bitdrum can swap b
 
 Textile sends back the transaction to sign, and Bitdrum doesn't take its word for it: it checks that the transaction calls Textile's known contract, spends no more than you approved and pays you at least your minimum, then simulates it before signing. It also compares Textile's price with independent market prices and refuses one more than 2% worse. Swaps are off until you set `TEXTILE_LIVE_API`.
 
+### Naira payouts, through Textile and Busha
+
+With swaps on and `BITDRUM_NAIRA_PAYOUTS=on`, Bitdrum can send cNGN on BNB Smart Chain to a Nigerian bank account. You see the account holder's name, the amount and the least the bank will receive, and approve with your passkey, which also accepts [Busha's terms](https://busha.io/terms-of-use). Only then does Bitdrum book the payout, check the booking against what you approved, and send the cNGN.
+
+Bitdrum keeps the transaction hash, the amounts, the status and Textile's transfer ID. It doesn't collect the sender's name, email, phone, birth date or ID, and it doesn't store the recipient's bank details: they pass through to Textile for that one payout. Payouts count against your spending limits. If Busha can't deliver, it returns the cNGN to your wallet.
+
+- *"Send 5,000 cNGN to my GTBank account."* (when payouts are enabled)
+
 ## What you can ask Claude
 
 - *"What's my Bitdrum balance?"* (in sats and Bitcoin USD)
@@ -163,6 +171,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 | `quote_payment` | Amount in sats or USD, converted at the live rate; fees, payout estimate and limit check. `pay_from` picks the source balance (`sats`, `tron_usdt`, `evm_usdt`). Moves no money |
 | `pay` | Start a payment; the human approves it |
 | `quote_swap` / `swap` / `swap_status` | Swap USDT and cNGN inside the wallet, when enabled. The human approves every swap |
+| `find_naira_bank` / `quote_naira_payout` / `naira_payout` / `naira_payout_status` | Send cNGN to a Nigerian bank account, when enabled. The human approves every payout |
 | `payment_status` / `get_receipt` / `list_payments` | Status, receipt (sats, USD, fee, preimage or destination-chain tx), history |
 | `get_limits` / `set_limits` | Spending policy |
 | `confirm_payment` / `confirm_action` / `confirm_limits` | Code approval mode only (clients without a passkey page) |
@@ -176,6 +185,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 - **USD₮ from your Tron balance** (`pay_from: "tron_usdt"`): the GasFree fee, in USD₮. No Bitdrum fee. The first payment from a new GasFree address also pays a one-time activation fee.
 - **USD₮ from your EVM balance** (`pay_from: "evm_usdt"`): the chain's gas. No Bitdrum fee. On Celo, `pay_fee_in` chooses whether gas comes out of USD₮ (CIP-64) or CELO.
 - **Swaps:** Textile's fee (0.02% on BNB Smart Chain and Celo), already inside the quoted price, plus the chain's gas. No Bitdrum fee.
+- **Naira payouts:** Busha's fee, already inside what the bank receives, plus BNB gas. No Bitdrum or Textile fee.
 - **Stablecoin payouts funded from your sats** (`pay_from: "sats"`): the provider's fee plus a **0.5% Bitdrum fee**, shown as the service fee in every quote and receipt.
 
 That 0.5% is charged by Breez under the partner program, not by this code. To set it, sign in to the Breez partner portal with the account that owns your `BREEZ_API_KEY`, set **Fee Percentage** (0.01–10%), and choose a **Payout Destination** (USDC on Solana or USDB on Spark). `BITDRUM_PARTNER_FEE_PCT` only labels the fee in quotes, so keep it equal to the portal value.
@@ -247,6 +257,7 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `BITDRUM_EVM_CHAINS` | — | Turns on the EVM USD₮ balance: `all`, or a list like `ethereum,plasma,stable`. Mainnet only. A value it doesn't recognize stops the server at startup |
 | `EVM_RPC_<CHAIN>` | a public RPC | Your own RPC URL for one chain, e.g. `EVM_RPC_ARBITRUM` |
 | `TEXTILE_LIVE_API` | — | Turns on swaps between USDT and cNGN. Needs mainnet and `BITDRUM_EVM_CHAINS` to include `bsc` or `celo` |
+| `BITDRUM_NAIRA_PAYOUTS` | off | `on` turns on payouts from cNGN to Nigerian banks. Needs `TEXTILE_LIVE_API` and `bsc` in `BITDRUM_EVM_CHAINS` |
 | `GASFREE_API_KEY` / `GASFREE_API_SECRET` | — | Turn on the Tron USD₮ balance; set both or neither. On regtest, `TESTNET_`-prefixed (Tron Nile) |
 | `TRONGRID_API_KEY` | — | Optional TronGrid key for Tron reads |
 | `WDK_API_KEY` | — | Optional key for Tether's WDK Indexer, used to confirm Tron USD₮ settlement |
