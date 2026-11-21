@@ -45,7 +45,8 @@
     <span class="wordmark">bitdrum</span>
   </div>
   <div id="view"><h1>Connecting…</h1><p class="status">Waiting for the Bitdrum server.</p></div>
-  <p class="foot">Approvals happen only here, with your passkey. Your AI agent can't approve on your behalf. Keep this tab open while the agent works.</p>
+  <p class="foot">Approvals happen only here, with your passkey. Your AI agent can't approve on your behalf. Keep this tab open while the agent works.
+    <a id="backup-link" href="/recovery" target="_blank" rel="noopener">Save your recovery phrase</a></p>
 </main>
 <script type="module">
   const CONFIG = __CONFIG__;
@@ -53,6 +54,18 @@
   if (CONFIG.factor === "passphrase") {
     document.querySelector(".foot").textContent =
       "Approvals happen only here, with your wallet passphrase. Your AI agent can't approve on your behalf. Keep this tab open while the agent works.";
+  }
+  // Tells this browser's next "connect" screen to lead with signing in. Holds nothing about the wallet.
+  function rememberWallet() {
+    const secure = location.protocol === "https:" ? "; Secure" : "";
+    document.cookie = `bd_wallet=1; Path=/; Max-Age=63072000; SameSite=Lax${secure}`;
+  }
+  // The passkey's name in the device's picker: the date tells two Bitdrum wallets apart.
+  const passkeyName = () => `${CONFIG.userName} wallet · ${new Date().toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`;
+  let lastUserId = null;
+  function renamePasskey(name) {
+    if (!name || !lastUserId || typeof PublicKeyCredential.signalCurrentUserDetails !== "function") return;
+    PublicKeyCredential.signalCurrentUserDetails({ rpId: CONFIG.rpId, userId: lastUserId, name, displayName: name }).catch(() => {});
   }
   const headers = { "x-bitdrum-token": CONFIG.token, "x-bitdrum-page": crypto.randomUUID() };
 
@@ -128,6 +141,7 @@
     const create = container.create.bind(container);
     let created = null;
     container.create = async (options) => (created = await create(options));
+    provider.userName = provider.userDisplayName = passkeyName();
     let out;
     try {
       out = await provider.createPasskey(exclude, salts);
@@ -171,6 +185,7 @@
     if (!prf || !prf.results || !prf.results.first) throw new Error("PRF not supported by authenticator");
     if (walletSalt && !prf.results.second) throw new Error("PRF not supported by authenticator");
     const r = credential.response;
+    if (r.userHandle) lastUserId = btoa(String.fromCharCode(...new Uint8Array(r.userHandle))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     return {
       prf: new Uint8Array(prf.results.first),
       ...(walletSalt ? { walletPrf: new Uint8Array(prf.results.second) } : {}),
@@ -189,7 +204,7 @@
         publicKey: {
           challenge: crypto.getRandomValues(new Uint8Array(32)),
           rp: { id: CONFIG.rpId, name: CONFIG.rpName },
-          user: { id: crypto.getRandomValues(new Uint8Array(16)), name: CONFIG.userName, displayName: CONFIG.userName },
+          user: { id: crypto.getRandomValues(new Uint8Array(16)), name: passkeyName(), displayName: passkeyName() },
           pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -8 }, { type: "public-key", alg: -257 }],
           authenticatorSelection: { residentKey: "required", userVerification: "required" },
           excludeCredentials: exclude.map((id) => ({ type: "public-key", id })),
@@ -223,6 +238,21 @@
   }
 
   async function handle(job) {
+    if (job.prompt.walletReady) rememberWallet();
+    renamePasskey(job.prompt.passkeyName);
+    if (job.method === "backup") {
+      return new Promise((resolve) => {
+        const open = el("a", { className: "btn btn-block btn-primary", href: "/recovery", target: "_blank", rel: "noopener" }, "Show my recovery phrase");
+        const next = el("button", { className: "btn btn-block btn-secondary" }, job.prompt.action);
+        next.onclick = async () => {
+          next.disabled = true;
+          await post(job, { ok: true, value: null });
+          resolve();
+        };
+        render({ title: job.prompt.title, detail: job.prompt.detail, button: open, secondary: next });
+        document.title = `• ${job.prompt.title}`;
+      });
+    }
     if (job.method === "redirect") {
       render({ title: job.prompt.title, detail: job.prompt.detail, tone: "ok" });
       await post(job, { ok: true, value: null });

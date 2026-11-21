@@ -476,7 +476,9 @@ export class OAuthServer {
       const csrf = randomToken();
       const secure = this.opts.origin.startsWith("https://") ? "; Secure" : "";
       res.setHeader("Set-Cookie", `${CSRF_COOKIE}=${csrf}; Path=/authorize; HttpOnly; SameSite=Lax; Max-Age=1800${secure}`);
-      return page(res, 200, consentPage(app, client.client_name, params, csrf));
+      // Set by the passkey page once this browser has had a wallet (see rememberWallet there).
+      const returning = /(?:^|;\s*)bd_wallet=1(?:;|$)/.test(req.headers.cookie ?? "");
+      return page(res, 200, consentPage(app, client.client_name, params, csrf, returning));
     }
 
     // Only the consent page itself may submit the choice (audit M13).
@@ -645,7 +647,7 @@ const BRAND = `<div class="lockup"><img class="mark" src="/assets/favicon.png" a
  * The consent screen names the app by where the code will be sent, never by
  * the name it registered with: any client can call itself "Claude" (audit H5).
  */
-function consentPage(app: ReturnType<typeof appFor>, claimedName: string | null, params: URLSearchParams, csrf: string): string {
+function consentPage(app: ReturnType<typeof appFor>, claimedName: string | null, params: URLSearchParams, csrf: string, returning = false): string {
   const keep = ["client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "state", "scope", "resource"];
   const hidden =
     keep.map((k) => (params.get(k) !== null ? `<input type="hidden" name="${k}" value="${esc(params.get(k)!)}">` : "")).join("") +
@@ -659,9 +661,13 @@ function consentPage(app: ReturnType<typeof appFor>, claimedName: string | null,
 <h1>Connect Bitdrum to ${esc(app.name)}</h1>
 <p>It can check your balance and request payments. Your existing limits and trusted-payee settings apply: if you enabled auto-approval, it can pay those payees within your limits. Other payments need your passkey.</p>
 ${where}
+${returning ? `<p class="dest">You've used Bitdrum in this browser. Sign in to open your wallet: creating another gives you a new, empty address.</p>` : ""}
 <form method="post" action="/authorize">${hidden}
-<button class="btn btn-block btn-primary" name="choice" value="signup">Create my wallet</button>
-<button class="btn btn-block btn-secondary" name="choice" value="signin">I have a wallet: sign in</button>
+${returning
+    ? `<button class="btn btn-block btn-primary" name="choice" value="signin">Sign in to my wallet</button>
+<button class="btn btn-block btn-secondary" name="choice" value="signup">Create a separate new wallet</button>`
+    : `<button class="btn btn-block btn-primary" name="choice" value="signup">Create my wallet</button>
+<button class="btn btn-block btn-secondary" name="choice" value="signin">I have a wallet: sign in</button>`}
 <button class="btn btn-block btn-quiet" name="choice" value="cancel">Cancel</button>
 </form>
 <small>Experimental: use small amounts. Your keys come from your passkey; while your wallet is unlocked, Bitdrum's server holds them in memory to make payments.</small>

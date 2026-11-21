@@ -10,6 +10,7 @@ import type { AppConfig } from "./config.js";
 import { errorMessage } from "./errors.js";
 import { Hub, OWNER_ID, connectorPrompt } from "./hosted.js";
 import { readBody, requestToken, serveSdkFile } from "./passkey/bridge.js";
+import { handleRecovery, recoveryPage } from "./passkey/recovery.js";
 import { OAuthServer } from "./oauth.js";
 import { log } from "./runtime.js";
 import { createServer } from "./server.js";
@@ -24,6 +25,8 @@ const SESSIONS_PER_USER = 10;
 /** Claude registers from shared servers, but identical registrations are deduplicated, so this only bites on junk. */
 const REGISTRATIONS_PER_IP_PER_HOUR = 60;
 const REGISTRATIONS_PER_HOUR = 1_000;
+const RECOVERY_LOOKUPS_PER_IP_PER_HOUR = 120;
+const RECOVERY_LOOKUPS_PER_HOUR = 10_000;
 
 const normalizedIp = (value: string) => value.startsWith("::ffff:") && net.isIP(value.slice(7)) === 4 ? value.slice(7) : value;
 
@@ -149,6 +152,8 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     allowToken: hourlyLimiter(1_200, 12_000, opts.trustedProxyIps) });
 
   const landing = landingPage(opts.origin);
+  const recovery = hub.recoverySource(hourlyLimiter(RECOVERY_LOOKUPS_PER_IP_PER_HOUR, RECOVERY_LOOKUPS_PER_HOUR, opts.trustedProxyIps));
+  const recoveryHtml = recoveryPage(recovery);
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
     // Reading a request body and opening a wallet can both wait on another
@@ -261,6 +266,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     if (p.startsWith("/sdk/")) return serveSdkFile(p.slice("/sdk/".length), res);
     // Brand stylesheet, fonts and mark: no session token, since subresource requests carry none.
     if (p.startsWith("/assets/")) return serveAsset(p.slice("/assets/".length), res);
+    if (handleRecovery(req, res, recovery, recoveryHtml)) return;
 
     if ((p === "/start" || p === "/signin") && req.method === "POST") {
       if (!allow(req)) {
