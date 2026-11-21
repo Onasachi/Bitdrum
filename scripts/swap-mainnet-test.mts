@@ -17,6 +17,7 @@ import { PaymentService } from "../src/payments.js";
 import { EVM_CHAINS } from "../src/wallet/evm-chains.js";
 import { EvmUsdt, coingeckoPrices } from "../src/wallet/evm.js";
 import { FakeWallet } from "../src/wallet/fake.js";
+import { marketPrices } from "../src/wallet/market.js";
 import { SWAP_VENUES, swapToken } from "../src/wallet/swap-pairs.js";
 import { SwapEngine } from "../src/wallet/swap.js";
 import { TextileClient } from "../src/wallet/textile.js";
@@ -32,7 +33,7 @@ const mnemonic = fs.readFileSync(mnemonicFile, "utf8").trim();
 
 const tokens = Object.fromEntries(Object.values(SWAP_VENUES).map((v) => [v.chain, v.tokens]));
 const evm = await EvmUsdt.connect({ seed: { type: "mnemonic", mnemonic }, chains: config.evmUsdt!.chains, rpc: config.evmUsdt!.rpc, dataDir: dir, tokens });
-const engine = new SwapEngine(evm, new TextileClient(config.textile.apiKey));
+const engine = new SwapEngine(evm, new TextileClient(config.textile.apiKey), marketPrices);
 const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000 }), evm, coingeckoPrices(), engine);
 const store = new Store(path.join(dir, "swap-test.db"));
 // The human approved this exact swap in chat before `swap` was run.

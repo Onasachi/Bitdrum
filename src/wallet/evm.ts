@@ -26,8 +26,12 @@ import type { EvmUsdtChainBalance, FeeChoice, WalletSeed } from "./types.js";
 const GAS_DECIMALS = 18;
 /** Headroom over the gas estimate: Arbitrum's includes an L1 part that moves between quote and inclusion. */
 const GAS_LIMIT_PCT = 130n;
-/** A different transaction holding our nonce, with no receipt for ours this long after: ours can never execute. */
-const NONCE_TAKEN_GRACE_SECS = 120;
+/**
+ * Our nonce is used but ours has no receipt. Usually that's a node running
+ * behind, and calling a paid transaction failed invites paying twice, so it
+ * takes this long before a payment counts as failed.
+ */
+const NONCE_TAKEN_GRACE_SECS = 24 * 3600;
 const JOURNAL_DIR = "evm-usdt-sends";
 /** A pending transaction is rebroadcast at most this often while its status is polled. */
 const REBROADCAST_SECS = 30;
@@ -72,6 +76,12 @@ export interface EvmRpc {
   balance(address: string): Promise<bigint>;
   tokenBalance(token: string, address: string): Promise<bigint>;
   allowance(token: string, owner: string, spender: string): Promise<bigint>;
+  /** A read-only contract call, at a given block when one is named. */
+  call(to: string, data: string, block?: number): Promise<string>;
+  /** The newest block this node has. */
+  head(): Promise<{ number: number; timestamp: number }>;
+  /** The code at an address: "0x" for a plain wallet. */
+  code(address: string): Promise<string>;
   nonce(address: string, tag: "latest" | "pending"): Promise<number>;
   /** With `feeCurrency`, includes the gas that currency's fee handling costs. */
   estimateGas(tx: { from: string; to: string; data: string; feeCurrency?: string }): Promise<bigint>;
@@ -103,11 +113,26 @@ export function jsonRpc(url: string, timeoutMs = 15_000): EvmRpc {
     if (typeof v !== "string" || !/^0x[0-9a-f]+$/i.test(v)) throw new Error(`${host}: unexpected value ${JSON.stringify(v)}`);
     return BigInt(v);
   };
-  const ethCall = async (to: string, data: string) => call("eth_call", [{ to, data }, "latest"]);
+  const ethCall = async (to: string, data: string, block?: number) => call("eth_call", [{ to, data }, block === undefined ? "latest" : `0x${block.toString(16)}`]);
   return {
     balance: async (address) => big(await call("eth_getBalance", [address, "latest"])),
     tokenBalance: async (token, address) => big(await ethCall(token, ERC20.encodeFunctionData("balanceOf", [address]))),
     allowance: async (token, owner, spender) => big(await ethCall(token, ERC20.encodeFunctionData("allowance", [owner, spender]))),
+    async call(to, data, block) {
+      const out = await ethCall(to, data, block);
+      if (typeof out !== "string") throw new Error(`${host}: unexpected call result`);
+      return out;
+    },
+    async head() {
+      const b = (await call("eth_getBlockByNumber", ["latest", false])) as { number?: string; timestamp?: string } | null;
+      if (!b?.number || !b.timestamp) throw new Error(`${host}: no latest block`);
+      return { number: Number(big(b.number)), timestamp: Number(big(b.timestamp)) };
+    },
+    async code(address) {
+      const out = await call("eth_getCode", [address, "latest"]);
+      if (typeof out !== "string") throw new Error(`${host}: unexpected code result`);
+      return out;
+    },
     nonce: async (address, tag) => Number(big(await call("eth_getTransactionCount", [address, tag]))),
     estimateGas: async (tx) => big(await call("eth_estimateGas", [{ ...tx, value: "0x0" }])),
     async fees(feeCurrency) {
@@ -199,6 +224,8 @@ export interface EvmSendStatus {
   delivered?: number;
   /** Fee actually paid, in 18-decimal units of the asset it was charged in. */
   feePaid?: bigint;
+  /** Our nonce is used and there's no receipt for ours. It may have mined on a node we can't see yet, so this is never final. */
+  nonceTaken?: boolean;
 }
 
 export type EvmChainBalance = EvmUsdtChainBalance;
@@ -342,6 +369,7 @@ export interface EvmUsdtOptions {
   now?: () => number;
   /** Other tokens to read with the balance, by chain name. */
   tokens?: Readonly<Record<string, ReadonlyArray<{ symbol: string; address: string; decimals: number }>>>;
+  log?: (msg: string) => void;
 }
 
 export class EvmUsdt {
@@ -350,6 +378,7 @@ export class EvmUsdt {
   private readonly signer: EvmSigner;
   readonly rpcFor: (chain: EvmChain) => EvmRpc;
   private readonly tokens: NonNullable<EvmUsdtOptions["tokens"]>;
+  private readonly log?: (msg: string) => void;
   private readonly dir: string;
   private readonly now: () => number;
   /** One send at a time: a nonce is read, signed and journaled before the next payment reads one. */
@@ -363,6 +392,7 @@ export class EvmUsdt {
     this.chains = opts.chains;
     this.rpcFor = opts.rpc;
     this.tokens = opts.tokens ?? {};
+    this.log = opts.log;
     this.dir = path.join(opts.dataDir, JOURNAL_DIR);
     this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
   }
@@ -383,7 +413,7 @@ export class EvmUsdt {
     };
     const networks = chains.filter((c) => !c.variantOf).length;
     o.log?.(`EVM USDT (WDK) ready on ${networks} chain${networks === 1 ? "" : "s"}`);
-    return new EvmUsdt({ signer, chains, rpc, dataDir: o.dataDir, tokens: o.tokens });
+    return new EvmUsdt({ signer, chains, rpc, dataDir: o.dataDir, tokens: o.tokens, log: o.log });
   }
 
   /** An enabled chain by Bitdrum name, e.g. "arbitrum". */
@@ -555,7 +585,10 @@ export class EvmUsdt {
     const estimating = rpc.estimateGas({ from: this.address, to, data, ...(feeCurrency ? { feeCurrency } : {}) }).catch((err) => {
       // The node ran it and it reverted (e.g. a frozen address): say so plainly.
       if (err instanceof RpcError) {
-        throw new UserError(data.startsWith(ERC20.getFunction("transfer")!.selector) ? `The USDT contract on ${c.name} would reject this transfer (${err.message}). Nothing was sent.` : `${c.name} would reject this transaction (${err.message}). Nothing was sent.`);
+        if (data.startsWith(ERC20.getFunction("transfer")!.selector)) throw new UserError(`The USDT contract on ${c.name} would reject this transfer (${err.message}). Nothing was sent.`);
+        // A revert reason can be written by whoever built the call: it stays out of what the agent reads.
+        this.log?.(`${c.name} rejected a contract call: ${JSON.stringify(err.message).slice(0, 300)}`);
+        throw new UserError(`${c.name} would reject this transaction. Nothing was sent.`);
       }
       throw err;
     });
@@ -639,7 +672,11 @@ export class EvmUsdt {
       if (ALREADY_KNOWN.test(errorMessage(err))) return { status: "pending", txHash: tx.hash };
       if (err instanceof RpcError && REFUSED.test(err.message)) {
         this.write(key, { ...entry, notSent: true });
-        throw new UserError(`${c.name} refused the ${q.call ? "transaction" : "USDT payment"} (${err.message}). Nothing was sent.`);
+        if (q.call) {
+          this.log?.(`${c.name} refused a contract call: ${JSON.stringify(err.message).slice(0, 300)}`);
+          throw new UserError(`${c.name} refused the transaction. Nothing was sent.`);
+        }
+        throw new UserError(`${c.name} refused the USDT payment (${err.message}). Nothing was sent.`);
       }
       // Ambiguous (timeout, 5xx): it may be in a mempool. It stays journaled; status() rebroadcasts it.
       throw err;
@@ -673,14 +710,11 @@ export class EvmUsdt {
       // Our nonce is used, yet ours has no receipt. A lagging node can look like this: allow a grace period,
       // and if the node says ours was mined, wait for its receipt.
       if (typeof (await rpc.txBlock(e.txHash)) === "number") return { status: "pending", txHash: e.txHash };
-      if (e.nonceTakenAt === undefined) {
-        this.write(key, { ...e, nonceTakenAt: this.now() });
-        return { status: "pending", txHash: e.txHash };
-      }
-      if (this.now() - e.nonceTakenAt < NONCE_TAKEN_GRACE_SECS) return { status: "pending", txHash: e.txHash };
-      const outcome = { status: "failed" as const };
-      this.write(key, { ...e, outcome });
-      return done(outcome);
+      const takenAt = e.nonceTakenAt ?? this.now();
+      if (e.nonceTakenAt === undefined) this.write(key, { ...e, nonceTakenAt: takenAt });
+      if (this.now() - takenAt < NONCE_TAKEN_GRACE_SECS) return { status: "pending", txHash: e.txHash, nonceTaken: true };
+      // Not written down as final: if a node shows our receipt later, the receipt wins.
+      return { status: "failed", txHash: e.txHash, nonceTaken: true };
     }
     // Not mined and its nonce still free: make sure the network has it. The same signed transaction, so at most once.
     const last = this.broadcastAt.get(key);
@@ -689,6 +723,13 @@ export class EvmUsdt {
       await rpc.sendRaw(e.raw).catch(() => {});
     }
     return { status: "pending", txHash: e.txHash };
+  }
+
+  /** The calldata of a journaled transaction. */
+  signedData(key: string): string | undefined {
+    const e = this.read(key);
+    if (!e) return undefined;
+    return (e.raw.startsWith("0x7b") ? parseCip64(e.raw) : Transaction.from(e.raw)).data;
   }
 
   private file(key: string): string {

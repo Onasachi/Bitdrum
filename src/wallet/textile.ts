@@ -1,4 +1,5 @@
 import { UserError } from "../errors.js";
+import { cappedJson } from "./market.js";
 
 /**
  * Textile's RFQ API. It quotes and hands back a transaction; it never holds
@@ -10,6 +11,8 @@ const API = "https://api.textilecredit.com/v2";
 /** A firm quote can hold the connection this long while makers answer (Textile's documented client timeout). */
 const FIRM_TIMEOUT_MS = 75_000;
 const TIMEOUT_MS = 15_000;
+/** Far above any real answer. A reply can't be allowed to fill the server's memory. */
+const MAX_BODY = 256 * 1024;
 
 export interface RfqBody {
   chainId: number;
@@ -75,7 +78,13 @@ export class TextileClient {
     } catch {
       throw new UserError("Couldn't reach Textile. Nothing was swapped. Try again in a minute.");
     }
-    const json = (await res.json().catch(() => undefined)) as { data?: Record<string, unknown>; error?: { code?: unknown; details?: { reason?: unknown } } } | undefined;
+    let parsed: unknown;
+    try {
+      parsed = await cappedJson(res, MAX_BODY);
+    } catch {
+      throw malformed();
+    }
+    const json = parsed as { data?: Record<string, unknown>; error?: { code?: unknown; details?: { reason?: unknown } } } | undefined;
     if (!res.ok) throw refusal(res.status, json);
     if (!json?.data || typeof json.data !== "object") throw malformed();
     return json.data;

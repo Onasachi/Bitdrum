@@ -154,9 +154,17 @@ export interface SwapProgress {
   error?: string;
 }
 
+/** What an independent market rate says this swap should pay. */
+export interface SwapMarket {
+  marketBuyUnits: bigint;
+  sources: string[];
+}
+
 /** Swaps between tokens this wallet holds, when enabled. */
 export interface SwapApi {
   quote(input: SwapQuoteInput): Promise<SwapQuoteResult>;
+  /** Refuses a floor too far below the independent market rate. */
+  marketCheck(plan: SwapPlan): Promise<SwapMarket>;
   execute(id: string, plan: SwapPlan, note: (p: SwapProgress) => void): Promise<SwapProgress>;
   settle(id: string, plan: SwapPlan): Promise<SwapProgress | undefined>;
 }

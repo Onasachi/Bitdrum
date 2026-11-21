@@ -54,10 +54,10 @@ async function withEvmUsdt(base: WalletProvider, config: AppConfig, seed: Wallet
       const evm = await EvmUsdt.connect({ seed, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log });
       return new WithEvmUsdt(base, evm, coingeckoPrices());
     }
-    const [{ SWAP_VENUES }, { SwapEngine }, { TextileClient }] = await Promise.all([import("./swap-pairs.js"), import("./swap.js"), import("./textile.js")]);
+    const [{ SWAP_VENUES }, { SwapEngine }, { TextileClient }, { marketPrices }] = await Promise.all([import("./swap-pairs.js"), import("./swap.js"), import("./textile.js"), import("./market.js")]);
     const tokens = Object.fromEntries(Object.values(SWAP_VENUES).map((v) => [v.chain, v.tokens]));
     const evm = await EvmUsdt.connect({ seed, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log, tokens });
-    return new WithEvmUsdt(base, evm, coingeckoPrices(), new SwapEngine(evm, new TextileClient(config.textile.apiKey)));
+    return new WithEvmUsdt(base, evm, coingeckoPrices(), new SwapEngine(evm, new TextileClient(config.textile.apiKey), marketPrices, { log }));
   } catch (err) {
     // The sats wallet must still open without it.
     log?.(`EVM USDT balance unavailable: ${err instanceof Error ? err.message : String(err)}`);

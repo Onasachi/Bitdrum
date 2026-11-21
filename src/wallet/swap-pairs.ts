@@ -19,6 +19,12 @@ export interface SwapVenue {
   chain: string;
   /** Textile's UniswapX LimitOrderReactor on this chain: the only contract a swap may call or be approved to. */
   reactor: string;
+  /** The validation contract every Textile order on this chain names. It reserves an order for its taker. */
+  validator: string;
+  /** The reactor's protocol fee controller. */
+  feeController: string;
+  /** How independent price sources name this chain. */
+  market: { defiLlama: string; coinGecko: string };
   tokens: SwapToken[];
 }
 
@@ -28,11 +34,17 @@ export const SWAP_VENUES: Readonly<Record<string, SwapVenue>> = Object.freeze({
   bsc: {
     chain: "bsc",
     reactor: "0xe03261c0436DB575F92F09EdDF3591E2566B7D97",
+    validator: "0xBCA5E344077AaC751A1C548a45F28215bB7ec165",
+    feeController: "0xeaf9cd187c51B2B7BFF3667D9A124c36A105F9F0",
+    market: { defiLlama: "bsc", coinGecko: "binance-smart-chain" },
     tokens: [usdtOn("bsc"), { symbol: "cNGN", address: "0xa8AEA66B361a8d53e8865c62D142167Af28Af058", decimals: 6 }],
   },
   celo: {
     chain: "celo",
     reactor: "0xa9AA0a64769cBed4d3B1Ceb4Df01CdE915C235b3",
+    validator: "0x10B9EbA3a175Df418a35CB8329a527691EE258C5",
+    feeController: "0x356f4FBe18893997D2F893AE8860eD6060b4521d",
+    market: { defiLlama: "celo", coinGecko: "celo" },
     tokens: [usdtOn("celo"), { symbol: "cNGN", address: "0xF6829D7393dAe24509eb1E52eE8e572e2E271a4f", decimals: 6 }],
   },
 });

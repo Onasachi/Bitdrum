@@ -1,16 +1,18 @@
 import { AbiCoder, Interface, getAddress, zeroPadValue } from "ethers";
-import { UserError } from "../errors.js";
-import type { EvmChain } from "./evm-chains.js";
+import { UserError, errorMessage } from "../errors.js";
+import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
 import { type EvmSendStatus, type EvmUsdt, gasText, usdtUnits } from "./evm.js";
+import type { MarketPrices } from "./market.js";
 import { SWAP_VENUES, swapToken, type SwapToken, type SwapVenue } from "./swap-pairs.js";
 import type { RfqFirm, TextileClient } from "./textile.js";
-import type { FeeChoice, SwapApi, SwapPlan, SwapProgress, SwapQuoteInput, SwapQuoteResult } from "./types.js";
+import type { FeeChoice, SwapApi, SwapMarket, SwapPlan, SwapProgress, SwapQuoteInput, SwapQuoteResult } from "./types.js";
 
 /**
  * Swaps through Textile's RFQ venue, from this wallet's own EVM key.
  *
- * Textile returns the transaction to sign, and nothing it says is trusted:
- * the wallet approves its pinned reactor for exactly what the human approved,
+ * Textile sets the price and returns the transaction to sign, and neither is
+ * taken on trust. The price must be close to an independent market rate. The
+ * wallet approves its pinned reactor for exactly what the human approved,
  * then decodes the swap and checks every order against that approval before
  * signing. Each on-chain step goes through the send journal, so it runs at
  * most once. A swap settles atomically in one transaction.
@@ -18,8 +20,12 @@ import type { FeeChoice, SwapApi, SwapPlan, SwapProgress, SwapQuoteInput, SwapQu
 
 /** The price may move this much between the quote and the firm price, and the human approves that floor. */
 const SLIPPAGE_BPS = 100n;
-/** Textile charges 2 to 3 basis points. Anything far above that is not the quote we think it is. */
-const MAX_FEE_BPS = 10n;
+/** How far below the independent market rate Textile's price may be. */
+const MAX_QUOTE_GAP_BPS = 200n;
+/** How far below it the approved floor may be: the price gap plus the slippage above. */
+const MAX_FLOOR_GAP_BPS = 300n;
+/** The most Textile's fee contract can charge, by its own `MAX_FEE_BPS`. */
+const MAX_PROTOCOL_FEE_BPS = 5n;
 const MAX_ORDERS = 8;
 /** Gas the fee cap is sized for. Real swaps used 173k to 348k on these chains in November 2026. */
 const APPROVE_GAS = 120_000n;
@@ -32,13 +38,24 @@ const ALLOWANCE_VISIBLE_MS = 12_000;
 const SWAP_WAIT_MS = 90_000;
 /** Don't start a transaction this close to the end of the quote. */
 const EXPIRY_MARGIN_MS = 3_000;
+const PERMIT2_ADDRESS = "0x000000000022D473030F116dDEE9F6B43aC78BA3";
+/** How far past an order's deadline a block must be before it counts as proof, so a reorg can't undo it. */
+const DEADLINE_MARGIN_SECS = 300n;
 
 const ERC20 = new Interface(["function approve(address spender, uint256 amount) returns (bool)"]);
-const REACTOR = new Interface(["function executeBatch((bytes order, bytes sig)[] orders)"]);
+const REACTOR = new Interface(["function executeBatch((bytes order, bytes sig)[] orders)", "function feeController() view returns (address)"]);
+const FEE_CONTROLLER = new Interface(["function FEE_BPS() view returns (uint256)"]);
+const PERMIT2 = new Interface(["function nonceBitmap(address owner, uint256 word) view returns (uint256)"]);
 const ORDER =
   "tuple(tuple(address reactor,address swapper,uint256 nonce,uint256 deadline,address additionalValidationContract,bytes additionalValidationData) info," +
   "tuple(address token,uint256 amount,uint256 maxAmount) input,tuple(address token,uint256 amount,address recipient)[] outputs)";
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+interface DecodedOrder {
+  info: { reactor: string; swapper: string; nonce: bigint; deadline: bigint; additionalValidationContract: string; additionalValidationData: string };
+  input: { token: string; amount: bigint; maxAmount: bigint };
+  outputs: Array<{ token: string; amount: bigint; recipient: string }>;
+}
 
 const same = (a: string, b: string): boolean => {
   try {
@@ -51,30 +68,37 @@ const same = (a: string, b: string): boolean => {
 export interface SwapCheck {
   chainId: number;
   reactor: string;
+  /** The validation contract Textile's orders must name. */
+  validator: string;
   sell: string;
   buy: string;
   taker: string;
-  /** The most the human approved leaving the wallet. */
+  /** The most the human approved leaving the wallet, fee included. */
   maxSell: bigint;
   /** The least the human approved receiving. */
   minBuy: bigint;
+  /** The protocol fee, read from the pinned fee controller. */
+  feeBps: bigint;
   /** Unix seconds. */
   now: number;
 }
 
 /**
- * Refuses a Textile quote unless its transaction does what the human approved:
- * it calls the pinned reactor, every order pays this wallet the bought token,
- * and everything this wallet pays is the sold token, within the approved
- * amount. Vault-routed quotes call another contract, so they're refused too.
+ * Refuses a Textile quote unless its transaction does what the human
+ * approved: it calls the pinned reactor, every order is reserved for this
+ * wallet and pays it the bought token, and everything this wallet pays is the
+ * sold token, within the approved amount with the on-chain fee counted.
+ * Vault-routed quotes call another contract, so they're refused too.
+ * Returns the makers, which the caller checks are plain wallets.
  */
-export function checkSwapTx(c: SwapCheck, firm: Pick<RfqFirm, "reactor" | "buyAmount" | "takerPays" | "feeAmount" | "swap">): void {
+export function checkSwapTx(c: SwapCheck, firm: Pick<RfqFirm, "reactor" | "buyAmount" | "takerPays" | "swap">): { makers: string[] } {
   const refuse = (why: string) => new UserError(`Textile's quote failed Bitdrum's check (${why}). Nothing was swapped.`);
   if (!same(firm.reactor, c.reactor) || !same(firm.swap.to, c.reactor)) throw refuse("it doesn't use the expected contract");
   if (firm.swap.chainId !== c.chainId) throw refuse("wrong chain");
   if (!/^(0|0x0*)$/.test(firm.swap.value)) throw refuse("it would send coins with the call");
   if (firm.takerPays > c.maxSell) throw refuse("it would spend more than you approved");
   if (firm.buyAmount < c.minBuy) throw refuse("it pays less than the minimum you approved");
+  if (c.feeBps > MAX_PROTOCOL_FEE_BPS) throw refuse("its fee is higher than expected");
 
   let orders: Array<{ order: string; sig: string }>;
   try {
@@ -89,16 +113,15 @@ export function checkSwapTx(c: SwapCheck, firm: Pick<RfqFirm, "reactor" | "buyAm
   if (orders.length === 0 || orders.length > MAX_ORDERS) throw refuse("unexpected number of orders");
 
   const coder = AbiCoder.defaultAbiCoder();
+  const seen = new Set<string>();
+  const makers = new Set<string>();
   let received = 0n;
   let paid = 0n;
+  let fee = 0n;
   for (const { order } of orders) {
-    let o: {
-      info: { reactor: string; swapper: string; deadline: bigint };
-      input: { token: string; amount: bigint; maxAmount: bigint };
-      outputs: Array<{ token: string; amount: bigint; recipient: string }>;
-    };
+    let o: DecodedOrder;
     try {
-      [o] = coder.decode([ORDER], order) as unknown as [typeof o];
+      [o] = coder.decode([ORDER], order) as unknown as [DecodedOrder];
       if (coder.encode([ORDER], [o]).toLowerCase() !== order.toLowerCase()) throw new Error("not canonical");
     } catch {
       throw refuse("an order can't be read");
@@ -106,29 +129,53 @@ export function checkSwapTx(c: SwapCheck, firm: Pick<RfqFirm, "reactor" | "buyAm
     if (!same(o.info.reactor, c.reactor)) throw refuse("an order is for another contract");
     if (same(o.info.swapper, c.taker)) throw refuse("an order would spend from this wallet");
     if (o.info.deadline <= BigInt(c.now)) throw refuse("an order has expired");
+    const once = `${getAddress(o.info.swapper)}:${o.info.nonce}`;
+    if (seen.has(once)) throw refuse("an order appears twice");
+    seen.add(once);
+    makers.add(getAddress(o.info.swapper));
+
+    if (!same(o.info.additionalValidationContract, c.validator)) throw refuse("an order uses an unknown validator");
+    let fillers: string[];
+    try {
+      const [list] = coder.decode(["address[]", "uint256"], o.info.additionalValidationData) as unknown as [string[]];
+      fillers = [...list];
+    } catch {
+      throw refuse("an order's reservation can't be read");
+    }
+    if (!fillers.some((f) => same(f, c.taker))) throw refuse("an order isn't reserved for this wallet");
+
     // The maker's input is what this wallet receives.
     if (!same(o.input.token, c.buy)) throw refuse("it pays the wrong token");
     if (o.input.amount !== o.input.maxAmount) throw refuse("an order's amount can change");
     received += o.input.amount;
-    if (o.outputs.length === 0) throw refuse("an order pays nothing");
-    for (const out of o.outputs) {
-      // The maker's outputs are what this wallet pays.
-      if (!same(out.token, c.sell)) throw refuse("it would spend the wrong token");
-      paid += out.amount;
-    }
+    // The maker's output is what this wallet pays, and the reactor charges its fee on top of it.
+    if (o.outputs.length !== 1) throw refuse("an order has unexpected payments");
+    const out = o.outputs[0]!;
+    if (!same(out.token, c.sell)) throw refuse("it would spend the wrong token");
+    paid += out.amount;
+    fee += (out.amount * c.feeBps) / 10_000n;
   }
   if (received !== firm.buyAmount) throw refuse("its orders don't add up to the quote");
   if (received < c.minBuy) throw refuse("it pays less than the minimum you approved");
-  if (paid + firm.feeAmount > firm.takerPays || firm.takerPays > c.maxSell) throw refuse("it would spend more than you approved");
-  if (firm.feeAmount * 10_000n > paid * MAX_FEE_BPS) throw refuse("its fee is higher than expected");
+  if (paid + fee > c.maxSell || paid + fee > firm.takerPays) throw refuse("it would spend more than you approved");
+  return { makers: [...makers] };
 }
 
 export class SwapEngine implements SwapApi {
+  private readonly pollMs: number;
+  private readonly swapWaitMs: number;
+  private readonly log?: (msg: string) => void;
+
   constructor(
     private readonly evm: EvmUsdt,
     private readonly textile: TextileClient,
-    private readonly pollMs = 1_500,
-  ) {}
+    private readonly market: Pick<MarketPrices, "rate">,
+    opts: { pollMs?: number; swapWaitMs?: number; log?: (msg: string) => void } = {},
+  ) {
+    this.pollMs = opts.pollMs ?? 1_500;
+    this.swapWaitMs = opts.swapWaitMs ?? SWAP_WAIT_MS;
+    this.log = opts.log;
+  }
 
   private place(chainName: string): { venue: SwapVenue; chain: EvmChain } {
     const id = chainName.trim().toLowerCase();
@@ -148,6 +195,13 @@ export class SwapEngine implements SwapApi {
     return { sell, buy };
   }
 
+  /** What `sellUnits` buys at the independent market rate, in base units of `buy`. */
+  private async marketBuy(venue: SwapVenue, sell: SwapToken, buy: SwapToken, sellUnits: bigint): Promise<SwapMarket> {
+    const m = await this.market.rate(venue, sell, buy);
+    const fixed = BigInt(Math.round(m.rate * 1e12));
+    return { marketBuyUnits: (sellUnits * fixed * 10n ** BigInt(buy.decimals)) / (10n ** 12n * 10n ** BigInt(sell.decimals)), sources: m.sources };
+  }
+
   async quote(input: SwapQuoteInput): Promise<SwapQuoteResult> {
     const { venue, chain } = this.place(input.chain);
     const { sell, buy } = this.tokens(venue, chain, input.sell, input.buy);
@@ -159,6 +213,10 @@ export class SwapEngine implements SwapApi {
     if (held < sellUnits) throw new UserError(`Not enough ${sell.symbol} on ${chain.name}. Fund ${me} or swap less.`);
     const preview = await this.textile.preview({ chainId: chain.chainId, sellToken: sell.address, buyToken: buy.address, sellAmount: sellUnits.toString() });
     if (preview.takerPays > sellUnits || preview.buyAmount === 0n) throw new UserError("Textile's price didn't match that amount. Nothing was swapped.");
+    const { marketBuyUnits } = await this.marketBuy(venue, sell, buy, sellUnits);
+    if (preview.buyAmount * 10_000n < marketBuyUnits * (10_000n - MAX_QUOTE_GAP_BPS)) {
+      throw new UserError("Textile's price is more than 2% worse than the independent market rate, so Bitdrum won't use it. Nothing was swapped.");
+    }
     const steps = allowance === sellUnits ? 1n : 2n;
     const gas = (steps === 2n ? APPROVE_GAS : 0n) + SWAP_GAS;
     const fee = await this.chooseFee(chain, gas, steps, native, sell, sellUnits);
@@ -175,6 +233,16 @@ export class SwapEngine implements SwapApi {
     };
   }
 
+  async marketCheck(plan: SwapPlan): Promise<SwapMarket> {
+    const { venue, chain } = this.place(plan.chain);
+    const { sell, buy } = this.tokens(venue, chain, plan.sell, plan.buy);
+    const market = await this.marketBuy(venue, sell, buy, plan.sellUnits);
+    if (plan.minBuyUnits * 10_000n < market.marketBuyUnits * (10_000n - MAX_FLOOR_GAP_BPS)) {
+      throw new UserError("This swap's minimum is too far below the independent market rate, so Bitdrum won't run it. Nothing was swapped. Quote again.");
+    }
+    return market;
+  }
+
   /** The chain's gas coin when the wallet holds enough, else USDT where the chain takes it (Celo). */
   private async chooseFee(c: EvmChain, gas: bigint, steps: bigint, native: bigint, sell: SwapToken, sellUnits: bigint): Promise<{ feeIn: FeeChoice; maxFee: bigint; feeAsset: string }> {
     const inGasCoin = await this.evm.gasBudget(c.id, gas, "native");
@@ -189,6 +257,15 @@ export class SwapEngine implements SwapApi {
     throw new UserError(`Not enough ${c.gas} on ${c.name} for the network fee: it needs up to ${gasText(inGasCoin.maxFee)} ${c.gas}. Send a little to ${this.evm.address}.`);
   }
 
+  /** The protocol fee in force, from the pinned controller. Refuses if the reactor now points anywhere else. */
+  private async feeBps(chain: EvmChain, venue: SwapVenue): Promise<bigint> {
+    const rpc = this.evm.rpcFor(chain);
+    const [controller] = REACTOR.decodeFunctionResult("feeController", await rpc.call(venue.reactor, REACTOR.encodeFunctionData("feeController")));
+    if (!same(controller as string, venue.feeController)) throw new UserError("Textile's fee contract has changed, so Bitdrum won't swap until that's reviewed. Nothing was swapped.");
+    const [bps] = FEE_CONTROLLER.decodeFunctionResult("FEE_BPS", await rpc.call(venue.feeController, FEE_CONTROLLER.encodeFunctionData("FEE_BPS")));
+    return bps as bigint;
+  }
+
   /**
    * Runs an approved swap: sets the allowance, gets a firm price, checks it
    * against the approval and sends it. `note` records each step as it happens.
@@ -199,6 +276,7 @@ export class SwapEngine implements SwapApi {
     const me = this.evm.address;
     const rpc = this.evm.rpcFor(chain);
     let budget = plan.maxFee;
+    let approvedOnChain = false;
 
     // Exactly this amount, even over a larger leftover allowance: it's the hard limit on what the swap can take.
     if ((await rpc.allowance(sell.address, me, venue.reactor)) !== plan.sellUnits) {
@@ -211,37 +289,52 @@ export class SwapEngine implements SwapApi {
       if (sent?.txHash) note({ approve_tx: sent.txHash });
       const done = await this.settled(key, APPROVE_WAIT_MS);
       if (done.txHash) note({ approve_tx: done.txHash });
+      if (done.feePaid) note({ fee_paid: done.feePaid.toString() });
       if (done.status !== "completed") throw new UserError("The token approval didn't confirm in time. Nothing was swapped.");
+      approvedOnChain = true;
       budget -= cap;
       const visibleBy = Date.now() + ALLOWANCE_VISIBLE_MS;
       while ((await rpc.allowance(sell.address, me, venue.reactor).catch(() => -1n)) !== plan.sellUnits) {
-        if (Date.now() >= visibleBy) throw new UserError("The network hasn't shown the token approval yet. Nothing was swapped. Try again in a minute.");
+        if (Date.now() >= visibleBy) throw this.afterApproval(new UserError("The network hasn't shown the token approval yet. Nothing was swapped. Try again in a minute."));
         await new Promise((r) => setTimeout(r, this.pollMs));
       }
     }
 
-    const body = { chainId: chain.chainId, sellToken: sell.address, buyToken: buy.address, sellAmount: plan.sellUnits.toString() };
-    const firm = await this.textile.request(body, me);
-    note({ rfq_id: firm.rfqId });
-    let q;
-    try {
-      checkSwapTx({ chainId: chain.chainId, reactor: venue.reactor, sell: sell.address, buy: buy.address, taker: me, maxSell: plan.sellUnits, minBuy: plan.minBuyUnits, now: Math.floor(Date.now() / 1000) }, firm);
-      // The gas estimate also simulates the swap: one that would revert stops here, unsigned.
-      q = await this.evm.quoteCall(chain.id, venue.reactor, firm.swap.data, plan.feeIn, budget);
-      if (Date.now() >= firm.expiresAt - EXPIRY_MARGIN_MS) throw new UserError("Textile's price expired before it could be sent. Nothing was swapped. Quote again.");
-    } catch (err) {
-      void this.textile.cancel(firm.rfqId).catch(() => {});
-      throw err;
-    }
-
-    note({ status: "swapping" });
     const key = `${id}-swap`;
-    const sent = await this.sendOrKeep(key, q);
+    let firm: RfqFirm | undefined;
+    let sent: EvmSendStatus | undefined;
+    try {
+      firm = await this.textile.request({ chainId: chain.chainId, sellToken: sell.address, buyToken: buy.address, sellAmount: plan.sellUnits.toString() }, me);
+      note({ rfq_id: firm.rfqId });
+      const { makers } = checkSwapTx(
+        { chainId: chain.chainId, reactor: venue.reactor, validator: venue.validator, sell: sell.address, buy: buy.address, taker: me, maxSell: plan.sellUnits, minBuy: plan.minBuyUnits, feeBps: await this.feeBps(chain, venue), now: Math.floor(Date.now() / 1000) },
+        firm,
+      );
+      // A contract as maker could make the swap burn its gas allowance at execution.
+      for (const maker of makers) {
+        if ((await rpc.code(maker)) !== "0x") throw new UserError("Textile's quote failed Bitdrum's check (a maker isn't a plain wallet). Nothing was swapped.");
+      }
+      // The gas estimate also simulates the swap: one that would revert stops here, unsigned.
+      const q = await this.evm.quoteCall(chain.id, venue.reactor, firm.swap.data, plan.feeIn, budget);
+      if (Date.now() >= firm.expiresAt - EXPIRY_MARGIN_MS) throw new UserError("Textile's price expired before it could be sent. Nothing was swapped. Quote again.");
+      note({ status: "swapping" });
+      sent = await this.sendOrKeep(key, q);
+    } catch (err) {
+      if (firm && !this.evm.has(key)) void this.textile.cancel(firm.rfqId).catch(() => {});
+      throw approvedOnChain ? this.afterApproval(err) : err;
+    }
     if (sent?.txHash) {
       note({ swap_tx: sent.txHash });
       void this.textile.submit(firm.rfqId, sent.txHash).catch(() => {});
     }
-    return this.outcome(id, plan, SWAP_WAIT_MS);
+    return this.outcome(id, plan, this.swapWaitMs);
+  }
+
+  /** "Nothing was swapped" is true, but the approval did go out, and that cost a fee. */
+  private afterApproval(err: unknown): UserError {
+    if (!(err instanceof UserError)) this.log?.(`swap stopped after its approval: ${errorMessage(err)}`);
+    const why = err instanceof UserError ? err.message : "The swap stopped before it went out. Nothing was swapped.";
+    return new UserError(`${why} The token approval did go through, so its network fee was paid, and Textile's swap contract stays approved for that amount until your next swap.`);
   }
 
   /** Where a swap that may already have gone out stands. Undefined: its transaction never existed. */
@@ -275,16 +368,49 @@ export class SwapEngine implements SwapApi {
     }
   }
 
+  /**
+   * Proof a swap can never have worked, for when its receipt can't be found.
+   * A successful batch uses every order's one-time Permit2 nonce. So one order
+   * whose nonce is still free, at a block well past its deadline, means the
+   * batch hasn't run and now can't. The block is read first and the nonce at
+   * that block, so a node running behind can't pass off old state as proof.
+   */
+  private async ordersUnfilled(chain: EvmChain, key: string): Promise<boolean> {
+    try {
+      const data = this.evm.signedData(key);
+      const call = data ? REACTOR.parseTransaction({ data }) : null;
+      if (!call || call.name !== "executeBatch") return false;
+      const rpc = this.evm.rpcFor(chain);
+      const head = await rpc.head();
+      const coder = AbiCoder.defaultAbiCoder();
+      for (const { order } of call.args[0] as Array<{ order: string }>) {
+        const [o] = coder.decode([ORDER], order) as unknown as [DecodedOrder];
+        if (o.info.deadline + DEADLINE_MARGIN_SECS >= BigInt(head.timestamp)) continue;
+        const out = await rpc.call(PERMIT2_ADDRESS, PERMIT2.encodeFunctionData("nonceBitmap", [o.info.swapper, o.info.nonce >> 8n]), head.number);
+        const [word] = PERMIT2.decodeFunctionResult("nonceBitmap", out) as unknown as [bigint];
+        if ((word & (1n << (o.info.nonce & 255n))) === 0n) return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   private async outcome(id: string, plan: SwapPlan, waitMs: number): Promise<SwapProgress> {
-    const { venue, chain } = this.place(plan.chain);
+    // By name, not by what's enabled now: a chain taken out of the config still answers for swaps made on it.
+    const chainId = plan.chain.trim().toLowerCase();
+    const venue = SWAP_VENUES[chainId];
+    const chain = this.evm.chains.find((c) => c.id === chainId) ?? EVM_CHAINS[chainId];
+    if (!venue || !chain) throw new Error(`Unknown swap chain "${plan.chain}".`);
     const { sell, buy } = this.tokens(venue, chain, plan.sell, plan.buy);
     const s = await this.settled(`${id}-swap`, waitMs);
     const tx = s.txHash ? { swap_tx: s.txHash } : {};
-    if (s.status === "pending") return { status: "swapping", ...tx };
+    // A used nonce with no receipt proves nothing about a swap. Only its orders can.
+    if (s.nonceTaken ? !(await this.ordersUnfilled(chain, `${id}-swap`)) : s.status === "pending") return { status: "swapping", ...tx };
     const approveFee = this.evm.has(`${id}-approve`) ? ((await this.evm.status(`${id}-approve`).catch(() => undefined))?.feePaid ?? 0n) : 0n;
     const feePaid = approveFee + (s.feePaid ?? 0n);
     const fee = feePaid > 0n ? { fee_paid: feePaid.toString() } : {};
-    if (s.status === "failed") return { status: "failed", ...tx, ...fee, error: "The swap didn't execute, so your tokens didn't move." };
+    if (s.status !== "completed") return { status: "failed", ...tx, ...fee, error: "The swap didn't execute, so your tokens didn't move." };
 
     const receipt = s.txHash ? await this.evm.rpcFor(chain).receipt(s.txHash).catch(() => null) : null;
     const moved = (token: string, topic: 1 | 2) =>

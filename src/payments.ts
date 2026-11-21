@@ -9,7 +9,7 @@ import { fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
-import type { Balance, FeeChoice, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapPlan, SwapQuoteInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { Balance, FeeChoice, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -27,7 +27,7 @@ const PAYOUT_TOLERANCE = 0.01;
 /** A swap quote is an indicative price: it has to be started soon. The firm price is checked against its floor. */
 const SWAP_QUOTE_SECS = 120;
 /** A swap still marked as running this long after its last step, with no transaction, was interrupted. */
-const SWAP_STALE_SECS = 120;
+const SWAP_STALE_SECS = 300;
 
 export type ElicitResult = "accept" | "decline" | "unsupported";
 
@@ -136,7 +136,10 @@ export class PaymentService {
     if (wallet.swaps) {
       const swaps = wallet.swaps;
       void this.operation(async () => {
-        for (const row of this.deps.store.unsettledSwaps()) await this.reconcileSwap(row, swaps);
+        for (const row of this.deps.store.unsettledSwaps()) {
+          // One swap that can't be read doesn't stop the others.
+          await this.reconcileSwap(row, swaps).catch((err) => this.deps.log?.(`reconciling swap ${row.id}: ${errorMessage(err)}`));
+        }
       }).catch((err) => this.deps.log?.(`reconciling swaps: ${errorMessage(err)}`));
     }
   }
@@ -601,11 +604,13 @@ export class PaymentService {
       }
       const swaps = (await this.deps.wallet()).swaps;
       if (!swaps) throw new UserError("Swaps aren't enabled on this wallet.");
-      if (!store.transitionSwap(id, "quoted", "awaiting_approval")) return { ...this.swapView(store.getSwap(id)!), note: "This swap was already started." };
       // What runs is this copy, as the human saw it, not whatever the database says later (audit H6).
       const plan = swapPlan(row);
+      // Read fresh, so the floor they approve is held to an independent price even if the stored quote was edited.
+      const market = await swaps.marketCheck(plan);
+      if (!store.transitionSwap(id, "quoted", "awaiting_approval")) return { ...this.swapView(store.getSwap(id)!), note: "This swap was already started." };
       try {
-        return await this.approveThen(ctx, swapPrompt(row), "call swap_status", (approvedBy) => this.runSwap(swaps, row, plan, approvedBy));
+        return await this.approveThen(ctx, swapPrompt(row, market), "call swap_status", (approvedBy) => this.runSwap(swaps, row, plan, approvedBy));
       } catch (err) {
         if (store.transitionSwap(id, "awaiting_approval", "failed")) store.updateSwap(id, { error: "It wasn't approved, so your tokens didn't move." });
         throw err;
@@ -643,7 +648,7 @@ export class PaymentService {
       const row = store.getSwap(id);
       if (!row) throw new UserError(`No swap ${id}.`);
       const swaps = ["awaiting_approval", "approving", "swapping"].includes(row.status) ? (await this.deps.wallet()).swaps : undefined;
-      if (swaps) await this.reconcileSwap(row, swaps);
+      if (swaps) await this.reconcileSwap(row, swaps).catch((err) => this.deps.log?.(`reconciling swap ${id}: ${errorMessage(err)}`));
       return this.swapView(store.getSwap(id)!);
     });
   }
@@ -672,11 +677,11 @@ export class PaymentService {
       you_get_about: `${fmtToken(BigInt(r.quoted_buy_units), buy.decimals)} ${buy.symbol}`,
       you_get_at_least: `${fmtToken(BigInt(r.min_buy_units), buy.decimals)} ${buy.symbol}`,
       textile_fee_included: `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}`,
-      network_fee_at_most: `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${r.fee_asset}`,
+      network_fee_at_most: `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${swapFeeAsset(r)}`,
       ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
       ...(r.bought_units !== null ? { received: `${fmtToken(BigInt(r.bought_units), buy.decimals)} ${buy.symbol}` } : {}),
       ...(r.sold_units !== null ? { spent: `${fmtToken(BigInt(r.sold_units), sell.decimals)} ${sell.symbol}` } : {}),
-      ...(r.fee_paid !== null ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${r.fee_asset}` } : {}),
+      ...(r.fee_paid !== null ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${swapFeeAsset(r)}` } : {}),
       ...(r.swap_tx ? { tx_hash: r.swap_tx } : {}),
       ...(r.error ? { error: r.error } : {}),
     };
@@ -1526,8 +1531,11 @@ function swapPlan(r: SwapRow): SwapPlan {
   };
 }
 
+/** What actually pays the fee: from the choice the swap runs with, never a stored label. */
+const swapFeeAsset = (r: SwapRow) => (r.fee_in === "usdt" ? "USDT" : (EVM_CHAINS[r.chain]?.gas ?? "gas coin"));
+
 /** Every value here is computed by Bitdrum. */
-function swapPrompt(r: SwapRow): Prompt {
+function swapPrompt(r: SwapRow, market: SwapMarket): Prompt {
   const venue = SWAP_VENUES[r.chain]!;
   const sell = swapToken(venue, r.sell_symbol)!;
   const buy = swapToken(venue, r.buy_symbol)!;
@@ -1537,8 +1545,9 @@ function swapPrompt(r: SwapRow): Prompt {
       { label: "You swap", value: `${fmtToken(BigInt(r.sell_units), sell.decimals)} ${sell.symbol}` },
       { label: "You get", value: `at least ${fmtToken(BigInt(r.min_buy_units), buy.decimals)} ${buy.symbol}` },
       { label: "Expected", value: `about ${fmtToken(BigInt(r.quoted_buy_units), buy.decimals)} ${buy.symbol}` },
+      { label: "Market rate", value: `about ${fmtToken(market.marketBuyUnits, buy.decimals)} ${buy.symbol} (${market.sources.join(", ")})` },
       { label: "Network", value: chainName(r.chain) },
-      { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${r.fee_asset}, paid from this wallet` },
+      { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${swapFeeAsset(r)}, paid from this wallet` },
       { label: "Textile fee", value: `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}, included` },
     ],
     detail: ["The result stays in this wallet. If the price falls below the minimum, nothing is swapped."],
