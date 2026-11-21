@@ -6,7 +6,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Interface, Transaction, ZeroAddress, getAddress, verifyTypedData } from "ethers";
 import { afterEach, describe, expect, it } from "vitest";
 import { ApprovalCodes } from "../src/approvals.js";
-import { loadConfig } from "../src/config.js";
+import { checkEnvNames, loadConfig } from "../src/config.js";
 import { Store } from "../src/db/index.js";
 import { UserError } from "../src/errors.js";
 import type { Prompt } from "../src/passkey/bridge.js";
@@ -730,6 +730,17 @@ describe("turning Naira payouts on", () => {
     expect(loadConfig({ ...live, BITDRUM_NAIRA_PAYOUTS: "1" }).nairaPayouts).toBeUndefined();
     expect(loadConfig({ ...live, TEXTILE_LIVE_API: undefined, BITDRUM_NAIRA_PAYOUTS: "on" }).nairaPayouts).toBeUndefined();
     expect(loadConfig({ ...live, BITDRUM_NETWORK: "regtest", BITDRUM_NAIRA_PAYOUTS: "on" }).nairaPayouts).toBeUndefined();
+  });
+
+  it("passes the startup check, so turning it on can't stop the server", () => {
+    expect(() => checkEnvNames({ BITDRUM_NAIRA_PAYOUTS: "on" })).not.toThrow();
+  });
+
+  it("knows every setting the code reads", () => {
+    const files = fs.readdirSync("src", { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts"));
+    const read = files.flatMap((f) => [...fs.readFileSync(path.join("src", f), "utf8").matchAll(/\benv\.(BITDRUM_[A-Z0-9_]+)\b/g)].map((m) => m[1]!));
+    expect(read).toContain("BITDRUM_NAIRA_PAYOUTS");
+    expect(() => checkEnvNames(Object.fromEntries(read.map((n) => [n, "x"])))).not.toThrow();
   });
 
   async function connected(on: boolean) {
