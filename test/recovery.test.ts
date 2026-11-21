@@ -462,25 +462,13 @@ describe("a wallet opened on empty storage", () => {
   const info = (balanceSats: number) => ({ balanceSats, tokenBalances: new Map() });
   const wallet = (sdk: object, empty: boolean) => new (BreezWallet as unknown as new (s: object, n: string, e: boolean) => BreezWallet)(sdk, "regtest", empty);
 
-  it("waits for its first sync, so a reconnected wallet doesn't read 0", async () => {
-    const getInfo = vi.fn(async ({ ensureSynced }: { ensureSynced: boolean }) => info(ensureSynced ? 5000 : 0));
+  it("says its balance may be too low until its first sync, without making anyone wait", async () => {
+    const getInfo = vi.fn(async () => info(0));
     const w = wallet({ getInfo }, true);
-    expect(await w.getBalance()).toMatchObject({ sats: 5000 });
-    expect(getInfo).toHaveBeenLastCalledWith({ ensureSynced: true });
-    await w.getBalance();
+    expect(await w.getBalance()).toMatchObject({ sats: 0, syncing: true });
     expect(getInfo).toHaveBeenLastCalledWith({ ensureSynced: false });
-  });
-
-  it("says so if the network is too slow, instead of presenting 0 as the balance", async () => {
-    vi.useFakeTimers();
-    try {
-      const getInfo = vi.fn(({ ensureSynced }: { ensureSynced: boolean }) => (ensureSynced ? new Promise(() => {}) : Promise.resolve(info(0))));
-      const reading = wallet({ getInfo }, true).getBalance();
-      await vi.advanceTimersByTimeAsync(15_000);
-      expect(await reading).toMatchObject({ sats: 0, syncing: true });
-    } finally {
-      vi.useRealTimers();
-    }
+    (w as unknown as { handleEvent(e: { type: string }): void }).handleEvent({ type: "synced" });
+    expect(await w.getBalance()).not.toHaveProperty("syncing");
   });
 
   it("changes nothing for a wallet with storage", async () => {
