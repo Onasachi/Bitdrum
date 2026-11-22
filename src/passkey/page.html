@@ -142,7 +142,7 @@
 
   // Each answer carries the claim the server handed this page with the job.
   async function post(job, body) {
-    await fetch("/api/result", {
+    return fetch("/api/result", {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify({ id: job.id, claim: job.claim, ...body }),
@@ -453,8 +453,14 @@
         button.textContent = field ? "Checking…" : "Waiting for your passkey…";
         try {
           const value = field ? field.value : await run(job);
-          await post(job, { ok: true, value: enc(value) });
-          render({ title: "Done", status: "You can return to your agent.", tone: "ok" });
+          const res = await post(job, { ok: true, value: enc(value) });
+          if (res.status === 404) {
+            const again = el("button", { className: "btn btn-block btn-ink" }, "Reload");
+            again.onclick = () => location.reload();
+            render({ title: "This prompt has ended", detail: ["It expired or moved to another tab, so nothing was approved here. Reload this page. If nothing appears, ask your agent to try again."], button: again });
+          } else {
+            render({ title: "Done", status: "You can return to your agent.", tone: "ok" });
+          }
         } catch (e) {
           await post(job, { ok: false, error: { name: e.name, message: e.message } });
           render({ title: "Not completed", status: `${e.name}: ${e.message}`, tone: "err" });
@@ -474,6 +480,10 @@
   }
 
   let idleShown = false;
+  // Coming back to this tab means looking for a prompt, which a tab they've lost track of may be holding.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && idleShown) location.reload();
+  });
   for (;;) {
     try {
       const res = await fetch("/api/next", { headers });
@@ -486,7 +496,7 @@
       const job = await res.json();
       if (job.id) { await handle(job); idleShown = false; document.title = "Bitdrum Passkey"; continue; }
       if (!idleShown && !holdScreen && !view.querySelector("button") && !view.querySelector(".code-box")) {
-        render({ title: "Ready", status: "Nothing to approve right now. Prompts appear here as your agent works." });
+        render({ title: "Ready", status: "Nothing to approve right now. If you were expecting a prompt, it may have expired, so ask your agent to try again." });
         idleShown = true;
       }
     } catch {

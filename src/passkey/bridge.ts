@@ -22,7 +22,8 @@ import { RecoveryPage, type RecoverySource } from "./recovery.js";
  * lets a client see prompts and claim or decline a ceremony, never fake one
  * that matters. Approvals are checked against the enrolled approval key,
  * unlocks against the wallet's commitment (see PasskeyKeys), and a job can
- * only be answered by the page that claimed it.
+ * only be answered by the page that holds it. A newly opened page takes over
+ * a prompt nobody has answered, so the link the human was given always shows it.
  */
 
 /** One labelled field of a prompt. The page keeps label and value apart, so a value can't pass for a label. */
@@ -80,6 +81,8 @@ interface Job {
   id: string;
   /** Secret handed to the page that claims the job: only that page can answer it. */
   claim?: string;
+  /** The page holding it. */
+  holder?: string;
   /** Jobs in one group go to whichever page claimed the group's first job. */
   group?: string;
   method: BridgeMethod;
@@ -121,6 +124,10 @@ const CONNECTED_GRACE_MS = POLL_HOLD_MS + 5_000;
 const MAX_WAITERS = 8;
 /** Opening the browser for every queued ceremony would let a busy agent spam tabs (audit L9). */
 const OPEN_BROWSER_EVERY_MS = 15_000;
+/** Page loads remembered, so a tab still polling isn't mistaken for a new one. */
+const MAX_SEEN_PAGES = 256;
+/** Prompts a newly opened page may take over. Never a passkey being created: that would leave an orphan on the device. */
+const MOVABLE: ReadonlySet<BridgeMethod> = new Set<BridgeMethod>(["deriveSeeds", "approve", "passphrase", "senderDetails"]);
 
 export class PasskeyBridge {
   private server?: http.Server;
@@ -136,6 +143,11 @@ export class PasskeyBridge {
   private pins = new Map<string, string>();
   /** A sign-in in progress that only the browser that started it may use. */
   private boundTo?: { group: string; browser: string };
+  private seenPages = new Set<string>();
+  /** Groups with an answer: the rest of that ceremony has to come from the same page. */
+  private answeredGroups = new Set<string>();
+  /** Called when someone opens this page. */
+  onPageOpen?: () => void;
   private lastSeen = 0;
   private lastOpened = 0;
   private readonly recovery?: RecoveryPage;
@@ -290,6 +302,7 @@ export class PasskeyBridge {
   /** Ends a group started with `call(..., { group })`. */
   release(group: string): void {
     this.pins.delete(group);
+    this.answeredGroups.delete(group);
     if (this.boundTo?.group === group) this.boundTo = undefined;
   }
 
@@ -300,9 +313,31 @@ export class PasskeyBridge {
 
   private claim(job: Job, page: string): Job {
     job.claim = crypto.randomBytes(18).toString("base64url");
+    job.holder = page;
     if (job.group !== undefined && !this.pins.has(job.group)) this.pins.set(job.group, page);
     this.active.set(job.id, job);
     return job;
+  }
+
+  /**
+   * Someone just opened this page. A prompt still waiting for a human moves
+   * here, because the tab holding it may be hidden, on another device or long
+   * gone, which would leave this one saying "Ready". Anyone with the link can
+   * do this, but all it can do is block a prompt: answering takes the passkey.
+   */
+  private pageOpened(page: string): void {
+    if (this.seenPages.size >= MAX_SEEN_PAGES) this.seenPages.clear();
+    this.seenPages.add(page);
+    for (const job of [...this.active.values()]) {
+      if (job.holder === page || job.reviewing || !MOVABLE.has(job.method)) continue;
+      if (job.group !== undefined && this.answeredGroups.has(job.group)) continue;
+      this.active.delete(job.id);
+      job.claim = undefined;
+      job.holder = undefined;
+      if (job.group !== undefined) this.pins.delete(job.group);
+      this.queue.unshift(job);
+    }
+    this.onPageOpen?.();
   }
 
   /**
@@ -398,8 +433,10 @@ export class PasskeyBridge {
       }
       this.lastSeen = Date.now();
       // Random per page load; ties grouped ceremonies to one page.
-      const page = req.headers["x-bitdrum-page"];
-      const job = await this.nextJob(typeof page === "string" ? page.slice(0, 64) : "", res);
+      const header = req.headers["x-bitdrum-page"];
+      const page = typeof header === "string" ? header.slice(0, 64) : "";
+      if (page && !this.seenPages.has(page)) this.pageOpened(page);
+      const job = await this.nextJob(page, res);
       this.lastSeen = Date.now();
       if (res.destroyed) return true;
       sendJson(res, job ? { id: job.id, claim: job.claim, method: job.method, args: job.args, prompt: job.prompt, now: Date.now() } : { id: null });
@@ -431,6 +468,7 @@ export class PasskeyBridge {
         // The page is going away with its form unfinished. The next page gets it, rather than it hanging until it times out.
         this.active.delete(job.id);
         job.claim = undefined;
+        job.holder = undefined;
         const waiter = this.waiters.find((w) => w.alive() && this.mayTake(job, w.page));
         if (waiter) waiter.give(this.claim(job, waiter.page));
         else this.queue.push(job);
@@ -463,6 +501,7 @@ export class PasskeyBridge {
       }
       this.active.delete(job.id);
       clearTimeout(job.timer);
+      if (body.ok === true && job.group !== undefined) this.answeredGroups.add(job.group);
       if (body.ok === true) job.resolve(body.value);
       else {
         const err = new Error(String(body.error?.message ?? "passkey ceremony failed"));

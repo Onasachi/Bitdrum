@@ -267,6 +267,41 @@ try {
     await until(`[...document.querySelectorAll("#view button")].some((b) => b.textContent === "Show my recovery phrase") && ticket !== null`, "the recovery page");
   };
 
+  // An older tab holds the prompt: the page the human just opened shows it, and the old one can't answer.
+  const tabsWallet = await freshWallet();
+  pressing = true;
+  await page("Page.navigate", { url: tabsWallet.keys.bridge.url });
+  await tabsWallet.keys.unlock();
+  pressing = false;
+  await new Promise((r) => setTimeout(r, 300));
+  const prompted = tabsWallet.keys.approve({ title: "Send Naira to this bank account?", rows: [{ label: "You send", value: "200 cNGN" }], action: "Approve with passkey", tone: "pay" });
+  prompted.catch(() => {});
+  await until(`document.querySelector("#view h1").textContent === "Send Naira to this bank account?"`, "the prompt in the first tab");
+  const second = await cdp.send("Target.createTarget", { url: tabsWallet.keys.bridge.url });
+  const secondSession = (await cdp.send("Target.attachToTarget", { targetId: second.targetId, flatten: true })).sessionId;
+  await cdp.send("Runtime.enable", {}, secondSession);
+  const inSecond = async (expression: string) => (await cdp.send("Runtime.evaluate", { expression, returnByValue: true, userGesture: true }, secondSession)).result.value;
+  for (let i = 0; i < 200 && (await inSecond(`document.querySelector("#view h1")?.textContent`)) !== "Send Naira to this bank account?"; i++) await new Promise((r) => setTimeout(r, 50));
+  check((await inSecond(`document.querySelector("#view h1").textContent`)) === "Send Naira to this bank account?", "a newly opened tab shows a prompt an older tab was holding, instead of Ready");
+  await tapButton("Approve with passkey");
+  await until(`document.querySelector("#view h1").textContent === "This prompt has ended"`, "the old tab's notice");
+  check(true, "the older tab says the prompt moved instead of claiming it was approved");
+  // Virtual authenticators belong to one tab, so the new tab answers this one by declining.
+  await inSecond(`[...document.querySelectorAll("#view button")].find((b) => b.textContent === "Decline").click()`);
+  check(await prompted.then(() => false, (e: Error) => /declined/.test(e.message)), "the new tab's answer is the one that counts");
+  await page("Page.navigate", { url: "about:blank" });
+  await new Promise((r) => setTimeout(r, 400));
+  const movedApproval = tabsWallet.keys.approve({ title: "Second prompt", action: "Approve with passkey", tone: "pay" });
+  for (let i = 0; i < 200 && (await inSecond(`document.querySelector("#view h1")?.textContent`)) !== "Second prompt"; i++) await new Promise((r) => setTimeout(r, 50));
+  await page("Page.navigate", { url: tabsWallet.keys.bridge.url });
+  await until(`document.querySelector("#view h1")?.textContent === "Second prompt"`, "the prompt in the reopened tab");
+  await tapButton("Approve with passkey");
+  await movedApproval;
+  check(true, "a prompt that moved tabs is approved with the real passkey");
+  await cdp.send("Target.closeTarget", { targetId: second.targetId });
+  await page("Page.bringToFront");
+  await tabsWallet.keys.close();
+
   // The sender's details for a Naira payout: typed and signed on the real page, and never part of a job.
   const senderWallet = await freshWallet();
   pressing = true;

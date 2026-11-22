@@ -213,6 +213,15 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     remote ? 3_000 : undefined,
   );
 
+  // A link can be opened long after the prompt it was sent for timed out. Ask again rather than show an empty page.
+  const page = passkeys?.bridge ?? passphrases?.bridge;
+  if (page) {
+    page.onPageOpen = () => {
+      if (session.unlocked || (passkeys && !passkeys.registered)) return;
+      void session.get(0).catch(() => {});
+    };
+  }
+
   const channels: CodeChannel[] = [new StderrChannel()];
   if (config.desktopNotify) channels.push(new MacNotificationChannel());
   if (config.ntfyTopic) channels.push(new NtfyChannel(config.ntfyTopic));
