@@ -24,9 +24,13 @@ import type { NairaBank, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, Nair
 
 const API = "https://api.textilecredit.com/v2/ramp";
 const TIMEOUT_MS = 15_000;
-/** Booking makes several provider calls in a row. Textile says to allow 30 seconds or more. */
-const BOOK_TIMEOUT_MS = 35_000;
-const BOOK_ATTEMPTS = 3;
+/** One Busha call measured 11.5 seconds in November 2026, and a booking makes several in a row. */
+const BOOK_TIMEOUT_MS = 60_000;
+const RESOLVE_TIMEOUT_MS = 30_000;
+const BOOK_ATTEMPTS = 8;
+/** Busha's quote for a booking attempt lasts 3 minutes. */
+const BOOK_BUDGET_MS = 150_000;
+const BOOK_MAX_WAIT_MS = 15_000;
 const MAX_BODY = 256 * 1024;
 const BANKS_TTL_MS = 15 * 60_000;
 const LIMITS_TTL_MS = 5 * 60_000;
@@ -41,6 +45,7 @@ const DEPOSIT_WAIT_MS = 45_000;
 
 const ERC20 = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
 const TRANSFER_ID = /^[\w-]{1,100}$/;
+const REQUEST_ID = /^req_[\w-]{4,64}$/;
 const BANK_CODE = /^\d{3,6}$/;
 const ACCOUNT_NUMBER = /^\d{6,12}$/;
 const BANK_NAME = /^[A-Za-z0-9 .,'&()/-]{1,80}$/;
@@ -84,6 +89,9 @@ export type RampProof = { nonce: string; issuedAt: number; signature: string };
 class RampError extends UserError {
   /** Textile's own words, for the human's page. Never part of `message`, which can reach the agent. */
   said?: string;
+  status?: number;
+  /** What Textile asks for when a problem is reported. */
+  requestId?: string;
 
   constructor(
     message: string,
@@ -109,7 +117,7 @@ function refusal(status: number, code: unknown): RampError {
   if (c === "kyc_required") return new RampError("Busha wants to check the sender's ID documents before this payout, which Bitdrum can't collect yet. Nothing was sent.", c);
   if (c === "quote_drift" || c === "quote_expired") return new RampError("Busha's price changed. Nothing was sent. Quote again.", c);
   if (status === 401 || status === 403) return new RampError("Textile refused this payout request. Nothing was sent.", c || "forbidden");
-  if (status >= 500) return new RampError("Textile is unavailable right now. Nothing was sent. Try again in a minute.", c || "unavailable", true);
+  if (status >= 500) return new RampError("Textile or Busha couldn't complete this right now. Nothing was sent. Try again in a few minutes.", c || "unavailable", true);
   return new RampError("Textile refused this payout request. Nothing was sent.", c || "invalid_request");
 }
 
@@ -174,7 +182,12 @@ export class RampClient {
     }
     if (!res.ok) {
       const e = (json as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
-      throw Object.assign(refusal(res.status, e?.code), { said: plainText(e?.message) });
+      const id = (e as { request_id?: unknown } | undefined)?.request_id ?? res.headers.get("x-request-id");
+      throw Object.assign(refusal(res.status, e?.code), {
+        said: plainText(e?.message),
+        status: res.status,
+        ...(typeof id === "string" && REQUEST_ID.test(id) ? { requestId: id } : {}),
+      });
     }
     if (!json || typeof json !== "object") throw malformed();
     return json as Record<string, unknown>;
@@ -214,7 +227,7 @@ export class RampClient {
   async resolve(bankCode: string, accountNumber: string): Promise<string> {
     let d: Record<string, unknown>;
     try {
-      d = await this.call("/banks/resolve", { provider: "busha", bankCode, accountNumber });
+      d = await this.call("/banks/resolve", { provider: "busha", bankCode, accountNumber }, RESOLVE_TIMEOUT_MS);
     } catch (err) {
       if (err instanceof RampError && err.code === "provider_refused") throw new UserError("That bank doesn't recognise this account number. Nothing was sent.");
       throw err;
@@ -258,15 +271,18 @@ export class RampClient {
   /**
    * Books one payout. A lost answer is retried under the same intent key,
    * which returns the booking that exists instead of making a second one.
+   * Textile answers 502 while the first try is still running at Busha, so
+   * this keeps asking, further apart, for as long as Busha's quote can last.
    */
   async book(body: Record<string, unknown>, proof: () => Promise<RampProof>): Promise<RampTransfer> {
+    const started = Date.now();
     for (let attempt = 1; ; attempt++) {
       try {
         const d = await this.call("/transfers", { ...body, proof: await proof() }, BOOK_TIMEOUT_MS);
         return parseTransfer(d.transfer);
       } catch (err) {
-        if (!(err instanceof RampError) || !err.transient || attempt >= BOOK_ATTEMPTS) throw err;
-        await new Promise((r) => setTimeout(r, this.retryMs));
+        if (!(err instanceof RampError) || !err.transient || attempt >= BOOK_ATTEMPTS || Date.now() - started >= BOOK_BUDGET_MS) throw err;
+        await new Promise((r) => setTimeout(r, Math.min(this.retryMs * 2 ** (attempt - 1), BOOK_MAX_WAIT_MS)));
       }
     }
   }
@@ -374,6 +390,7 @@ const STATUS_NOTE: Partial<Record<RampStatus, string>> = {
 export class NairaPayouts implements NairaPayoutApi {
   private readonly pollMs: number;
   private readonly depositWaitMs: number;
+  private readonly log?: (msg: string) => void;
   /** A yes from Textile. A no is always asked again. */
   private senderOnFile = false;
 
@@ -381,10 +398,11 @@ export class NairaPayouts implements NairaPayoutApi {
     private readonly evm: EvmUsdt,
     private readonly ramp: RampClient,
     private readonly market: Pick<MarketPrices, "rate">,
-    opts: { pollMs?: number; depositWaitMs?: number } = {},
+    opts: { pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void } = {},
   ) {
     this.pollMs = opts.pollMs ?? 1_500;
     this.depositWaitMs = opts.depositWaitMs ?? DEPOSIT_WAIT_MS;
+    this.log = opts.log;
   }
 
   private place(): { chain: EvmChain; venue: SwapVenue; cngn: SwapToken; usdt: SwapToken } {
@@ -489,8 +507,13 @@ export class NairaPayouts implements NairaPayoutApi {
         () => this.evm.takerControlProof(chain.chainId),
       );
     } catch (err) {
-      // Busha no longer has the profile: the next quote asks Textile instead of trusting the remembered yes.
-      if (err instanceof RampError && err.code === "ramp_customer_required") this.senderOnFile = false;
+      if (err instanceof RampError) {
+        // Codes and references only: Textile's sentences can quote a person's details.
+        this.log?.(`payout ${id}: Textile answered ${err.status ?? "nothing"} (${err.code.replace(/[^\w-]/g, "").slice(0, 40)})${err.requestId ? `, request ${err.requestId}` : ""}`);
+        // Busha no longer has the profile: the next quote asks Textile instead of trusting the remembered yes.
+        if (err.code === "ramp_customer_required") this.senderOnFile = false;
+        if (err.transient && err.requestId) throw new UserError(`${err.message} If it keeps happening, give Textile this reference: ${err.requestId}.`);
+      }
       throw err;
     }
     note({ textile_id: t.id, target_kobo: t.targetKobo.toString() });
