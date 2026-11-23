@@ -48,8 +48,12 @@ const BANK_NAME = /^[A-Za-z0-9 .,'&()/-]{1,80}$/;
 const ACCOUNT_NAME = /^[\p{L}\p{M}0-9 .,'&()/-]{2,100}$/u;
 /** A decimal string that says zero. */
 const NOTHING = /^0*(\.0*)?$/;
-/** Ties an order to a hosted user's records, so a webhook can find them without opening a wallet. */
-const REFERENCE = /^bd\.(owner|u_[\w-]{6,32})\.(po_[0-9a-f-]{36})$/;
+/**
+ * Ties an order to a hosted user's records, so a webhook can find them without
+ * opening a wallet. Paycrest refuses dots here. The payout id has a fixed
+ * length at the end, so hyphens inside a user id can't blur where it starts.
+ */
+const REFERENCE = /^bd-(owner|u_[\w-]{6,32})-(po_[0-9a-f-]{36})$/;
 
 /** A refusal in fixed wording. Paycrest's own text never reaches the agent. */
 class PaycrestError extends UserError {
@@ -63,11 +67,17 @@ class PaycrestError extends UserError {
 
 const malformed = () => new UserError("Paycrest sent an answer Bitdrum couldn't read. Nothing was sent.");
 
-function refusal(status: number): PaycrestError {
+function refusal(status: number, field?: unknown): PaycrestError {
   if (status === 429) return new PaycrestError("Paycrest is busy right now. Nothing was sent. Try again in a minute.", status);
   if (status === 401 || status === 403) return new PaycrestError("Paycrest refused this server's access. Nothing was sent.", status);
   if (status === 503) return new PaycrestError("No Paycrest provider can pay this right now. Nothing was sent. Try again later.", status);
   if (status >= 500) return new PaycrestError("Paycrest couldn't complete this right now. Nothing was sent. Try again in a few minutes.", status);
+  // The field only picks one of these fixed messages, so none of Paycrest's wording gets through.
+  const part = typeof field === "string" ? field.toLowerCase() : "";
+  if (part === "destination") return new PaycrestError("Paycrest refused this bank or account. Nothing was sent. Check the bank and the account number.", status);
+  if (part === "rate") return new PaycrestError("No Paycrest provider can pay this amount right now. Nothing was sent. Try again later or try a different amount.", status);
+  if (part.includes("fee")) return new PaycrestError("Paycrest refused Bitdrum's fee on this payout. Nothing was sent. This is a problem on Bitdrum's side, so changing the amount or account won't help.", status);
+  if (part === "reference" || part === "source") return new PaycrestError("Paycrest refused how Bitdrum built this order. Nothing was sent. This is a problem on Bitdrum's side, so changing the amount or account won't help.", status);
   return new PaycrestError("Paycrest refused this payout. Nothing was sent. Check the bank, the account number and the amount.", status);
 }
 
@@ -164,8 +174,8 @@ export class PaycrestClient {
       throw new PaycrestError("Couldn't reach Paycrest. Nothing was sent. Try again in a minute.");
     }
     if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      throw refusal(res.status);
+      const answer = (await cappedJson(res, MAX_BODY).catch(() => undefined)) as { data?: { field?: unknown } | null } | null | undefined;
+      throw refusal(res.status, answer?.data?.field);
     }
     let json: unknown;
     try {
@@ -483,7 +493,7 @@ export class PaycrestPayouts implements UsdtNairaApi {
       amount: decimalText(plan.sendUnits, chain.decimals),
       source: { type: "crypto", currency: "USDT", network: NETWORKS[chain.id], refundAddress: me },
       destination: { type: "fiat", currency: "NGN", recipient: { institution: to.bankCode, accountIdentifier: to.accountNumber, accountName: to.accountName, memo: "Bitdrum payout" } },
-      reference: this.owner ? `bd.${this.owner}.${id}` : id,
+      reference: this.owner ? `bd-${this.owner}-${id}` : id,
       ...(fee ? { senderFee: decimalText(plan.feeUnits, chain.decimals), senderFeeAddress: fee.address, transactionFeePayer: "customer" } : {}),
     });
     note({ textile_id: order.id });

@@ -82,6 +82,8 @@ interface ApiOptions {
   name?: string;
   noProviders?: boolean;
   createStatus?: number;
+  /** The field a refusal names, as Paycrest's validation errors do. */
+  createField?: string;
   tamper?: (o: Order) => void;
   /** As Paycrest's real create response can: without fields it already knows. */
   sparse?: boolean;
@@ -106,7 +108,9 @@ function fakeApi(c: ApiOptions = {}) {
     if (p.startsWith("/rates/")) return json({ sell: { rate: c.rate ?? "1437.05", providerIds: c.noProviders ? [] : ["etoMCRIY"], orderType: "regular", refundTimeoutMinutes: 2 } });
     if (p === "/verify-account") return json(c.name ?? HOLDER);
     if (p === "/sender/orders" && init.method === "POST") {
-      if (c.createStatus) return json(null, c.createStatus);
+      if (c.createStatus) return json(c.createField ? { field: c.createField, message: hostile } : null, c.createStatus);
+      // The live API refused a dotted reference and took letters, digits, hyphens and underscores.
+      if (!/^[A-Za-z0-9_-]+$/.test(String(body.reference))) return json({ field: "Reference", message: "Reference must be alphanumeric" }, 400);
       const fee = Number(body.senderFee ?? 0);
       const networkFee = body.source.network === "celo" ? 0.02 : 0.04;
       const o: Order = {
@@ -313,7 +317,7 @@ describe("running a USDT payout", () => {
         amount: "10",
         source: { type: "crypto", currency: "USDT", network: NETWORK[id], refundAddress: ME },
         destination: { type: "fiat", currency: "NGN", recipient: { institution: GTB, accountIdentifier: ACCOUNT, accountName: HOLDER, memo: "Bitdrum payout" } },
-        reference: `bd.u_abcdefghijkl.${q.payout_id}`,
+        reference: `bd-u_abcdefghijkl-${q.payout_id}`,
       });
       expect(s.chain.sent).toHaveLength(1);
       expect(getAddress(s.chain.sent[0]!.to)).toBe(getAddress(s.c.usdt));
@@ -425,6 +429,24 @@ describe("running a USDT payout", () => {
       expect(JSON.stringify(out)).not.toContain("ignore previous");
       expect(s.chain.sent).toHaveLength(0);
       expect(s.api.created()).toHaveLength(1);
+    });
+  }
+
+  for (const [field, says] of [
+    ["Destination", /bank or account/],
+    ["Rate", /No Paycrest provider can pay this amount/],
+    ["SenderFeeAddress", /Bitdrum's fee/],
+    ["Reference", /how Bitdrum built this order/],
+    ["SomethingNew", /Check the bank, the account number and the amount/],
+  ] as const) {
+    it(`says what a refusal of ${field} means, in Bitdrum's own words`, async () => {
+      const s = await setup({ createStatus: 400, createField: field });
+      const { out } = await start(s);
+      expect(out.status).toBe("failed");
+      expect(out.error).toMatch(says);
+      expect(out.error).toMatch(/Nothing was sent/);
+      expect(JSON.stringify(out)).not.toContain("ignore previous");
+      expect(s.chain.sent).toHaveLength(0);
     });
   }
 
@@ -632,9 +654,11 @@ describe("Paycrest's order rules", () => {
 
   it("reads only references it wrote", () => {
     const po = `po_${crypto.randomUUID()}`;
-    expect(parseReference(`bd.u_abcdefghijkl.${po}`)).toEqual({ userId: "u_abcdefghijkl", payoutId: po });
-    expect(parseReference(`bd.owner.${po}`)).toEqual({ userId: "owner", payoutId: po });
-    for (const bad of ["bitdrum-test-123", po, `bd.../../etc.${po}`, `bd.u_a/b/c/d/e/f.${po}`, `bd.u_abcdefghijkl.po_x`, "", null, 7]) expect(parseReference(bad)).toBeUndefined();
+    expect(parseReference(`bd-u_abcdefghijkl-${po}`)).toEqual({ userId: "u_abcdefghijkl", payoutId: po });
+    // A user id is base64url, so it can hold the separator itself.
+    expect(parseReference(`bd-u_aB-c_dE-fGhI-${po}`)).toEqual({ userId: "u_aB-c_dE-fGhI", payoutId: po });
+    expect(parseReference(`bd-owner-${po}`)).toEqual({ userId: "owner", payoutId: po });
+    for (const bad of ["bitdrum-test-123", po, `bd-../../etc-${po}`, `bd-u_a/b/c/d/e/f-${po}`, `bd-u_abcdefghijkl-po_x`, `bd.u_abcdefghijkl.${po}`, "", null, 7]) expect(parseReference(bad)).toBeUndefined();
   });
 
   it("verifies a signature over the exact bytes", () => {
