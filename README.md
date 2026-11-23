@@ -68,7 +68,12 @@ With swaps on and `BITDRUM_NAIRA_PAYOUTS=on`, Bitdrum can send cNGN on BNB Smart
 
 Bitdrum keeps the transaction hash, the amounts, the status and Textile's transfer ID. Your agent never sees your details, and Bitdrum stores none of them: Textile keeps your name, email and phone, and your date of birth and address go on to Busha. Your ID and selfie go from your browser to Busha's page and never reach Bitdrum or your agent. Bitdrum doesn't store the recipient's bank details: they pass through to Textile for that one payout. Payouts count against your spending limits. If Busha can't deliver, it returns the cNGN to your wallet.
 
+**From USDT, through Paycrest.** With `BITDRUM_PAYCREST` set, Bitdrum can also send USDT on Celo or BNB Smart Chain straight to a Nigerian bank, with no cNGN step. The sender must have passed the same ID check. You see the account holder's name, the Naira, Paycrest's fee and any Bitdrum fee, and approve with your passkey. Only then does Bitdrum create the order, check it against what you approved, and send the exact deposit. If Paycrest can't deliver, the USDT comes back to your wallet, minus Paycrest's fee.
+
+Set `BITDRUM_PAYCREST` to a comma list of wallet addresses to try it on those wallets only, or to `on` for everyone. Paycrest's webhook is `https://your-host/webhooks/paycrest`, in Settings > Webhooks on its dashboard. It needs `PAYCREST_API_SECRET`. Leave the fee in Paycrest's dashboard empty: Bitdrum sets its fee on each order and refuses an order carrying a fee you didn't approve.
+
 - *"Send 5,000 cNGN to my GTBank account."* (when payouts are enabled)
+- *"Send 10 USDT from Celo to my GTBank account."* (when the Paycrest route is enabled)
 
 ## What you can ask Claude
 
@@ -171,7 +176,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 | `quote_payment` | Amount in sats or USD, converted at the live rate; fees, payout estimate and limit check. `pay_from` picks the source balance (`sats`, `tron_usdt`, `evm_usdt`). Moves no money |
 | `pay` | Start a payment; the human approves it |
 | `quote_swap` / `swap` / `swap_status` | Swap USDT and cNGN inside the wallet, when enabled. The human approves every swap |
-| `find_naira_bank` / `naira_sender_details` / `naira_verify_identity` / `quote_naira_payout` / `naira_payout` / `naira_payout_status` | Send cNGN to a Nigerian bank account, when enabled. The human approves every payout |
+| `find_naira_bank` / `naira_sender_details` / `naira_verify_identity` / `find_usdt_naira_bank` / `quote_usdt_naira_payout` / `quote_naira_payout` / `naira_payout` / `naira_payout_status` | Send cNGN to a Nigerian bank account, when enabled. The human approves every payout |
 | `payment_status` / `get_receipt` / `list_payments` | Status, receipt (sats, USD, fee, preimage or destination-chain tx), history |
 | `get_limits` / `set_limits` | Spending policy |
 | `confirm_payment` / `confirm_action` / `confirm_limits` | Code approval mode only (clients without a passkey page) |
@@ -186,6 +191,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 - **USD₮ from your EVM balance** (`pay_from: "evm_usdt"`): the chain's gas. No Bitdrum fee. On Celo, `pay_fee_in` chooses whether gas comes out of USD₮ (CIP-64) or CELO.
 - **Swaps:** Textile's fee (0.02% on BNB Smart Chain and Celo), already inside the quoted price, plus the chain's gas. No Bitdrum fee.
 - **Naira payouts:** Busha's fee, already inside what the bank receives, plus BNB gas. No Textile fee. If the operator sets `BITDRUM_NAIRA_FEE_PCT`, a Bitdrum fee in cNGN is added on top: you see it before you approve, and it's sent in its own transaction only after the bank has been paid.
+- **Naira payouts from USDT, through Paycrest:** Paycrest's fee per order (0.02 USDT on Celo and 0.04 on BNB Smart Chain in November 2026), plus gas. If the operator sets a Bitdrum fee, it's inside the one deposit and comes back if the payout fails.
 - **Stablecoin payouts funded from your sats** (`pay_from: "sats"`): the provider's fee plus a **0.5% Bitdrum fee**, shown as the service fee in every quote and receipt.
 
 That 0.5% is charged by Breez under the partner program, not by this code. To set it, sign in to the Breez partner portal with the account that owns your `BREEZ_API_KEY`, set **Fee Percentage** (0.01–10%), and choose a **Payout Destination** (USDC on Solana or USDB on Spark). `BITDRUM_PARTNER_FEE_PCT` only labels the fee in quotes, so keep it equal to the portal value.
@@ -259,7 +265,10 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `TEXTILE_LIVE_API` | — | Turns on swaps between USDT and cNGN. Needs mainnet and `BITDRUM_EVM_CHAINS` to include `bsc` or `celo` |
 | `BITDRUM_NAIRA_PAYOUTS` | off | `on` turns on payouts from cNGN to Nigerian banks. Needs `TEXTILE_LIVE_API` and `bsc` in `BITDRUM_EVM_CHAINS` |
 | `BITDRUM_NAIRA_FEE_PCT` | off | Bitdrum's fee on Naira payouts, in percent (up to 10, two decimals). Needs `BITDRUM_NAIRA_FEE_ADDRESS` |
-| `BITDRUM_NAIRA_FEE_ADDRESS` | off | The BNB Smart Chain address that receives that fee in cNGN |
+| `BITDRUM_NAIRA_FEE_ADDRESS` | off | The address that receives that fee, in cNGN on BNB Smart Chain or in USDT on the Paycrest route |
+| `BITDRUM_PAYCREST` | off | `on`, or a comma list of wallet addresses, turns on USDT payouts through Paycrest. Needs `PAYCREST_API_KEY` and `BITDRUM_NAIRA_PAYOUTS=on` |
+| `PAYCREST_API_KEY` | | Paycrest Sender API key. Server only |
+| `PAYCREST_API_SECRET` | | Verifies Paycrest's webhooks. Without it the webhook is off and payouts are followed by polling |
 | `GASFREE_API_KEY` / `GASFREE_API_SECRET` | — | Turn on the Tron USD₮ balance; set both or neither. On regtest, `TESTNET_`-prefixed (Tron Nile) |
 | `TRONGRID_API_KEY` | — | Optional TronGrid key for Tron reads |
 | `WDK_API_KEY` | — | Optional key for Tether's WDK Indexer, used to confirm Tron USD₮ settlement |
