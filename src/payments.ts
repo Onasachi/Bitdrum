@@ -876,7 +876,7 @@ export class PaymentService {
     this.nairaRecipients.set(row.id, { to: q.recipient, until: row.expires_at + APPROVAL_WINDOW_SECS, ...(q.route ? { estimateKobo: q.route.estimateKobo } : {}) });
     return {
       ...this.nairaPayoutView(row),
-      ...(q.route ? { bank_gets_about: fmtNaira(q.route.estimateKobo.toString()) } : {}),
+      ...(q.route ? { bank_gets_about: fmtNaira(q.route.estimateKobo.toString()), ...(q.feeUnits > 0n ? { bitdrum_fee_about: feeNaira(row, q.route.estimateKobo).replace(/^ \(about |\)$/g, "") } : {}) } : {}),
       bank: q.recipient.bankName,
       account_ending: q.recipient.accountNumber.slice(-4),
       needs_human_approval: true,
@@ -1913,6 +1913,10 @@ const nairaToken = (r: NairaPayoutRow, units: string | bigint) => `${fmtToken(Bi
 /** Paycrest's own fee on an order: what the wallet pays beyond the amount and Bitdrum's fee. */
 const paycrestFee = (r: NairaPayoutRow) => BigInt(r.total_units ?? r.send_units) - BigInt(r.send_units) - BigInt(r.bitdrum_fee);
 
+/** A USDT fee in the Naira it stands for, at the quoted rate. */
+const feeNaira = (r: NairaPayoutRow, estimateKobo?: bigint) =>
+  estimateKobo === undefined ? "" : ` (about ${fmtNaira(((BigInt(r.bitdrum_fee) * estimateKobo + BigInt(r.send_units) / 2n) / BigInt(r.send_units)).toString())})`;
+
 const nairaGasAsset = (r: NairaPayoutRow) => r.gas_asset ?? EVM_CHAINS[r.chain]?.gas ?? "gas coin";
 
 /** Delivered, with Bitdrum's fee still to send or confirm. */
@@ -1940,7 +1944,7 @@ function nairaPrompt(r: NairaPayoutRow, to: NairaRecipient, estimateKobo?: bigin
         { label: "You send", value: nairaToken(r, r.total_units ?? r.send_units) },
         { label: "Converted", value: nairaToken(r, r.send_units) },
         { label: "Paycrest fee", value: nairaToken(r, paycrestFee(r)) },
-        ...(fee > 0n ? [{ label: "Bitdrum fee", value: `${nairaToken(r, fee)}, returned if the payout fails` }] : []),
+        ...(fee > 0n ? [{ label: "Bitdrum fee", value: `${nairaToken(r, fee)}${feeNaira(r, estimateKobo)}, returned if the payout fails` }] : []),
         { label: "Account holder", value: to.accountName },
         { label: "Bank", value: to.bankName },
         { label: "Account number", value: to.accountNumber },

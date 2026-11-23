@@ -401,8 +401,8 @@ export function checkBooking(t: RampTransfer, c: BookingCheck): string {
   return to;
 }
 
-/** Bitdrum's fee on an amount, rounded down to two decimals in the sender's favour. */
-const feeOn = (sendUnits: bigint, bps: number) => ((sendUnits * BigInt(bps)) / 10_000n / 10_000n) * 10_000n;
+/** Bitdrum's flat fee in cNGN, which is worth one Naira at face value. */
+const feeInCngn = (kobo: number) => BigInt(kobo) * 10_000n;
 
 function cngnUnits(amount: number): bigint {
   if (!Number.isFinite(amount) || amount <= 0) throw new UserError("A payout amount must be positive.");
@@ -452,7 +452,7 @@ export class NairaPayouts implements NairaPayoutApi {
   private readonly pollMs: number;
   private readonly depositWaitMs: number;
   private readonly log?: (msg: string) => void;
-  private readonly bitdrumFee?: { bps: number; address: string };
+  private readonly bitdrumFee?: { kobo: number; address: string };
   /** A yes from Textile. A no is always asked again. */
   private senderOnFile = false;
   /** A yes from Busha's ID check, dropped if a booking says otherwise. */
@@ -464,7 +464,7 @@ export class NairaPayouts implements NairaPayoutApi {
     private readonly evm: EvmUsdt,
     private readonly ramp: RampClient,
     private readonly market: Pick<MarketPrices, "rate">,
-    opts: { pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; fee?: { bps: number; address: string } } = {},
+    opts: { pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; fee?: { kobo: number; address: string } } = {},
   ) {
     this.pollMs = opts.pollMs ?? 1_500;
     this.depositWaitMs = opts.depositWaitMs ?? DEPOSIT_WAIT_MS;
@@ -546,10 +546,10 @@ export class NairaPayouts implements NairaPayoutApi {
     const me = this.evm.address;
     // The wallet that collects the fee doesn't pay it to itself.
     const charge = this.bitdrumFee && getAddress(this.bitdrumFee.address) !== getAddress(me) ? this.bitdrumFee : undefined;
-    const feeUnits = charge ? feeOn(sendUnits, charge.bps) : 0n;
+    const feeUnits = charge ? feeInCngn(charge.kobo) : 0n;
     const [held, native] = await Promise.all([rpc.tokenBalance(cngn.address, me), rpc.balance(me)]);
     if (held < sendUnits + feeUnits) {
-      const most = charge ? `With Bitdrum's ${charge.bps / 100}% fee, the most this wallet can send is ${amountText(((held * 10_000n) / BigInt(10_000 + charge.bps) / 10_000n) * 10_000n)} cNGN. ` : "";
+      const most = charge && held > feeUnits ? `With Bitdrum's ${naira(BigInt(charge.kobo))} fee, the most this wallet can send is ${amountText(((held - feeUnits) / 10_000n) * 10_000n)} cNGN. ` : "";
       throw new UserError(`Not enough cNGN on ${chain.name}. ${most}Swap some USDT to cNGN or fund ${me}.`);
     }
     const fee = await this.evm.gasBudget(chain.id, TRANSFER_GAS, "native");
@@ -663,7 +663,7 @@ export class NairaPayouts implements NairaPayoutApi {
     let units: bigint | undefined;
     if (!this.evm.has(key) || this.evm.notSent(key)) {
       if (!this.bitdrumFee) return { bitdrum_fee_status: "unpaid" };
-      const allowed = feeOn(plan.sendUnits, this.bitdrumFee.bps);
+      const allowed = feeInCngn(this.bitdrumFee.kobo);
       units = plan.feeUnits < allowed ? plan.feeUnits : allowed;
       if (units <= 0n) return { bitdrum_fee_status: "unpaid" };
       const { chain, cngn } = this.place();

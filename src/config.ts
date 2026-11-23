@@ -46,8 +46,8 @@ export interface AppConfig {
   textile?: { apiKey: string };
   /** Payouts from cNGN to Nigerian banks: its own switch, because this step hands funds to Textile and Busha. Needs `textile`. */
   nairaPayouts?: boolean;
-  /** Bitdrum's own fee on Naira payouts, in basis points, and the BNB Smart Chain address that collects it. Off unless both are set. */
-  nairaFee?: { bps: number; address: string };
+  /** Bitdrum's flat fee per Naira payout, in kobo, and the address that collects it. Off unless both are set. */
+  nairaFee?: { kobo: number; address: string };
   /** USDT to Nigerian banks through Paycrest, for every wallet or only those listed. `apiSecret` turns on its webhook. */
   paycrest?: { apiKey: string; apiSecret?: string; wallets: "all" | string[] };
   /** Hosted mode: whose wallet this runtime is, so a provider's event can find their records. */
@@ -80,7 +80,7 @@ export function loadEnvFiles(): void {
 const KNOWN_SETTINGS = [
   "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
-  "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST",
+  "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST",
 ];
 
 /**
@@ -173,23 +173,23 @@ function percent(name: string, value: string | undefined, fallback: number): num
   return n;
 }
 
-/** Both settings or neither: a rate with nowhere to send it, or the reverse, is a mistake to catch at startup. */
+/** Both settings or neither: a fee with nowhere to send it, or the reverse, is a mistake to catch at startup. */
 function nairaFeeConfig(env: NodeJS.ProcessEnv): AppConfig["nairaFee"] {
-  const pct = env.BITDRUM_NAIRA_FEE_PCT?.trim();
+  const amount = env.BITDRUM_NAIRA_FEE_NGN?.trim();
   const raw = env.BITDRUM_NAIRA_FEE_ADDRESS?.trim();
-  if (!pct && !raw) return undefined;
-  if (!pct || !raw) throw new Error("Set both BITDRUM_NAIRA_FEE_PCT and BITDRUM_NAIRA_FEE_ADDRESS to charge a fee on Naira payouts, or neither.");
-  const value = percent("BITDRUM_NAIRA_FEE_PCT", pct, 0);
-  const bps = Math.round(value * 100);
-  if (Math.abs(bps - value * 100) > 1e-9) throw new Error(`BITDRUM_NAIRA_FEE_PCT can have at most two decimal places (got "${pct}")`);
+  // BITDRUM_NAIRA_FEE_PCT was replaced by the flat fee. Left over, it charges nothing and mustn't stop the server.
+  if (!amount && (!raw || env.BITDRUM_NAIRA_FEE_PCT?.trim())) return undefined;
+  if (!amount || !raw) throw new Error("Set both BITDRUM_NAIRA_FEE_NGN and BITDRUM_NAIRA_FEE_ADDRESS to charge a fee on Naira payouts, or neither.");
+  if (!/^\d{1,6}(\.\d{1,2})?$/.test(amount)) throw new Error(`BITDRUM_NAIRA_FEE_NGN must be a Naira amount with at most two decimals (got "${amount}")`);
+  const kobo = Math.round(Number(amount) * 100);
   let address: string;
   try {
     address = getAddress(raw);
   } catch {
-    throw new Error("BITDRUM_NAIRA_FEE_ADDRESS must be a valid BNB Smart Chain address (0x followed by 40 hex characters).");
+    throw new Error("BITDRUM_NAIRA_FEE_ADDRESS must be a valid wallet address (0x followed by 40 hex characters).");
   }
   if (/^0x0{40}$/.test(address)) throw new Error("BITDRUM_NAIRA_FEE_ADDRESS can't be the zero address.");
-  return bps === 0 ? undefined : { bps, address };
+  return kobo === 0 ? undefined : { kobo, address };
 }
 
 /** `BITDRUM_PAYCREST` is `on` for every wallet, or a comma list of the wallets allowed to use it. */

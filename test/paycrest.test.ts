@@ -154,7 +154,7 @@ interface SetupOptions extends ApiOptions {
   coin?: bigint;
   decline?: boolean;
   wallets?: "all" | string[];
-  fee?: { bps: number; address: string };
+  fee?: { kobo: number; address: string };
   identity?: string | null;
   noSender?: boolean;
   owner?: string;
@@ -355,21 +355,21 @@ describe("running a USDT payout", () => {
   });
 
   it("puts Bitdrum's fee inside the one deposit", async () => {
-    const s = await setup({ fee: { bps: 50, address: FEE_WALLET } });
+    const s = await setup({ fee: { kobo: 1_000, address: FEE_WALLET } });
     const q = (await s.svc.quoteUsdtNairaPayout(req(s))) as View;
-    expect(q).toMatchObject({ you_send: "10.09 USDT", converted: "10 USDT", paycrest_fee: "0.04 USDT", bitdrum_fee: "0.05 USDT" });
+    expect(q).toMatchObject({ you_send: "10.046958 USDT", converted: "10 USDT", paycrest_fee: "0.04 USDT", bitdrum_fee: "0.006958 USDT", bitdrum_fee_about: "₦10" });
     await s.svc.nairaPayout(q.payout_id);
-    expect(s.prompts[0]!.rows!.find((r) => r.label === "Bitdrum fee")!.value).toBe("0.05 USDT, returned if the payout fails");
-    expect(s.api.created()[0]!.body).toMatchObject({ senderFee: "0.05", senderFeeAddress: FEE_WALLET, transactionFeePayer: "customer" });
+    expect(s.prompts[0]!.rows!.find((r) => r.label === "Bitdrum fee")!.value).toBe("0.006958 USDT (about ₦10), returned if the payout fails");
+    expect(s.api.created()[0]!.body).toMatchObject({ senderFee: "0.006958", senderFeeAddress: FEE_WALLET, transactionFeePayer: "customer" });
     expect(s.chain.sent).toHaveLength(1);
-    expect(ERC20.decodeFunctionData("transfer", s.chain.sent[0]!.data)[1]).toBe(parseUnits("10.09", 18));
+    expect(ERC20.decodeFunctionData("transfer", s.chain.sent[0]!.data)[1]).toBe(parseUnits("10.046958", 18));
     s.api.set({ status: "settled" });
     expect(await status(s, q.payout_id)).toMatchObject({ status: "completed", bitdrum_fee_status: "paid" });
     expect(s.chain.sent).toHaveLength(1);
   });
 
   it("doesn't charge the wallet that collects the fee", async () => {
-    const s = await setup({ fee: { bps: 50, address: ME } });
+    const s = await setup({ fee: { kobo: 1_000, address: ME } });
     const q = (await s.svc.quoteUsdtNairaPayout(req(s))) as View;
     expect(q.bitdrum_fee).toBeUndefined();
     await s.svc.nairaPayout(q.payout_id);
@@ -377,8 +377,8 @@ describe("running a USDT payout", () => {
   });
 
   it("needs USDT for the fee too, and says the most it can send", async () => {
-    const s = await setup({ held: "10", fee: { bps: 50, address: FEE_WALLET } });
-    await expect(s.svc.quoteUsdtNairaPayout(req(s))).rejects.toThrow(/most this wallet can send is 9\.91 USDT/);
+    const s = await setup({ held: "10", fee: { kobo: 1_000, address: FEE_WALLET } });
+    await expect(s.svc.quoteUsdtNairaPayout(req(s))).rejects.toThrow(/most this wallet can send is 9\.95 USDT/);
   });
 
   const bad: Array<[string, (o: Order) => void]> = [
@@ -551,7 +551,7 @@ describe("Paycrest's webhook", () => {
   const event = (id = ORDER_ID, name = "payment_order.settled") => JSON.stringify({ event: name, webhookVersion: "2", data: { id, status: "settled" } });
 
   it("records a delivered payout while the wallet is locked", async () => {
-    const s = await setup({ owner: "u_abcdefghijkl", fee: { bps: 50, address: FEE_WALLET } });
+    const s = await setup({ owner: "u_abcdefghijkl", fee: { kobo: 1_000, address: FEE_WALLET } });
     const { q } = await start(s);
     s.api.set({ status: "settled" });
     const h = await hook(s);
@@ -686,10 +686,10 @@ describe("Paycrest's settings", () => {
 
   it("reach the engine the real server builds", async () => {
     const home = tempDir();
-    const wallet = await createWallet({ ...loadConfig({ ...on, BITDRUM_HOME: home, BITDRUM_PAYCREST: ME, BITDRUM_NAIRA_FEE_PCT: "0.5", BITDRUM_NAIRA_FEE_ADDRESS: FEE_WALLET }), hostedUser: "u_abcdefghijkl" }, { type: "mnemonic", mnemonic: MNEMONIC });
+    const wallet = await createWallet({ ...loadConfig({ ...on, BITDRUM_HOME: home, BITDRUM_PAYCREST: ME, BITDRUM_NAIRA_FEE_NGN: "10", BITDRUM_NAIRA_FEE_ADDRESS: FEE_WALLET }), hostedUser: "u_abcdefghijkl" }, { type: "mnemonic", mnemonic: MNEMONIC });
     const engine = wallet.usdtNairaPayouts as unknown as { wallets: string[]; bitdrumFee: unknown; owner: string };
     expect(engine.wallets).toEqual([ME]);
-    expect(engine.bitdrumFee).toEqual({ bps: 50, address: FEE_WALLET });
+    expect(engine.bitdrumFee).toEqual({ kobo: 1_000, address: FEE_WALLET });
     expect(engine.owner).toBe("u_abcdefghijkl");
     expect(wallet.nairaPayouts).toBeDefined();
     await wallet.close();
