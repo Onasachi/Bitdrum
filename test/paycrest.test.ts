@@ -235,6 +235,16 @@ describe("quoting USDT to a bank", () => {
     });
   }
 
+  it("lets the operator's listed wallets skip the ID check, and nobody else", async () => {
+    const listed = await setup({ wallets: [ME], identity: "unverified", noSender: true });
+    expect((await listed.svc.quoteUsdtNairaPayout(req(listed))).status).toBe("quoted");
+    expect((await listed.svc.nairaPayout(((await listed.svc.quoteUsdtNairaPayout(req(listed))) as View).payout_id) as unknown as View).status).toBe("processing");
+    const everyone = await setup({ wallets: "all", identity: "unverified" });
+    await expect(everyone.svc.quoteUsdtNairaPayout(req(everyone))).rejects.toThrow(/naira_verify_identity/);
+    const unlisted = await setup({ wallets: [FEE_WALLET], identity: "verified" });
+    await expect(unlisted.svc.quoteUsdtNairaPayout(req(unlisted))).rejects.toThrow(/aren't available on this wallet/);
+  });
+
   it("sends a new user to the details form first", async () => {
     const s = await setup({ noSender: true });
     await expect(s.svc.quoteUsdtNairaPayout(req(s))).rejects.toThrow(/naira_sender_details/);

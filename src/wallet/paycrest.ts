@@ -14,8 +14,9 @@ import type { FeeChoice, NairaBank, NairaFeePolicy, NairaPayoutApi, NairaPayoutP
  * one-time deposit address and a provider pays the bank. So nothing is ordered
  * until the human has approved, the order is checked against that approval
  * before any USDT moves, and the send goes through the journal, so it happens
- * at most once. Paycrest leaves its senders' customer checks to them, so each
- * wallet must have passed Busha's ID check first.
+ * at most once. Paycrest leaves its senders' customer checks to them, so when
+ * the route is on for everyone a wallet must have passed Busha's ID check
+ * first. Wallets the operator lists by address are its own and skip that check.
  *
  * Bank details pass through in memory for one payout and are never stored.
  * Paycrest's answers are untrusted: its free text never reaches the agent.
@@ -359,7 +360,7 @@ export class PaycrestPayouts implements UsdtNairaApi {
   constructor(
     private readonly evm: EvmUsdt,
     private readonly client: PaycrestClient,
-    /** Busha's ID check is how Bitdrum knows who is sending. */
+    /** Busha's ID check is how Bitdrum knows who is sending, for wallets the operator hasn't listed. */
     private readonly identity: Pick<NairaPayoutApi, "senderRegistered" | "identityState">,
     opts: { wallets: "all" | readonly string[]; fee?: NairaFeePolicy; owner?: string; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void },
   ) {
@@ -421,10 +422,12 @@ export class PaycrestPayouts implements UsdtNairaApi {
       throw new UserError(`Not enough USDT on ${chain.name}. With fees, the most this wallet can send is ${decimalText(most, chain.decimals)} USDT. Fund ${me} to send more.`);
     }
 
-    if (!(await this.identity.senderRegistered())) {
-      throw new UserError("Bitdrum needs to know who is sending before the first payout from this wallet. Call naira_sender_details: the human fills in a short form on their Bitdrum page. Don't ask for these details in chat. Nothing was sent.");
+    if (this.wallets === "all") {
+      if (!(await this.identity.senderRegistered())) {
+        throw new UserError("Bitdrum needs to know who is sending before the first payout from this wallet. Call naira_sender_details: the human fills in a short form on their Bitdrum page. Don't ask for these details in chat. Nothing was sent.");
+      }
+      if ((await this.identity.identityState()) !== "verified") throw new UserError(NEEDS_ID_CHECK);
     }
-    if ((await this.identity.identityState()) !== "verified") throw new UserError(NEEDS_ID_CHECK);
 
     const bank = (await this.client.banks()).find((b) => b.code === input.bankCode);
     if (!bank) throw new UserError("Paycrest doesn't list that bank code. Call find_usdt_naira_bank to get one.");

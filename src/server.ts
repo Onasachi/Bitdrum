@@ -284,7 +284,7 @@ export function createServer(rt: Runtime): McpServer {
       );
       tool(
         "quote_usdt_naira_payout",
-        "Prepare a payout from this wallet's USDT on Celo or BNB Smart Chain to a Nigerian bank account, through Paycrest. Checks the account, the balance and that the sender has passed the ID check. Creates nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
+        "Prepare a payout from this wallet's USDT on Celo or BNB Smart Chain to a Nigerian bank account, through Paycrest. Checks the account and the balance, and the sender's ID check where one is required. Creates nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
         {
           amount_usdt: z.number().positive().describe("USDT to convert, to two decimals. Paycrest's fee and any Bitdrum fee are added on top"),
           chain: z.enum(["celo", "bsc"]).describe("The network holding the USDT"),
