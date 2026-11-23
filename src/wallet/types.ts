@@ -239,6 +239,14 @@ export interface NairaPayoutProgress {
 /** Where Busha's check of the sender's identity stands. */
 export type NairaIdentityState = "unverified" | "pending" | "verified" | "rejected" | "expired";
 
+/** Bitdrum's fee on a Naira payout: a percentage of it, held between a minimum and a cap, and the wallet that collects it. */
+export interface NairaFeePolicy {
+  bps: number;
+  minKobo: number;
+  maxKobo: number;
+  address: string;
+}
+
 /** What running and following an approved payout takes, whichever provider pays the bank. */
 export interface NairaSettlementApi {
   execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;

@@ -4,8 +4,8 @@ import { UserError } from "../errors.js";
 import type { EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson } from "./market.js";
-import { NEEDS_ID_CHECK, pickBanks } from "./ramp.js";
-import type { FeeChoice, NairaBank, NairaPayoutApi, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient, UsdtNairaApi, UsdtNairaInput } from "./types.js";
+import { NEEDS_ID_CHECK, mostWithFee, nairaFeeKobo, pickBanks } from "./ramp.js";
+import type { FeeChoice, NairaBank, NairaFeePolicy, NairaPayoutApi, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient, UsdtNairaApi, UsdtNairaInput } from "./types.js";
 
 /**
  * USDT to a Nigerian bank account through Paycrest.
@@ -88,10 +88,11 @@ function decimalText(units: bigint, decimals: number): string {
 /** What an amount pays at a rate, in kobo, rounded down. */
 const koboFor = (units: bigint, decimals: number, rate: string) => (units * unitsOf(rate, 18) * 100n) / 10n ** BigInt(decimals + 18);
 
-/** Bitdrum's flat Naira fee in USDT at this rate, rounded down to six decimals in the sender's favour. */
-function feeInUsdt(kobo: number, decimals: number, rate: string): bigint {
+/** Bitdrum's fee on this much USDT, worked out in Naira at this rate and rounded down to six decimals in the sender's favour. */
+function feeInUsdt(fee: NairaFeePolicy, units: bigint, decimals: number, rate: string): bigint {
+  const kobo = nairaFeeKobo(fee, koboFor(units, decimals, rate));
   const step = 10n ** BigInt(Math.max(decimals - 6, 0));
-  return ((BigInt(kobo) * 10n ** BigInt(decimals + 16)) / unitsOf(rate, 18) / step) * step;
+  return ((kobo * 10n ** BigInt(decimals + 16)) / unitsOf(rate, 18) / step) * step;
 }
 
 function usdtCents(amount: number): bigint {
@@ -352,7 +353,7 @@ export class PaycrestPayouts implements UsdtNairaApi {
   private readonly depositWaitMs: number;
   private readonly log?: (msg: string) => void;
   private readonly wallets: "all" | readonly string[];
-  private readonly bitdrumFee?: { kobo: number; address: string };
+  private readonly bitdrumFee?: NairaFeePolicy;
   private readonly owner?: string;
 
   constructor(
@@ -360,7 +361,7 @@ export class PaycrestPayouts implements UsdtNairaApi {
     private readonly client: PaycrestClient,
     /** Busha's ID check is how Bitdrum knows who is sending. */
     private readonly identity: Pick<NairaPayoutApi, "senderRegistered" | "identityState">,
-    opts: { wallets: "all" | readonly string[]; fee?: { kobo: number; address: string }; owner?: string; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void },
+    opts: { wallets: "all" | readonly string[]; fee?: NairaFeePolicy; owner?: string; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void },
   ) {
     this.wallets = opts.wallets;
     this.bitdrumFee = opts.fee;
@@ -397,7 +398,7 @@ export class PaycrestPayouts implements UsdtNairaApi {
     // The wallet that collects the fee doesn't pay it to itself.
     const charge = this.bitdrumFee && getAddress(this.bitdrumFee.address) !== me ? this.bitdrumFee : undefined;
     const [rate, networkFeeUnits] = await Promise.all([this.client.rate(chain, decimalText(sendUnits, chain.decimals)), this.client.networkFee(chain)]);
-    const feeUnits = charge ? feeInUsdt(charge.kobo, chain.decimals, rate) : 0n;
+    const feeUnits = charge ? feeInUsdt(charge, sendUnits, chain.decimals, rate) : 0n;
     const totalUnits = sendUnits + feeUnits + networkFeeUnits;
 
     // The wallet is checked before the bank, so an unfunded wallet can't be used to look up people's names.
@@ -413,10 +414,11 @@ export class PaycrestPayouts implements UsdtNairaApi {
     const scale = 10n ** BigInt(18 - chain.decimals);
     const gasInUsdt = feeIn === "usdt" ? (gas.maxFee + scale - 1n) / scale : 0n;
     if (held < totalUnits + gasInUsdt) {
-      const costs = gasInUsdt + networkFeeUnits + feeUnits;
+      const costs = gasInUsdt + networkFeeUnits;
       const spendable = held > costs ? held - costs : 0n;
       const step = 10n ** BigInt(chain.decimals - 2);
-      throw new UserError(`Not enough USDT on ${chain.name}. With fees, the most this wallet can send is ${decimalText((spendable / step) * step, chain.decimals)} USDT. Fund ${me} to send more.`);
+      const most = mostWithFee(spendable, step, (u) => (charge ? feeInUsdt(charge, u, chain.decimals, rate) : 0n));
+      throw new UserError(`Not enough USDT on ${chain.name}. With fees, the most this wallet can send is ${decimalText(most, chain.decimals)} USDT. Fund ${me} to send more.`);
     }
 
     if (!(await this.identity.senderRegistered())) {

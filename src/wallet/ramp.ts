@@ -6,7 +6,7 @@ import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson, type MarketPrices } from "./market.js";
 import { SWAP_VENUES, swapToken, type SwapToken, type SwapVenue } from "./swap-pairs.js";
-import type { NairaBank, NairaIdentityState, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient } from "./types.js";
+import type { NairaBank, NairaFeePolicy, NairaIdentityState, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient } from "./types.js";
 
 /**
  * cNGN to a Nigerian bank account, through Textile's ramp and Busha.
@@ -401,8 +401,28 @@ export function checkBooking(t: RampTransfer, c: BookingCheck): string {
   return to;
 }
 
-/** Bitdrum's flat fee in cNGN, which is worth one Naira at face value. */
-const feeInCngn = (kobo: number) => BigInt(kobo) * 10_000n;
+/** Bitdrum's fee on a payout worth this many kobo: the percentage, rounded down, held between the minimum and the cap. */
+export function nairaFeeKobo(fee: NairaFeePolicy, payoutKobo: bigint): bigint {
+  const share = (payoutKobo * BigInt(fee.bps)) / 10_000n;
+  const min = BigInt(fee.minKobo);
+  const max = BigInt(fee.maxKobo);
+  return share < min ? min : share > max ? max : share;
+}
+
+/** The most that fits in `held` with its fee on top, in whole `step`s. */
+export function mostWithFee(held: bigint, step: bigint, feeFor: (units: bigint) => bigint): bigint {
+  let low = 0n;
+  let high = held / step;
+  while (low < high) {
+    const mid = (low + high + 1n) / 2n;
+    if (mid * step + feeFor(mid * step) <= held) low = mid;
+    else high = mid - 1n;
+  }
+  return low * step;
+}
+
+/** Bitdrum's fee in cNGN, which is worth one Naira at face value. */
+const feeInCngn = (fee: NairaFeePolicy, sendUnits: bigint) => nairaFeeKobo(fee, sendUnits / 10_000n) * 10_000n;
 
 function cngnUnits(amount: number): bigint {
   if (!Number.isFinite(amount) || amount <= 0) throw new UserError("A payout amount must be positive.");
@@ -452,7 +472,7 @@ export class NairaPayouts implements NairaPayoutApi {
   private readonly pollMs: number;
   private readonly depositWaitMs: number;
   private readonly log?: (msg: string) => void;
-  private readonly bitdrumFee?: { kobo: number; address: string };
+  private readonly bitdrumFee?: NairaFeePolicy;
   /** A yes from Textile. A no is always asked again. */
   private senderOnFile = false;
   /** A yes from Busha's ID check, dropped if a booking says otherwise. */
@@ -464,7 +484,7 @@ export class NairaPayouts implements NairaPayoutApi {
     private readonly evm: EvmUsdt,
     private readonly ramp: RampClient,
     private readonly market: Pick<MarketPrices, "rate">,
-    opts: { pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; fee?: { kobo: number; address: string } } = {},
+    opts: { pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; fee?: NairaFeePolicy } = {},
   ) {
     this.pollMs = opts.pollMs ?? 1_500;
     this.depositWaitMs = opts.depositWaitMs ?? DEPOSIT_WAIT_MS;
@@ -546,10 +566,10 @@ export class NairaPayouts implements NairaPayoutApi {
     const me = this.evm.address;
     // The wallet that collects the fee doesn't pay it to itself.
     const charge = this.bitdrumFee && getAddress(this.bitdrumFee.address) !== getAddress(me) ? this.bitdrumFee : undefined;
-    const feeUnits = charge ? feeInCngn(charge.kobo) : 0n;
+    const feeUnits = charge ? feeInCngn(charge, sendUnits) : 0n;
     const [held, native] = await Promise.all([rpc.tokenBalance(cngn.address, me), rpc.balance(me)]);
     if (held < sendUnits + feeUnits) {
-      const most = charge && held > feeUnits ? `With Bitdrum's ${naira(BigInt(charge.kobo))} fee, the most this wallet can send is ${amountText(((held - feeUnits) / 10_000n) * 10_000n)} cNGN. ` : "";
+      const most = charge ? `With Bitdrum's fee, the most this wallet can send is ${amountText(mostWithFee(held, 10_000n, (u) => feeInCngn(charge, u)))} cNGN. ` : "";
       throw new UserError(`Not enough cNGN on ${chain.name}. ${most}Swap some USDT to cNGN or fund ${me}.`);
     }
     const fee = await this.evm.gasBudget(chain.id, TRANSFER_GAS, "native");
@@ -663,7 +683,7 @@ export class NairaPayouts implements NairaPayoutApi {
     let units: bigint | undefined;
     if (!this.evm.has(key) || this.evm.notSent(key)) {
       if (!this.bitdrumFee) return { bitdrum_fee_status: "unpaid" };
-      const allowed = feeInCngn(this.bitdrumFee.kobo);
+      const allowed = feeInCngn(this.bitdrumFee, plan.sendUnits);
       units = plan.feeUnits < allowed ? plan.feeUnits : allowed;
       if (units <= 0n) return { bitdrum_fee_status: "unpaid" };
       const { chain, cngn } = this.place();
