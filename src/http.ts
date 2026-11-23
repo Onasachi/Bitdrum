@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { adminPage } from "./admin.js";
 import type { AppConfig } from "./config.js";
 import { errorMessage } from "./errors.js";
 import { Hub, OWNER_ID, connectorPrompt } from "./hosted.js";
@@ -83,6 +84,8 @@ export interface HttpOptions {
   canonicalRedirect?: boolean;
   /** Exact peers allowed to set CF-Connecting-IP; those proxies must overwrite that header. */
   trustedProxyIps?: readonly string[];
+  /** Opens the private totals page at /admin/. Without it that page doesn't exist. */
+  adminKey?: string;
 }
 
 interface McpSession {
@@ -162,6 +165,8 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
         log,
       })
     : undefined;
+
+  const admin = opts.adminKey ? adminPage({ key: opts.adminKey, wallets: () => hub.walletRecords() }) : undefined;
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
     // Reading a request body and opening a wallet can both wait on another
@@ -255,6 +260,13 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       return;
     }
     if (p === "/webhooks/paycrest" && paycrestEvents) return paycrestEvents(req, res);
+    if (admin && p === "/admin") {
+      // A browser reuses a password for everything at or below the folder that asked for it.
+      // Asking from /admin/ keeps the key off every other Bitdrum request.
+      res.writeHead(308, { Location: "/admin/" }).end();
+      return;
+    }
+    if (admin && p === "/admin/") return admin(req, res);
     if (await oauth.handle(req, res)) return;
     // Global connector URL: one address for everyone, the OAuth token says who's calling.
     if (p === "/mcp") {

@@ -3,6 +3,7 @@ import "./stdio-guard.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { adminKeySetting } from "./admin.js";
 import { checkEnvNames, loadConfig, loadEnvFiles, positiveInt, type AppConfig } from "./config.js";
 import { PasskeyKeys } from "./passkey/index.js";
 import { serveHttp, trustedProxyIps } from "./http.js";
@@ -86,6 +87,7 @@ async function serveRemote(config: AppConfig): Promise<void> {
     // An explicit public URL (a custom domain) is canonical; send the platform address there.
     canonicalRedirect: Boolean(process.env.BITDRUM_PUBLIC_URL),
     trustedProxyIps: trustedProxyIps(process.env.BITDRUM_TRUSTED_PROXY_IPS),
+    adminKey: adminKeySetting(process.env.BITDRUM_ADMIN_KEY, log),
   });
   log(`hosted mode ready (${config.network}, passkey domain: ${new URL(origin).hostname}, ${hub.stats.users} users)`);
   const shutdown = async () => {

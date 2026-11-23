@@ -244,6 +244,8 @@ Before `--move-wallet`, stop every process using that wallet. Migration makes a 
 
 With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to your domain. **Choose the final domain before anyone signs up**: passkeys are bound to it, and the same passkey on another domain opens a different, empty wallet. Memory is about 90 MB plus 5–10 MB per open wallet.
 
+**Private totals page.** Set `BITDRUM_ADMIN_KEY` and open `https://your.domain/admin/`. Your browser asks for a user name, which can be anything, and a password, which is the key. The page shows wallets, swaps, payouts and fees added up across everyone, by day, route and network. It lists no individual wallet, opens records read-only and needs no passkey.
+
 ## Configuration
 
 | Variable | Default | |
@@ -255,6 +257,7 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `BITDRUM_SECRET` | — | Hosted mode: optional connector secret for a single owner wallet |
 | `BITDRUM_MAX_ACTIVE_WALLETS` | `20` | Hosted mode: wallets open at once |
 | `BITDRUM_IDLE_MINUTES` | `20` | Hosted mode: close a wallet after this long unused |
+| `BITDRUM_ADMIN_KEY` | off | Hosted mode: opens the private totals page at `/admin/`. At least 32 random letters, digits, `-` or `_`. A bad value leaves the page off and the server running |
 | `BITDRUM_TRUSTED_PROXY_IPS` | none | Comma-separated exact socket-peer IPs allowed to set `CF-Connecting-IP`; those proxies must overwrite that header |
 | `BITDRUM_KEYS` | `passkey` | `mnemonic`: encrypted 12-word seed (AES-256-GCM, scrypt), unlocked with a passphrase you type in your browser |
 | `BITDRUM_PASSPHRASE` | — | Scripted `setup --mnemonic` only. The server refuses it: it would sit where your agent can read it |

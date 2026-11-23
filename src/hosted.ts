@@ -9,6 +9,7 @@ import { PasskeyBridge, type Prompt } from "./passkey/bridge.js";
 import { PasskeyKeys, approvalKeyHash, checkApproval, identifyPasskey, olderRecoveryParams, readPasskeyRecord, recoveryParams, recoveryRecord, sameApprovalKey, updatePasskeyRecord, type PasskeyIdentity } from "./passkey/index.js";
 import type { RecoverySource } from "./passkey/recovery.js";
 import { createRuntime, log, type Runtime } from "./runtime.js";
+import type { WalletSource } from "./totals.js";
 import { passkeyDerivation } from "./wallet/index.js";
 
 /** The wallet that existed before multi-user mode: reached with BITDRUM_SECRET, stored in the network data dir. */
@@ -103,6 +104,11 @@ export class UserRegistry {
 
   count(): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n;
+  }
+
+  /** When each account started and last connected. No tokens or passkey ids. */
+  accountDates(): Array<{ id: string; created_at: number; last_seen_at: number | null }> {
+    return this.db.prepare("SELECT id, created_at, last_seen_at FROM users").all() as Array<{ id: string; created_at: number; last_seen_at: number | null }>;
   }
 
   close(): void {
@@ -220,6 +226,13 @@ export class Hub {
     } finally {
       store.close();
     }
+  }
+
+  /** Where every wallet keeps its records, for the totals page. Opens no wallet and needs no passkey. */
+  walletRecords(): WalletSource[] {
+    const file = (id: string) => path.join(this.userDir(id), "lightpay.db");
+    const users = this.registry.accountDates().map((u) => ({ file: file(u.id), createdAt: u.created_at, lastSeenAt: u.last_seen_at }));
+    return fs.existsSync(file(OWNER_ID)) ? [{ file: file(OWNER_ID), createdAt: null, lastSeenAt: null }, ...users] : users;
   }
 
   bridgeFor(token: string): PasskeyBridge | undefined {
