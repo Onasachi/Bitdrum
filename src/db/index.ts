@@ -104,6 +104,15 @@ export interface NairaPayoutRow {
   bitdrum_fee: string;
   bitdrum_fee_status: NairaFeeStatus | null;
   bitdrum_fee_tx: string | null;
+  /** Who pays the bank. */
+  provider: "busha" | "paycrest";
+  /** What leaves the wallet, and its decimals. */
+  asset: string;
+  asset_decimals: number;
+  /** Paycrest: what the wallet pays for the order, its fees included. */
+  total_units: string | null;
+  /** What pays the gas. Null: the chain's own coin. */
+  gas_asset: string | null;
   error: string | null;
   created_at: number;
   expires_at: number;
@@ -268,6 +277,11 @@ CREATE TABLE IF NOT EXISTS naira_payouts (
   bitdrum_fee  TEXT NOT NULL DEFAULT '0',
   bitdrum_fee_status TEXT,
   bitdrum_fee_tx TEXT,
+  provider     TEXT NOT NULL DEFAULT 'busha',
+  asset        TEXT NOT NULL DEFAULT 'cNGN',
+  asset_decimals INTEGER NOT NULL DEFAULT 6,
+  total_units  TEXT,
+  gas_asset    TEXT,
   error        TEXT,
   created_at   INTEGER NOT NULL,
   expires_at   INTEGER NOT NULL,
@@ -292,7 +306,16 @@ export class Store {
     this.db.exec(SCHEMA);
     // Payees saved before approvals existed start unapproved.
     const nairaColumns = this.db.prepare("PRAGMA table_info(naira_payouts)").all() as Array<{ name: string }>;
-    for (const [name, type] of [["bitdrum_fee", "TEXT NOT NULL DEFAULT '0'"], ["bitdrum_fee_status", "TEXT"], ["bitdrum_fee_tx", "TEXT"]] as const) {
+    for (const [name, type] of [
+      ["bitdrum_fee", "TEXT NOT NULL DEFAULT '0'"],
+      ["bitdrum_fee_status", "TEXT"],
+      ["bitdrum_fee_tx", "TEXT"],
+      ["provider", "TEXT NOT NULL DEFAULT 'busha'"],
+      ["asset", "TEXT NOT NULL DEFAULT 'cNGN'"],
+      ["asset_decimals", "INTEGER NOT NULL DEFAULT 6"],
+      ["total_units", "TEXT"],
+      ["gas_asset", "TEXT"],
+    ] as const) {
       if (!nairaColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE naira_payouts ADD COLUMN ${name} ${type}`);
     }
     const payeeColumns = this.db.prepare("PRAGMA table_info(payees)").all() as Array<{ name: string }>;

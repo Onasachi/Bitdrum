@@ -8,6 +8,7 @@ import type {
   FundingMethod,
   FundingRequest,
   NairaPayoutApi,
+  UsdtNairaApi,
   ParsedDestination,
   PaymentRef,
   PayoutRoute,
@@ -44,6 +45,7 @@ export class WithEvmUsdt implements WalletProvider {
     private readonly prices?: GasUsdPrices,
     readonly swaps?: SwapApi,
     readonly nairaPayouts?: NairaPayoutApi,
+    readonly usdtNairaPayouts?: UsdtNairaApi,
   ) {
     this.name = `${base.name}+evm-usdt`;
   }

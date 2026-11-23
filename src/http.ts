@@ -153,6 +153,15 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
   const landing = landingPage(opts.origin);
   const privacy = fs.readFileSync(PRIVACY_FILE, "utf8");
   const recovery = new RecoveryPage(hub.recoverySource());
+  // Only with the API secret: without it no event could be told from a forgery.
+  const paycrestEvents = config.paycrest?.apiSecret
+    ? (await import("./paycrest-webhook.js")).paycrestWebhook({
+        secret: config.paycrest.apiSecret,
+        client: (await import("./wallet/paycrest.js")).sharedPaycrest(config.paycrest.apiKey),
+        withStore: (id, work) => hub.withStore(id, work),
+        log,
+      })
+    : undefined;
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
     // Reading a request body and opening a wallet can both wait on another
@@ -245,6 +254,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       res.writeHead(308, { Location: `${opts.origin}${req.url ?? "/"}` }).end();
       return;
     }
+    if (p === "/webhooks/paycrest" && paycrestEvents) return paycrestEvents(req, res);
     if (await oauth.handle(req, res)) return;
     // Global connector URL: one address for everyone, the OAuth token says who's calling.
     if (p === "/mcp") {

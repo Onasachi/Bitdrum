@@ -76,7 +76,7 @@ export function identityPageUrl(raw: unknown): string | null {
   return IDENTITY_SITES.some((s) => url.hostname === s || url.hostname.endsWith(`.${s}`)) ? url.href : null;
 }
 
-/** What people call the big banks, against the names Busha lists. */
+/** What people call the big banks, against the names providers list. */
 const BANK_ALIASES: Record<string, string> = {
   gtbank: "guaranty trust",
   gtb: "guaranty trust",
@@ -131,7 +131,7 @@ const plainText = (v: unknown) => (typeof v === "string" ? v.replace(/\p{C}+/gu,
 
 const malformed = () => new UserError("Textile sent an answer Bitdrum couldn't read. Nothing was sent.");
 
-const NEEDS_ID_CHECK = "Busha must verify the sender's identity before this payout. Call naira_verify_identity: the human does it on Busha's verification page. Never ask for ID details or photos in chat. Nothing was sent.";
+export const NEEDS_ID_CHECK = "Busha must verify the sender's identity before this payout. Call naira_verify_identity: the human does it on Busha's verification page. Never ask for ID details or photos in chat. Nothing was sent.";
 
 /** Fixed wording by error code: Textile's and Busha's own text never reaches the agent. */
 function refusal(status: number, code: unknown): RampError {
@@ -440,6 +440,14 @@ const STATUS_NOTE: Partial<Record<RampStatus, string>> = {
   CANCELLED: "Busha cancelled this payout. If the cNGN isn't back in this wallet, contact Textile with the transfer id.",
 };
 
+/** Banks matching what someone typed, including the short names people use. */
+export function pickBanks(all: NairaBank[], search?: string): NairaBank[] {
+  const asked = search?.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!asked) return all.slice(0, 25);
+  const q = BANK_ALIASES[asked] ?? asked;
+  return all.filter((b) => b.name.toLowerCase().includes(q)).slice(0, 25);
+}
+
 export class NairaPayouts implements NairaPayoutApi {
   private readonly pollMs: number;
   private readonly depositWaitMs: number;
@@ -472,11 +480,7 @@ export class NairaPayouts implements NairaPayoutApi {
   }
 
   async banks(search?: string): Promise<NairaBank[]> {
-    const all = await this.ramp.banks();
-    const asked = search?.trim().toLowerCase().replace(/\s+/g, " ");
-    if (!asked) return all.slice(0, 25);
-    const q = BANK_ALIASES[asked] ?? asked;
-    return all.filter((b) => b.name.toLowerCase().includes(q)).slice(0, 25);
+    return pickBanks(await this.ramp.banks(), search);
   }
 
   async senderRegistered(): Promise<boolean> {

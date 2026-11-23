@@ -200,8 +200,14 @@ export interface NairaPayoutPlan {
   minKobo: bigint;
   /** The most one transaction may cost in gas. */
   maxFee: bigint;
-  /** Bitdrum's fee in cNGN base units, sent only after the bank is paid. */
+  /** Bitdrum's fee in base units of the asset sent, taken only once the bank is paid. */
   feeUnits: bigint;
+  /** Paycrest: the chain the order runs on. */
+  chain?: string;
+  /** Paycrest: the most that may leave the wallet for the order, its fees included. */
+  totalUnits?: bigint;
+  /** Paycrest: what pays the deposit's gas. */
+  feeIn?: FeeChoice;
 }
 
 export interface NairaPayoutQuote extends NairaPayoutPlan {
@@ -210,6 +216,8 @@ export interface NairaPayoutQuote extends NairaPayoutPlan {
   /** For spending limits, from the independent market price. */
   amountUsd: number;
   recipient: NairaRecipient;
+  /** Set for a route other than cNGN through Busha. */
+  route?: { provider: "paycrest"; asset: "USDT"; decimals: number; totalUnits: bigint; estimateKobo: bigint };
 }
 
 export type NairaPayoutProgressStatus = "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed";
@@ -225,13 +233,37 @@ export interface NairaPayoutProgress {
   bitdrum_fee?: string;
   bitdrum_fee_status?: "due" | "sending" | "paid" | "waived" | "unpaid";
   bitdrum_fee_tx?: string;
+  total_units?: string;
 }
 
 /** Where Busha's check of the sender's identity stands. */
 export type NairaIdentityState = "unverified" | "pending" | "verified" | "rejected" | "expired";
 
+/** What running and following an approved payout takes, whichever provider pays the bank. */
+export interface NairaSettlementApi {
+  execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;
+  settle(id: string, plan: NairaPayoutPlan, externalId: string | null): Promise<NairaPayoutProgress | undefined>;
+  /** Takes Bitdrum's fee, at most once, for a payout the bank has received. */
+  collectFee(id: string, plan: NairaPayoutPlan): Promise<NairaPayoutProgress>;
+}
+
+export interface UsdtNairaInput {
+  amount: number;
+  /** A Bitdrum chain id: celo or bsc. */
+  chain: string;
+  bankCode: string;
+  accountNumber: string;
+  minNaira?: number;
+}
+
+/** USDT to a Nigerian bank account through Paycrest, when enabled. */
+export interface UsdtNairaApi extends NairaSettlementApi {
+  banks(search?: string): Promise<NairaBank[]>;
+  quote(input: UsdtNairaInput): Promise<NairaPayoutQuote>;
+}
+
 /** cNGN to a Nigerian bank account, when enabled. */
-export interface NairaPayoutApi {
+export interface NairaPayoutApi extends NairaSettlementApi {
   banks(search?: string): Promise<NairaBank[]>;
   /** Whether Busha has this wallet's sender on file. */
   senderRegistered(): Promise<boolean>;
@@ -242,10 +274,6 @@ export interface NairaPayoutApi {
   /** Busha's verification page, for the human's page only, or what to tell them if it can't be opened. */
   identityPage(): Promise<PageReply | string>;
   quote(input: NairaPayoutInput): Promise<NairaPayoutQuote>;
-  execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;
-  settle(id: string, plan: NairaPayoutPlan, textileId: string | null): Promise<NairaPayoutProgress | undefined>;
-  /** Sends Bitdrum's fee, at most once, for a payout the bank has received. */
-  collectFee(id: string, plan: NairaPayoutPlan): Promise<NairaPayoutProgress>;
 }
 
 export interface PreparedSend {
@@ -335,6 +363,7 @@ export interface WalletProvider {
   readonly swaps?: SwapApi;
   /** Payouts from cNGN to a Nigerian bank account, when enabled. */
   readonly nairaPayouts?: NairaPayoutApi;
+  readonly usdtNairaPayouts?: UsdtNairaApi;
   /** `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls. */
   getBalance(opts?: { ownBalances?: boolean }): Promise<Balance>;
   /** USD per BTC. */

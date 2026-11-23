@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import type { AppConfig } from "./config.js";
-import { now } from "./db/index.js";
+import { Store, now } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import { PasskeyBridge, type Prompt } from "./passkey/bridge.js";
 import { PasskeyKeys, approvalKeyHash, checkApproval, identifyPasskey, olderRecoveryParams, readPasskeyRecord, recoveryParams, recoveryRecord, sameApprovalKey, updatePasskeyRecord, type PasskeyIdentity } from "./passkey/index.js";
@@ -91,6 +91,10 @@ export class UserRegistry {
     const token = newToken();
     this.db.prepare("UPDATE users SET token_hash = ? WHERE id = ?").run(hashToken(token), id);
     return token;
+  }
+
+  exists(id: string): boolean {
+    return this.db.prepare("SELECT 1 FROM users WHERE id = ?").get(id) !== undefined;
   }
 
   touch(id: string): void {
@@ -190,13 +194,31 @@ export class Hub {
     if (this.slots >= this.opts.maxActive) throw new Error("Bitdrum is at capacity right now. Try again in a few minutes.");
     this.slots++;
     try {
-      const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id) }, { origin: this.opts.origin, signup });
+      const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id), hostedUser: id }, { origin: this.opts.origin, signup });
       if (rt.passkeys) this.bridges.set(rt.passkeys.bridge.sessionToken, rt.passkeys.bridge);
       this.active.set(id, { rt, lastUsed: Date.now(), onEvict: new Set() });
       return rt;
     } catch (err) {
       this.slots--;
       throw err;
+    }
+  }
+
+  /**
+   * Runs `work` on a user's records without opening their wallet, so a
+   * provider's event needs no passkey and can't evict someone else's wallet.
+   */
+  withStore<T>(id: string, work: (store: Store) => T): T | undefined {
+    const open = this.active.get(id);
+    if (open) return work(open.rt.store);
+    if (id !== OWNER_ID && !this.registry.exists(id)) return undefined;
+    const file = path.join(this.userDir(id), "lightpay.db");
+    if (!fs.existsSync(file)) return undefined;
+    const store = new Store(file);
+    try {
+      return work(store);
+    } finally {
+      store.close();
     }
   }
 

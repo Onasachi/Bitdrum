@@ -60,7 +60,12 @@ async function withEvmUsdt(base: WalletProvider, config: AppConfig, seed: Wallet
     const swaps = new SwapEngine(evm, new TextileClient(config.textile.apiKey), marketPrices, { log });
     if (!config.nairaPayouts) return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps);
     const { NairaPayouts, sharedRamp } = await import("./ramp.js");
-    return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps, new NairaPayouts(evm, sharedRamp(config.textile.apiKey), marketPrices, { log, ...(config.nairaFee ? { fee: config.nairaFee } : {}) }));
+    const fee = config.nairaFee ? { fee: config.nairaFee } : {};
+    const payouts = new NairaPayouts(evm, sharedRamp(config.textile.apiKey), marketPrices, { log, ...fee });
+    if (!config.paycrest) return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps, payouts);
+    const { PaycrestPayouts, sharedPaycrest } = await import("./paycrest.js");
+    const usdtPayouts = new PaycrestPayouts(evm, sharedPaycrest(config.paycrest.apiKey), payouts, { wallets: config.paycrest.wallets, log, ...fee, ...(config.hostedUser ? { owner: config.hostedUser } : {}) });
+    return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps, payouts, usdtPayouts);
   } catch (err) {
     // The sats wallet must still open without it.
     log?.(`EVM USDT balance unavailable: ${err instanceof Error ? err.message : String(err)}`);

@@ -19,7 +19,7 @@ const SAFETY = "Only the human can approve payments; never invent, guess or rela
 /** Tools that reach the network, create invoices or prompt the human: limited per wallet (audit M9). */
 const COSTLY = new Set(["quote_payment", "pay", "fund_wallet", "set_limits", "add_payee", "list_payout_routes", "claim_deposit", "set_bitcoin_usd", "wallet_status", "get_started",
   "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits", "quote_swap", "swap", "swap_status",
-  "find_naira_bank", "naira_sender_details", "naira_verify_identity", "quote_naira_payout", "naira_payout", "naira_payout_status"]);
+  "find_naira_bank", "naira_sender_details", "naira_verify_identity", "find_usdt_naira_bank", "quote_usdt_naira_payout", "quote_naira_payout", "naira_payout", "naira_payout_status"]);
 const CALLS_PER_MINUTE = 120;
 const COSTLY_PER_MINUTE = 30;
 
@@ -274,9 +274,31 @@ export function createServer(rt: Runtime): McpServer {
       (a) => s.quoteNairaPayout({ amount: a.amount_cngn, bankCode: a.bank_code, accountNumber: a.account_number, ...(a.min_naira === undefined ? {} : { minNaira: a.min_naira }) }),
       { readOnlyHint: true },
     );
+    if (rt.config.paycrest) {
+      tool(
+        "find_usdt_naira_bank",
+        "Find a Nigerian bank's code for a payout from USDT (e.g. GTBank, Access, OPay). These codes only work with quote_usdt_naira_payout.",
+        { search: z.string().max(60).optional().describe("Part of the bank's name") },
+        (a) => s.findUsdtNairaBank(a.search),
+        { readOnlyHint: true },
+      );
+      tool(
+        "quote_usdt_naira_payout",
+        "Prepare a payout from this wallet's USDT on Celo or BNB Smart Chain to a Nigerian bank account, through Paycrest. Checks the account, the balance and that the sender has passed the ID check. Creates nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
+        {
+          amount_usdt: z.number().positive().describe("USDT to convert, to two decimals. Paycrest's fee and any Bitdrum fee are added on top"),
+          chain: z.enum(["celo", "bsc"]).describe("The network holding the USDT"),
+          bank_code: z.string().regex(/^[A-Z0-9]{4,12}$/, "a bank code from find_usdt_naira_bank").describe("From find_usdt_naira_bank"),
+          account_number: z.string().regex(/^\d{6,12}$/, "6 to 12 digits").describe("The recipient's account number"),
+          min_naira: z.number().positive().optional().describe("The least the bank account may receive. Defaults to 99% of the quote. Only lower it if the human agreed to a specific amount"),
+        },
+        (a) => s.quoteUsdtNairaPayout({ amount: a.amount_usdt, chain: a.chain, bankCode: a.bank_code, accountNumber: a.account_number, ...(a.min_naira === undefined ? {} : { minNaira: a.min_naira }) }),
+        { readOnlyHint: true },
+      );
+    }
     tool(
       "naira_payout",
-      `Start a quoted Naira payout. The human always approves it, seeing the account holder's name, the amount, any Bitdrum fee and the least the bank receives, and accepts Busha's terms. ${SAFETY}`,
+      `Start a quoted Naira payout. The human always approves it, seeing the account holder's name, the amount, any Bitdrum fee and the least the bank receives. On a cNGN payout they also accept Busha's terms. ${SAFETY}`,
       { payout_id: z.string().describe("From quote_naira_payout") },
       (a) => s.nairaPayout(a.payout_id, ctx()),
       { destructiveHint: true },
