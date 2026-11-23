@@ -276,7 +276,7 @@ export function createServer(rt: Runtime): McpServer {
     );
     tool(
       "naira_payout",
-      `Start a quoted Naira payout. The human always approves it, seeing the account holder's name, the amount and the least the bank receives, and accepts Busha's terms. ${SAFETY}`,
+      `Start a quoted Naira payout. The human always approves it, seeing the account holder's name, the amount, any Bitdrum fee and the least the bank receives, and accepts Busha's terms. ${SAFETY}`,
       { payout_id: z.string().describe("From quote_naira_payout") },
       (a) => s.nairaPayout(a.payout_id, ctx()),
       { destructiveHint: true },

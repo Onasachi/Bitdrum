@@ -198,7 +198,10 @@ export interface NairaRecipient {
 export interface NairaPayoutPlan {
   sendUnits: bigint;
   minKobo: bigint;
+  /** The most one transaction may cost in gas. */
   maxFee: bigint;
+  /** Bitdrum's fee in cNGN base units, sent only after the bank is paid. */
+  feeUnits: bigint;
 }
 
 export interface NairaPayoutQuote extends NairaPayoutPlan {
@@ -219,6 +222,9 @@ export interface NairaPayoutProgress {
   deposit_tx?: string;
   fee_paid?: string;
   error?: string;
+  bitdrum_fee?: string;
+  bitdrum_fee_status?: "due" | "sending" | "paid" | "waived" | "unpaid";
+  bitdrum_fee_tx?: string;
 }
 
 /** Where Busha's check of the sender's identity stands. */
@@ -238,6 +244,8 @@ export interface NairaPayoutApi {
   quote(input: NairaPayoutInput): Promise<NairaPayoutQuote>;
   execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;
   settle(id: string, plan: NairaPayoutPlan, textileId: string | null): Promise<NairaPayoutProgress | undefined>;
+  /** Sends Bitdrum's fee, at most once, for a payout the bank has received. */
+  collectFee(id: string, plan: NairaPayoutPlan): Promise<NairaPayoutProgress>;
 }
 
 export interface PreparedSend {

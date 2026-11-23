@@ -44,6 +44,8 @@ const DEFAULT_FLOOR_BPS = 9_700n;
 /** Below this a quote is refused outright, whatever minimum was asked for. */
 const LOWEST_FLOOR_BPS = 5_000n;
 const DEPOSIT_WAIT_MS = 45_000;
+/** A status check doesn't wait long for Bitdrum's fee: the next one finishes the job. */
+const FEE_WAIT_MS = 10_000;
 
 const ERC20 = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
 const TRANSFER_ID = /^[\w-]{1,100}$/;
@@ -399,6 +401,9 @@ export function checkBooking(t: RampTransfer, c: BookingCheck): string {
   return to;
 }
 
+/** Bitdrum's fee on an amount, rounded down to two decimals in the sender's favour. */
+const feeOn = (sendUnits: bigint, bps: number) => ((sendUnits * BigInt(bps)) / 10_000n / 10_000n) * 10_000n;
+
 function cngnUnits(amount: number): bigint {
   if (!Number.isFinite(amount) || amount <= 0) throw new UserError("A payout amount must be positive.");
   const cents = Math.round(amount * 100);
@@ -439,6 +444,7 @@ export class NairaPayouts implements NairaPayoutApi {
   private readonly pollMs: number;
   private readonly depositWaitMs: number;
   private readonly log?: (msg: string) => void;
+  private readonly bitdrumFee?: { bps: number; address: string };
   /** A yes from Textile. A no is always asked again. */
   private senderOnFile = false;
   /** A yes from Busha's ID check, dropped if a booking says otherwise. */
@@ -450,11 +456,12 @@ export class NairaPayouts implements NairaPayoutApi {
     private readonly evm: EvmUsdt,
     private readonly ramp: RampClient,
     private readonly market: Pick<MarketPrices, "rate">,
-    opts: { pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void } = {},
+    opts: { pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; fee?: { bps: number; address: string } } = {},
   ) {
     this.pollMs = opts.pollMs ?? 1_500;
     this.depositWaitMs = opts.depositWaitMs ?? DEPOSIT_WAIT_MS;
     this.log = opts.log;
+    this.bitdrumFee = opts.fee;
   }
 
   private place(): { chain: EvmChain; venue: SwapVenue; cngn: SwapToken; usdt: SwapToken } {
@@ -533,10 +540,17 @@ export class NairaPayouts implements NairaPayoutApi {
     // The wallet is checked before the bank, so an unfunded wallet can't be used to look up people's names.
     const rpc = this.evm.rpcFor(chain);
     const me = this.evm.address;
+    // The wallet that collects the fee doesn't pay it to itself.
+    const charge = this.bitdrumFee && getAddress(this.bitdrumFee.address) !== getAddress(me) ? this.bitdrumFee : undefined;
+    const feeUnits = charge ? feeOn(sendUnits, charge.bps) : 0n;
     const [held, native] = await Promise.all([rpc.tokenBalance(cngn.address, me), rpc.balance(me)]);
-    if (held < sendUnits) throw new UserError(`Not enough cNGN on ${chain.name}. Swap some USDT to cNGN or fund ${me}.`);
+    if (held < sendUnits + feeUnits) {
+      const most = charge ? `With Bitdrum's ${charge.bps / 100}% fee, the most this wallet can send is ${amountText(((held * 10_000n) / BigInt(10_000 + charge.bps) / 10_000n) * 10_000n)} cNGN. ` : "";
+      throw new UserError(`Not enough cNGN on ${chain.name}. ${most}Swap some USDT to cNGN or fund ${me}.`);
+    }
     const fee = await this.evm.gasBudget(chain.id, TRANSFER_GAS, "native");
-    if (native < fee.maxFee) throw new UserError(`Not enough ${chain.gas} on ${chain.name} for the network fee. Send a little to ${me}.`);
+    // The fee is its own transaction, so it needs its own gas.
+    if (native < fee.maxFee * (feeUnits > 0n ? 2n : 1n)) throw new UserError(`Not enough ${chain.gas} on ${chain.name} for the network fee. Send a little to ${me}.`);
     if (!(await this.senderRegistered())) {
       throw new UserError("Busha needs to know who is sending before the first payout from this wallet. Call naira_sender_details: the human fills in a short form on their Bitdrum page. Don't ask for these details in chat. Nothing was sent.");
     }
@@ -550,8 +564,9 @@ export class NairaPayouts implements NairaPayoutApi {
       sendUnits,
       minKobo,
       maxFee: fee.maxFee,
+      feeUnits,
       feeAsset: fee.feeAsset,
-      amountUsd: (Number(sendUnits) / 1e6) * price.rate,
+      amountUsd: (Number(sendUnits + feeUnits) / 1e6) * price.rate,
       recipient: { bankCode: bank.code, bankName: bank.name, accountNumber: input.accountNumber, accountName },
     };
   }
@@ -632,6 +647,31 @@ export class NairaPayouts implements NairaPayoutApi {
     const short = t.status === "COMPLETED" && t.targetKobo < plan.minKobo ? "Busha paid less than the minimum you approved, because the cNGN arrived after its price window." : undefined;
     const message = short ?? STATUS_NOTE[t.status];
     return { status: LOCAL_STATUS[t.status], ...tx, ...fee, target_kobo: t.targetKobo.toString(), ...(message ? { error: message } : {}) };
+  }
+
+  /**
+   * Sends Bitdrum's fee for a payout the bank has received. The human approved
+   * it with the payout. The address is this server's setting and the amount
+   * can't pass its rate, so an edited record can't redirect or raise it.
+   */
+  async collectFee(id: string, plan: NairaPayoutPlan): Promise<NairaPayoutProgress> {
+    const key = `${id}-fee`;
+    let units: bigint | undefined;
+    if (!this.evm.has(key) || this.evm.notSent(key)) {
+      if (!this.bitdrumFee) return { bitdrum_fee_status: "unpaid" };
+      const allowed = feeOn(plan.sendUnits, this.bitdrumFee.bps);
+      units = plan.feeUnits < allowed ? plan.feeUnits : allowed;
+      if (units <= 0n) return { bitdrum_fee_status: "unpaid" };
+      const { chain, cngn } = this.place();
+      const q = await this.evm.quoteCall(chain.id, cngn.address, ERC20.encodeFunctionData("transfer", [this.bitdrumFee.address, units]), "native", plan.maxFee);
+      await this.evm.sendOrKeep(key, q);
+    }
+    const s = await this.evm.settled(key, Math.min(this.depositWaitMs, FEE_WAIT_MS), this.pollMs);
+    const noted = { ...(units === undefined ? {} : { bitdrum_fee: units.toString() }), ...(s.txHash ? { bitdrum_fee_tx: s.txHash } : {}) };
+    if (s.status === "pending") return { bitdrum_fee_status: "sending", ...noted };
+    if (s.status === "failed") return { bitdrum_fee_status: "unpaid", ...noted };
+    const deposit = await this.evm.settled(`${id}-deposit`, 0, this.pollMs);
+    return { bitdrum_fee_status: "paid", ...noted, fee_paid: ((deposit.feePaid ?? 0n) + (s.feePaid ?? 0n)).toString() };
   }
 
   /** The newest state of a transfer, following Textile's retry when a payout stalled. */

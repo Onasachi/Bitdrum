@@ -81,6 +81,9 @@ export type SwapStatus = "quoted" | "awaiting_approval" | "approving" | "swappin
 export type NairaPayoutStatus = "quoted" | "awaiting_approval" | "booking" | "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed" | "expired";
 
 /** A payout from cNGN to a bank. It records amounts and references, and deliberately has no bank fields. */
+/** `due` until the bank is paid. `waived`: it was paid less than approved. `unpaid`: the wallet couldn't cover it. */
+export type NairaFeeStatus = "due" | "sending" | "paid" | "waived" | "unpaid";
+
 export interface NairaPayoutRow {
   id: string;
   chain: string;
@@ -97,6 +100,10 @@ export interface NairaPayoutRow {
   target_kobo: string | null;
   deposit_tx: string | null;
   fee_paid: string | null;
+  /** Bitdrum's own fee in cNGN base units, taken only after the bank is paid. "0" when there's none. */
+  bitdrum_fee: string;
+  bitdrum_fee_status: NairaFeeStatus | null;
+  bitdrum_fee_tx: string | null;
   error: string | null;
   created_at: number;
   expires_at: number;
@@ -258,6 +265,9 @@ CREATE TABLE IF NOT EXISTS naira_payouts (
   target_kobo  TEXT,
   deposit_tx   TEXT,
   fee_paid     TEXT,
+  bitdrum_fee  TEXT NOT NULL DEFAULT '0',
+  bitdrum_fee_status TEXT,
+  bitdrum_fee_tx TEXT,
   error        TEXT,
   created_at   INTEGER NOT NULL,
   expires_at   INTEGER NOT NULL,
@@ -281,6 +291,10 @@ export class Store {
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SCHEMA);
     // Payees saved before approvals existed start unapproved.
+    const nairaColumns = this.db.prepare("PRAGMA table_info(naira_payouts)").all() as Array<{ name: string }>;
+    for (const [name, type] of [["bitdrum_fee", "TEXT NOT NULL DEFAULT '0'"], ["bitdrum_fee_status", "TEXT"], ["bitdrum_fee_tx", "TEXT"]] as const) {
+      if (!nairaColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE naira_payouts ADD COLUMN ${name} ${type}`);
+    }
     const payeeColumns = this.db.prepare("PRAGMA table_info(payees)").all() as Array<{ name: string }>;
     if (!payeeColumns.some((c) => c.name === "approved_at")) this.db.exec("ALTER TABLE payees ADD COLUMN approved_at INTEGER");
     const paymentColumns = this.db.prepare("PRAGMA table_info(payments)").all() as Array<{ name: string }>;
@@ -417,6 +431,11 @@ export class Store {
     return this.db.prepare("UPDATE naira_payouts SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
   }
 
+  /** Atomically takes a payout's due fee, so two runs can't both send it. */
+  claimNairaFee(id: string): boolean {
+    return this.db.prepare("UPDATE naira_payouts SET bitdrum_fee_status = 'sending', updated_at = ? WHERE id = ? AND bitdrum_fee_status = 'due'").run(now(), id).changes === 1;
+  }
+
   updateNairaPayout(id: string, fields: Partial<Omit<NairaPayoutRow, "id" | "created_at">>): void {
     const keys = Object.keys(fields);
     if (keys.length === 0) return;
@@ -428,9 +447,11 @@ export class Store {
     return this.db.prepare("SELECT * FROM naira_payouts WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as NairaPayoutRow[];
   }
 
-  /** Payouts that haven't reached a final state. */
+  /** Payouts that haven't reached a final state, or were delivered with Bitdrum's fee still to take. */
   unsettledNairaPayouts(): NairaPayoutRow[] {
-    return this.db.prepare("SELECT * FROM naira_payouts WHERE status IN ('awaiting_approval', 'booking', 'sending', 'processing', 'refund_pending')").all() as NairaPayoutRow[];
+    return this.db
+      .prepare("SELECT * FROM naira_payouts WHERE status IN ('awaiting_approval', 'booking', 'sending', 'processing', 'refund_pending') OR (status = 'completed' AND bitdrum_fee_status IN ('due', 'sending'))")
+      .all() as NairaPayoutRow[];
   }
 
   // quotes

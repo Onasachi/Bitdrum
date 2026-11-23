@@ -60,7 +60,7 @@ async function withEvmUsdt(base: WalletProvider, config: AppConfig, seed: Wallet
     const swaps = new SwapEngine(evm, new TextileClient(config.textile.apiKey), marketPrices, { log });
     if (!config.nairaPayouts) return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps);
     const { NairaPayouts, sharedRamp } = await import("./ramp.js");
-    return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps, new NairaPayouts(evm, sharedRamp(config.textile.apiKey), marketPrices, { log }));
+    return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps, new NairaPayouts(evm, sharedRamp(config.textile.apiKey), marketPrices, { log, ...(config.nairaFee ? { fee: config.nairaFee } : {}) }));
   } catch (err) {
     // The sats wallet must still open without it.
     log?.(`EVM USDT balance unavailable: ${err instanceof Error ? err.message : String(err)}`);

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { getAddress } from "ethers/address";
 import { EVM_CHAIN_IDS } from "./wallet/evm-chains.js";
 
 export type Network = "mainnet" | "regtest";
@@ -45,6 +46,8 @@ export interface AppConfig {
   textile?: { apiKey: string };
   /** Payouts from cNGN to Nigerian banks: its own switch, because this step hands funds to Textile and Busha. Needs `textile`. */
   nairaPayouts?: boolean;
+  /** Bitdrum's own fee on Naira payouts, in basis points, and the BNB Smart Chain address that collects it. Off unless both are set. */
+  nairaFee?: { bps: number; address: string };
 }
 
 function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], fallback: T): T {
@@ -73,7 +76,7 @@ export function loadEnvFiles(): void {
 const KNOWN_SETTINGS = [
   "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
-  "EVM_CHAINS", "NAIRA_PAYOUTS",
+  "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS",
 ];
 
 /**
@@ -115,6 +118,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const walletBackend = oneOf("BITDRUM_WALLET", env.BITDRUM_WALLET, ["breez", "wdk", "fake"] as const, "breez");
   const evmUsdt = evmUsdtConfig(env);
   const textileKey = env.TEXTILE_LIVE_API?.trim();
+  const nairaFee = nairaFeeConfig(env);
   return {
     network,
     walletBackend,
@@ -132,7 +136,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     tronUsdt: tronUsdtConfig(env, network),
     evmUsdt,
     ...(network === "mainnet" && evmUsdt && textileKey ? { textile: { apiKey: textileKey } } : {}),
-    ...(network === "mainnet" && evmUsdt && textileKey && env.BITDRUM_NAIRA_PAYOUTS?.trim() === "on" ? { nairaPayouts: true } : {}),
+    ...(network === "mainnet" && evmUsdt && textileKey && env.BITDRUM_NAIRA_PAYOUTS?.trim() === "on" ? { nairaPayouts: true, ...(nairaFee ? { nairaFee } : {}) } : {}),
   };
 }
 
@@ -161,6 +165,25 @@ function percent(name: string, value: string | undefined, fallback: number): num
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error(`${name} must be a percentage from 0 to 10 (got "${value}")`);
   return n;
+}
+
+/** Both settings or neither: a rate with nowhere to send it, or the reverse, is a mistake to catch at startup. */
+function nairaFeeConfig(env: NodeJS.ProcessEnv): AppConfig["nairaFee"] {
+  const pct = env.BITDRUM_NAIRA_FEE_PCT?.trim();
+  const raw = env.BITDRUM_NAIRA_FEE_ADDRESS?.trim();
+  if (!pct && !raw) return undefined;
+  if (!pct || !raw) throw new Error("Set both BITDRUM_NAIRA_FEE_PCT and BITDRUM_NAIRA_FEE_ADDRESS to charge a fee on Naira payouts, or neither.");
+  const value = percent("BITDRUM_NAIRA_FEE_PCT", pct, 0);
+  const bps = Math.round(value * 100);
+  if (Math.abs(bps - value * 100) > 1e-9) throw new Error(`BITDRUM_NAIRA_FEE_PCT can have at most two decimal places (got "${pct}")`);
+  let address: string;
+  try {
+    address = getAddress(raw);
+  } catch {
+    throw new Error("BITDRUM_NAIRA_FEE_ADDRESS must be a valid BNB Smart Chain address (0x followed by 40 hex characters).");
+  }
+  if (/^0x0{40}$/.test(address)) throw new Error("BITDRUM_NAIRA_FEE_ADDRESS can't be the zero address.");
+  return bps === 0 ? undefined : { bps, address };
 }
 
 function tronUsdtConfig(env: NodeJS.ProcessEnv, network: Network): AppConfig["tronUsdt"] {

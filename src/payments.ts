@@ -31,6 +31,10 @@ const SWAP_QUOTE_SECS = 120;
 const SWAP_STALE_SECS = 300;
 /** A Naira payout quote only checks the account. The price is set when the human has approved and it's booked. */
 const NAIRA_QUOTE_SECS = 300;
+/** How long after a payout Bitdrum keeps trying to take its fee, so a wallet isn't charged weeks later. */
+const NAIRA_FEE_WINDOW_SECS = 86_400;
+/** A claimed fee with no transaction after this long belongs to a run that died. */
+const NAIRA_FEE_CLAIM_SECS = 120;
 
 export type ElicitResult = "accept" | "decline" | "unsupported";
 
@@ -121,6 +125,8 @@ export class PaymentService {
   private nairaRecipients = new Map<string, { to: NairaRecipient; until: number }>();
   /** The sender form is open on the human's page. */
   private senderFormOpen = false;
+  /** Payouts whose Bitdrum fee is being sent right now. */
+  private readonly activeNairaFees = new Set<string>();
   /** The way to Busha's ID check is open on the human's page. */
   private identityPromptOpen = false;
 
@@ -828,6 +834,9 @@ export class PaymentService {
         target_kobo: null,
         deposit_tx: null,
         fee_paid: null,
+        bitdrum_fee: q.feeUnits.toString(),
+        bitdrum_fee_status: q.feeUnits > 0n ? "due" : null,
+        bitdrum_fee_tx: null,
         error: null,
         created_at: at,
         expires_at: at + NAIRA_QUOTE_SECS,
@@ -902,6 +911,7 @@ export class PaymentService {
       } finally {
         this.activeNairaPayouts.delete(row.id);
       }
+      await this.collectNairaFee(row.id, payouts);
       return this.nairaPayoutView(store.getNairaPayout(row.id)!);
     } finally {
       this.nairaRecipients.delete(row.id);
@@ -915,7 +925,7 @@ export class PaymentService {
       if (!id) return { payouts: store.listNairaPayouts(20).map((r) => this.nairaPayoutView(r)) };
       const row = store.getNairaPayout(id);
       if (!row) throw new UserError(`No payout ${id}.`);
-      if (["awaiting_approval", "booking", "sending", "processing", "refund_pending"].includes(row.status)) {
+      if (["awaiting_approval", "booking", "sending", "processing", "refund_pending"].includes(row.status) || nairaFeeOpen(row)) {
         const payouts = (await this.deps.wallet()).nairaPayouts;
         if (payouts) await this.reconcileNairaPayout(row, payouts).catch((err) => this.deps.log?.(`reconciling payout ${id}: ${errorMessage(err)}`));
       }
@@ -930,9 +940,34 @@ export class PaymentService {
       if (row.expires_at + APPROVAL_WINDOW_SECS < now() && store.transitionNairaPayout(row.id, "awaiting_approval", "expired")) this.nairaRecipients.delete(row.id);
       return;
     }
-    const progress = await payouts.settle(row.id, nairaPlan(row), row.textile_id);
-    if (progress) store.updateNairaPayout(row.id, progress);
-    else if (row.updated_at < now() - SWAP_STALE_SECS) store.updateNairaPayout(row.id, { status: "failed", error: "It was interrupted before any cNGN was sent, so your cNGN didn't move." });
+    if (row.status !== "completed") {
+      const progress = await payouts.settle(row.id, nairaPlan(row), row.textile_id);
+      if (progress) store.updateNairaPayout(row.id, progress);
+      else if (row.updated_at < now() - SWAP_STALE_SECS) store.updateNairaPayout(row.id, { status: "failed", error: "It was interrupted before any cNGN was sent, so your cNGN didn't move." });
+    }
+    await this.collectNairaFee(row.id, payouts);
+  }
+
+  /** Bitdrum's fee, once the bank has been paid at least what the human approved. A payout that wasn't delivered is never charged. */
+  private async collectNairaFee(id: string, payouts: NairaPayoutApi): Promise<void> {
+    const { store } = this.deps;
+    const row = store.getNairaPayout(id);
+    if (!row || !nairaFeeOpen(row) || this.activeNairaFees.has(id)) return;
+    if (row.target_kobo !== null && BigInt(row.target_kobo) < BigInt(row.min_kobo)) {
+      store.updateNairaPayout(id, { bitdrum_fee_status: "waived" });
+      return;
+    }
+    if (row.bitdrum_fee_status === "sending" && !row.bitdrum_fee_tx && row.updated_at > now() - NAIRA_FEE_CLAIM_SECS) return;
+    if (row.bitdrum_fee_status === "due" && !store.claimNairaFee(id)) return;
+    this.activeNairaFees.add(id);
+    try {
+      store.updateNairaPayout(id, await payouts.collectFee(id, nairaPlan(row)));
+    } catch (err) {
+      this.deps.log?.(`payout ${id}: Bitdrum's fee wasn't taken: ${errorMessage(err)}`);
+      store.updateNairaPayout(id, { bitdrum_fee_status: row.created_at + NAIRA_FEE_WINDOW_SECS < now() ? "unpaid" : "due" });
+    } finally {
+      this.activeNairaFees.delete(id);
+    }
   }
 
   private nairaPayoutView(r: NairaPayoutRow) {
@@ -943,7 +978,14 @@ export class PaymentService {
       bank_gets_at_least: fmtNaira(r.min_kobo),
       // Only while it's still what the bank gets: the error says what a stopped payout was offered.
       ...(r.target_kobo !== null && !["failed", "refunded", "cancelled"].includes(r.status) ? { bank_gets: fmtNaira(r.target_kobo) } : {}),
-      network_fee_at_most: `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${EVM_CHAINS[r.chain]?.gas ?? "gas coin"}`,
+      ...(BigInt(r.bitdrum_fee) > 0n
+        ? {
+            bitdrum_fee: `${fmtToken(BigInt(r.bitdrum_fee), 6, 2)} cNGN`,
+            bitdrum_fee_status: nairaFeeState(r),
+            ...(r.bitdrum_fee_tx ? { bitdrum_fee_tx: r.bitdrum_fee_tx } : {}),
+          }
+        : {}),
+      network_fee_at_most: `${fmtGas(nairaGasCap(r))} ${EVM_CHAINS[r.chain]?.gas ?? "gas coin"}`,
       ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
       ...(r.fee_paid !== null ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${EVM_CHAINS[r.chain]?.gas ?? "gas coin"}` } : {}),
       ...(r.deposit_tx ? { tx_hash: r.deposit_tx } : {}),
@@ -1823,7 +1865,20 @@ function swapPrompt(r: SwapRow, market: SwapMarket): Prompt {
 
 /** A payout's approved limits, from its record. */
 function nairaPlan(r: NairaPayoutRow): NairaPayoutPlan {
-  return { sendUnits: BigInt(r.send_units), minKobo: BigInt(r.min_kobo), maxFee: BigInt(r.max_fee) };
+  return { sendUnits: BigInt(r.send_units), minKobo: BigInt(r.min_kobo), maxFee: BigInt(r.max_fee), feeUnits: BigInt(r.bitdrum_fee) };
+}
+
+/** Delivered, with Bitdrum's fee still to send or confirm. */
+const nairaFeeOpen = (r: NairaPayoutRow) => r.status === "completed" && (r.bitdrum_fee_status === "due" || r.bitdrum_fee_status === "sending");
+
+/** Gas for the payout, and for the fee's own transaction when there is one. */
+const nairaGasCap = (r: NairaPayoutRow) => (Number(BigInt(r.max_fee)) * (BigInt(r.bitdrum_fee) > 0n ? 2 : 1)) / 1e18;
+
+function nairaFeeState(r: NairaPayoutRow): string {
+  if (["failed", "expired", "refund_pending", "refunded", "cancelled"].includes(r.status) || r.bitdrum_fee_status === "waived") return "not_charged";
+  if (r.bitdrum_fee_status === "paid") return "paid";
+  if (r.bitdrum_fee_status === "unpaid") return "not_collected";
+  return r.bitdrum_fee_status === "sending" ? "sending" : "charged_only_after_the_bank_is_paid";
 }
 
 const fmtNaira = (kobo: string) => `₦${fmtToken(BigInt(kobo), 2, 2)}`;
@@ -1834,12 +1889,13 @@ function nairaPrompt(r: NairaPayoutRow, to: NairaRecipient): Prompt {
     title: "Send Naira to this bank account?",
     rows: [
       { label: "You send", value: `${fmtToken(BigInt(r.send_units), 6, 2)} cNGN` },
+      ...(BigInt(r.bitdrum_fee) > 0n ? [{ label: "Bitdrum fee", value: `${fmtToken(BigInt(r.bitdrum_fee), 6, 2)} cNGN, only after the bank is paid` }] : []),
       { label: "Account holder", value: to.accountName },
       { label: "Bank", value: to.bankName },
       { label: "Account number", value: to.accountNumber },
       { label: "Bank receives", value: `at least ${fmtNaira(r.min_kobo)}` },
       { label: "Network", value: chainName(r.chain) },
-      { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${EVM_CHAINS[r.chain]?.gas ?? "gas coin"}, paid from this wallet` },
+      { label: "Network fee", value: `at most ${fmtGas(nairaGasCap(r))} ${EVM_CHAINS[r.chain]?.gas ?? "gas coin"}, paid from this wallet` },
     ],
     detail: [
       "Check the name. A bank transfer can't be pulled back once it lands.",

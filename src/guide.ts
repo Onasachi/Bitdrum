@@ -63,7 +63,7 @@ const MENU: Record<string, MenuOption> = {
   naira: {
     option: "Send Naira to a bank",
     say: "Send 5,000 cNGN to my GTBank account",
-    what_happens: "The first time, you give Busha your details on your Bitdrum page and verify your ID on Busha's own page, where your agent can't see them. Then it checks the account, you see the account holder's name and approve with Face ID. Bitdrum keeps the amounts and transaction hash, not your personal or bank details.",
+    what_happens: "The first time, you give Busha your details on your Bitdrum page and verify your ID on Busha's own page, where your agent can't see them. Then it checks the account, you see the account holder's name and any Bitdrum fee, and approve with Face ID. Bitdrum keeps the amounts and transaction hash, not your personal or bank details.",
   },
   backup: {
     option: "Back up my wallet",

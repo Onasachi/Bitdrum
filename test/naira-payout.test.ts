@@ -17,6 +17,7 @@ import { checkNairaSender, type NairaSender } from "../src/naira-sender.js";
 import { EVM_CHAINS } from "../src/wallet/evm-chains.js";
 import { EvmUsdt, RpcError, wdkSigner, type EvmReceipt, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
 import { FakeWallet } from "../src/wallet/fake.js";
+import { createWallet } from "../src/wallet/index.js";
 import { NairaPayouts, RampClient, identityPageUrl } from "../src/wallet/ramp.js";
 import { SWAP_VENUES, swapToken, type SwapToken, type SwapVenue } from "../src/wallet/swap-pairs.js";
 import { WithEvmUsdt } from "../src/wallet/with-evm.js";
@@ -161,7 +162,7 @@ let signer: EvmSigner;
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
 
-async function setup(o: RampOptions & { held?: bigint; coin?: bigint; decline?: boolean; hold?: Promise<void>; mode?: "passkey" | "code"; now?: () => number; fills?: NairaSender[]; formHold?: Promise<void>; inlineWaitMs?: number; noIdentityPage?: boolean } = {}) {
+async function setup(o: RampOptions & { held?: bigint; coin?: bigint; decline?: boolean; hold?: Promise<void>; mode?: "passkey" | "code"; now?: () => number; fills?: NairaSender[]; formHold?: Promise<void>; inlineWaitMs?: number; noIdentityPage?: boolean; fee?: { bps: number; address: string } } = {}) {
   signer ??= await wdkSigner({ type: "mnemonic", mnemonic: MNEMONIC });
   const chain = new PayoutChain();
   chain.held.set(getAddress(ME), o.held ?? CNGN(100_000n));
@@ -170,7 +171,7 @@ async function setup(o: RampOptions & { held?: bigint; coin?: bigint; decline?: 
   dirs.push(dir);
   const evm = new EvmUsdt({ signer, chains: [EVM_CHAINS.bsc!], rpc: () => chain, dataDir: dir, tokens: { bsc: venue.tokens }, now: o.now });
   const ramp = fakeRamp(o);
-  const payouts = new NairaPayouts(evm, new RampClient(API_KEY, ramp.fetchImpl, 1), market, { pollMs: 1, depositWaitMs: 5 });
+  const payouts = new NairaPayouts(evm, new RampClient(API_KEY, ramp.fetchImpl, 1), market, { pollMs: 1, depositWaitMs: 5, ...(o.fee ? { fee: o.fee } : {}) });
   const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000 }), evm, async () => ({}), undefined, payouts);
   const store = new Store(path.join(dir, "payout.db"));
   const prompts: Prompt[] = [];
@@ -543,6 +544,234 @@ describe("a Naira payout", () => {
     s.store.updateNairaPayout(q.payout_id, { expires_at: 1 });
     await expect(s.svc.nairaPayout(q.payout_id)).rejects.toThrow(/expired/);
     expect(s.prompts).toHaveLength(0);
+  });
+});
+
+describe("Bitdrum's fee on a payout", () => {
+  /** Another Hardhat development address. */
+  const FEE_WALLET = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+  const FEE = { bps: 50, address: FEE_WALLET };
+  type FeeView = View & { bitdrum_fee?: string; bitdrum_fee_status?: string; bitdrum_fee_tx?: string; network_fee_at_most?: string };
+  const status = async (s: Awaited<ReturnType<typeof setup>>, id: string) => (await s.svc.nairaPayoutStatus(id)) as unknown as FeeView;
+  const land = (s: Awaited<ReturnType<typeof setup>>, state = "COMPLETED") => { for (const t of s.ramp.byId.values()) t.status = state; };
+
+  it("changes nothing when no fee is set", async () => {
+    const s = await setup();
+    const { q } = await start(s);
+    land(s);
+    const done = await status(s, q.payout_id);
+    expect(done.status).toBe("completed");
+    expect(done.bitdrum_fee).toBeUndefined();
+    expect(s.prompts[0]!.rows!.some((r) => r.label === "Bitdrum fee")).toBe(false);
+    expect(s.chain.sent).toHaveLength(1);
+  });
+
+  it("shows the fee before approval and takes it once, only after the bank is paid", async () => {
+    const s = await setup({ fee: FEE });
+    const q = (await s.svc.quoteNairaPayout(REQ)) as unknown as FeeView;
+    expect(q.bitdrum_fee).toBe("50 cNGN");
+    const out = (await s.svc.nairaPayout(q.payout_id)) as unknown as FeeView;
+    const row = s.prompts[0]!.rows!.find((r) => r.label === "Bitdrum fee")!;
+    expect(row.value).toBe("50 cNGN, only after the bank is paid");
+    expect(out.status).toBe("processing");
+    expect(s.chain.sent).toHaveLength(1);
+    expect(s.chain.bal(FEE_WALLET)).toBe(0n);
+
+    land(s);
+    const done = await status(s, q.payout_id);
+    expect(done).toMatchObject({ status: "completed", bitdrum_fee: "50 cNGN", bitdrum_fee_status: "paid" });
+    expect(done.bitdrum_fee_tx).toMatch(/^0x/);
+    expect(s.chain.sent).toHaveLength(2);
+    expect(s.chain.sent[1]!.to).toBe(cngn.address);
+    expect(ERC20.decodeFunctionData("transfer", s.chain.sent[1]!.data)).toEqual([FEE_WALLET, CNGN(50n)]);
+    expect(s.chain.bal(FEE_WALLET)).toBe(CNGN(50n));
+    expect(s.chain.bal(DEPOSIT)).toBe(CNGN(10_000n));
+
+    await status(s, q.payout_id);
+    expect(s.chain.sent).toHaveLength(2);
+    expect(s.prompts).toHaveLength(1);
+  });
+
+  for (const state of ["FAILED", "REFUNDED", "CANCELLED"]) {
+    it(`never charges a payout that ends ${state}`, async () => {
+      const s = await setup({ fee: FEE });
+      const { q } = await start(s);
+      land(s, state);
+      const after = await status(s, q.payout_id);
+      expect(after.bitdrum_fee_status).toBe("not_charged");
+      expect(s.chain.sent).toHaveLength(1);
+      expect(s.chain.bal(FEE_WALLET)).toBe(0n);
+    });
+  }
+
+  it("waives the fee when Busha paid less than the human approved", async () => {
+    const s = await setup({ fee: FEE });
+    const { q } = await start(s);
+    for (const t of s.ramp.byId.values()) { t.status = "COMPLETED"; t.targetAmount = "9000.00"; }
+    expect((await status(s, q.payout_id)).bitdrum_fee_status).toBe("not_charged");
+    expect(s.chain.sent).toHaveLength(1);
+  });
+
+  it("rounds down in the sender's favour", async () => {
+    const s = await setup({ fee: FEE });
+    const q = (await s.svc.quoteNairaPayout({ ...REQ, amount: 3881.84 })) as unknown as FeeView;
+    expect(q.bitdrum_fee).toBe("19.4 cNGN");
+    expect(s.store.getNairaPayout(q.payout_id)!.bitdrum_fee).toBe("19400000");
+  });
+
+  it("needs cNGN for the fee and says the most the wallet can send", async () => {
+    const s = await setup({ fee: FEE, held: CNGN(10_000n) });
+    await expect(s.svc.quoteNairaPayout(REQ)).rejects.toThrow(/Not enough cNGN.*0\.5% fee.*most this wallet can send is 9950\.24 cNGN/);
+    const most = (await s.svc.quoteNairaPayout({ ...REQ, amount: 9950.24 })) as unknown as FeeView;
+    expect(most.bitdrum_fee).toBe("49.75 cNGN");
+    expect(s.ramp.books()).toHaveLength(0);
+  });
+
+  it("needs gas for both transactions and shows the combined cap", async () => {
+    const plain = await setup();
+    const one = (await plain.svc.quoteNairaPayout(REQ)) as unknown as FeeView & { network_fee_at_most: string };
+    const perTx = BigInt(plain.store.getNairaPayout(one.payout_id)!.max_fee);
+    const short = await setup({ fee: FEE, coin: perTx * 2n - 1n });
+    await expect(short.svc.quoteNairaPayout(REQ)).rejects.toThrow(/for the network fee/);
+    const enough = await setup({ fee: FEE, coin: perTx * 2n });
+    const q = (await enough.svc.quoteNairaPayout(REQ)) as unknown as FeeView;
+    expect(Number.parseFloat(q.network_fee_at_most!)).toBeCloseTo(Number.parseFloat(one.network_fee_at_most) * 2, 10);
+  });
+
+  it("counts the fee against the spending limit", async () => {
+    const plain = await setup();
+    const a = await plain.svc.quoteNairaPayout(REQ);
+    const charged = await setup({ fee: FEE });
+    const b = await charged.svc.quoteNairaPayout(REQ);
+    expect(charged.store.getNairaPayout(b.payout_id)!.amount_sats).toBeGreaterThan(plain.store.getNairaPayout(a.payout_id)!.amount_sats);
+  });
+
+  it("can't be raised by editing the record", async () => {
+    const s = await setup({ fee: FEE });
+    const { q } = await start(s);
+    s.store.updateNairaPayout(q.payout_id, { bitdrum_fee: CNGN(5_000n).toString() });
+    land(s);
+    await status(s, q.payout_id);
+    expect(ERC20.decodeFunctionData("transfer", s.chain.sent[1]!.data)).toEqual([FEE_WALLET, CNGN(50n)]);
+    expect(s.store.getNairaPayout(q.payout_id)!.bitdrum_fee).toBe(CNGN(50n).toString());
+  });
+
+  it("isn't sent twice after a restart", async () => {
+    const s = await setup({ fee: FEE });
+    const { q } = await start(s);
+    land(s);
+    await status(s, q.payout_id);
+    s.store.updateNairaPayout(q.payout_id, { bitdrum_fee_status: "due", bitdrum_fee_tx: null });
+    expect((await status(s, q.payout_id)).bitdrum_fee_status).toBe("paid");
+    expect(s.chain.sent).toHaveLength(2);
+  });
+
+  it("is picked up when the wallet next opens", async () => {
+    const s = await setup({ fee: FEE });
+    const { q } = await start(s);
+    land(s);
+    s.store.updateNairaPayout(q.payout_id, { status: "completed", target_kobo: "994000" });
+    expect(s.store.unsettledNairaPayouts().map((r) => r.id)).toEqual([q.payout_id]);
+    const reopened = new PaymentService(s.deps);
+    reopened.attachWallet(s.wallet);
+    for (let i = 0; i < 100 && s.chain.sent.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+    expect(s.chain.bal(FEE_WALLET)).toBe(CNGN(50n));
+    expect(s.store.unsettledNairaPayouts()).toEqual([]);
+  });
+
+  it("keeps trying for a day if the fee can't go out, then stops", async () => {
+    const s = await setup({ fee: FEE });
+    const { q } = await start(s);
+    land(s);
+    s.chain.revertWith = "transfer amount exceeds balance";
+    expect((await status(s, q.payout_id)).status).toBe("completed");
+    expect(s.store.getNairaPayout(q.payout_id)!.bitdrum_fee_status).toBe("due");
+    expect(s.chain.sent).toHaveLength(1);
+    s.store.db.prepare("UPDATE naira_payouts SET created_at = created_at - 90000 WHERE id = ?").run(q.payout_id);
+    expect((await status(s, q.payout_id)).bitdrum_fee_status).toBe("not_collected");
+    s.chain.revertWith = undefined;
+    await status(s, q.payout_id);
+    expect(s.chain.sent).toHaveLength(1);
+  });
+
+  it("doesn't run twice at once", async () => {
+    const s = await setup({ fee: FEE });
+    const { q } = await start(s);
+    land(s);
+    await Promise.all([status(s, q.payout_id), status(s, q.payout_id), status(s, q.payout_id)]);
+    await status(s, q.payout_id);
+    expect(s.chain.sent).toHaveLength(2);
+    expect(s.chain.bal(FEE_WALLET)).toBe(CNGN(50n));
+  });
+
+  it("leaves a run that holds the fee alone, and takes over from one that died", async () => {
+    const s = await setup({ fee: FEE });
+    const { q } = await start(s);
+    land(s);
+    s.store.updateNairaPayout(q.payout_id, { status: "completed", target_kobo: "994000", bitdrum_fee_status: "sending" });
+    await status(s, q.payout_id);
+    expect(s.chain.sent).toHaveLength(1);
+    s.store.db.prepare("UPDATE naira_payouts SET updated_at = updated_at - 300 WHERE id = ?").run(q.payout_id);
+    expect((await status(s, q.payout_id)).bitdrum_fee_status).toBe("paid");
+    expect(s.chain.sent).toHaveLength(2);
+  });
+
+  it("doesn't charge the wallet that collects it", async () => {
+    const s = await setup({ fee: { bps: 50, address: ME } });
+    const { q } = await start(s);
+    land(s);
+    expect((await status(s, q.payout_id)).bitdrum_fee).toBeUndefined();
+    expect(s.chain.sent).toHaveLength(1);
+  });
+
+  it("adds the fee columns to a database from before it existed", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-old-db-"));
+    dirs.push(dir);
+    const file = path.join(dir, "old.db");
+    const first = new Store(file);
+    first.db.exec("DROP TABLE naira_payouts; CREATE TABLE naira_payouts (id TEXT PRIMARY KEY, chain TEXT NOT NULL, send_units TEXT NOT NULL, min_kobo TEXT NOT NULL, amount_sats INTEGER NOT NULL, max_fee TEXT NOT NULL, status TEXT NOT NULL, approval TEXT, textile_id TEXT, target_kobo TEXT, deposit_tx TEXT, fee_paid TEXT, error TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+    first.db.prepare("INSERT INTO naira_payouts (id, chain, send_units, min_kobo, amount_sats, max_fee, status, created_at, expires_at, updated_at) VALUES ('po_old', 'bsc', '1000000', '97', 1, '1', 'completed', 1, 2, 3)").run();
+    first.close();
+    const reopened = new Store(file);
+    expect(reopened.getNairaPayout("po_old")).toMatchObject({ bitdrum_fee: "0", bitdrum_fee_status: null, bitdrum_fee_tx: null });
+    expect(reopened.unsettledNairaPayouts()).toEqual([]);
+    reopened.close();
+  });
+
+  describe("its settings", () => {
+    const base = { BITDRUM_NETWORK: "mainnet", BITDRUM_WALLET: "fake", BITDRUM_EVM_CHAINS: "bsc", TEXTILE_LIVE_API: "tx_test", BITDRUM_NAIRA_PAYOUTS: "on", BITDRUM_HOME: os.tmpdir(), BITDRUM_DESKTOP_NOTIFY: "0" };
+
+    it("are off unless both are set", () => {
+      expect(loadConfig(base).nairaFee).toBeUndefined();
+      expect(() => loadConfig({ ...base, BITDRUM_NAIRA_FEE_PCT: "0.5" })).toThrow(/both/);
+      expect(() => loadConfig({ ...base, BITDRUM_NAIRA_FEE_ADDRESS: FEE_WALLET })).toThrow(/both/);
+    });
+
+    it("take a rate and an address, in any letter case", () => {
+      const env = { ...base, BITDRUM_NAIRA_FEE_PCT: "0.5", BITDRUM_NAIRA_FEE_ADDRESS: FEE_WALLET.toLowerCase() };
+      expect(() => checkEnvNames(env)).not.toThrow();
+      expect(loadConfig(env).nairaFee).toEqual({ bps: 50, address: FEE_WALLET });
+      expect(loadConfig({ ...env, BITDRUM_NAIRA_FEE_PCT: "0" }).nairaFee).toBeUndefined();
+    });
+
+    it("refuse a bad rate or address at startup", () => {
+      for (const pct of ["abc", "-1", "11", "0.125"]) expect(() => loadConfig({ ...base, BITDRUM_NAIRA_FEE_PCT: pct, BITDRUM_NAIRA_FEE_ADDRESS: FEE_WALLET })).toThrow(/BITDRUM_NAIRA_FEE_PCT/);
+      const typo = FEE_WALLET.slice(0, -1) + "9";
+      for (const address of ["not-an-address", "0x123", typo, `0x${"0".repeat(40)}`]) expect(() => loadConfig({ ...base, BITDRUM_NAIRA_FEE_PCT: "0.5", BITDRUM_NAIRA_FEE_ADDRESS: address })).toThrow(/BITDRUM_NAIRA_FEE_ADDRESS/);
+    });
+
+    it("reach the payout engine the real server builds", async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-fee-wiring-"));
+      dirs.push(home);
+      const wallet = await createWallet(loadConfig({ ...base, BITDRUM_HOME: home, BITDRUM_NAIRA_FEE_PCT: "0.5", BITDRUM_NAIRA_FEE_ADDRESS: FEE_WALLET }), { type: "mnemonic", mnemonic: MNEMONIC });
+      expect((wallet.nairaPayouts as unknown as { bitdrumFee: unknown }).bitdrumFee).toEqual({ bps: 50, address: FEE_WALLET });
+      await wallet.close();
+    });
+
+    it("do nothing while payouts are off", () => {
+      const { BITDRUM_NAIRA_PAYOUTS: _, ...off } = base;
+      expect(loadConfig({ ...off, BITDRUM_NAIRA_FEE_PCT: "0.5", BITDRUM_NAIRA_FEE_ADDRESS: FEE_WALLET }).nairaFee).toBeUndefined();
+    });
   });
 });
 
