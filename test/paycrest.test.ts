@@ -9,7 +9,7 @@ import { Interface, Transaction, ZeroAddress, getAddress, parseUnits } from "eth
 import { afterEach, describe, expect, it } from "vitest";
 import { ApprovalCodes } from "../src/approvals.js";
 import { checkEnvNames, loadConfig } from "../src/config.js";
-import { Store } from "../src/db/index.js";
+import { LIMIT_CAPS, Store } from "../src/db/index.js";
 import { UserError } from "../src/errors.js";
 import { Hub } from "../src/hosted.js";
 import { serveHttp } from "../src/http.js";
@@ -509,6 +509,100 @@ describe("running a USDT payout", () => {
   });
 });
 
+/** A wallet whose own spending limits are at their ceilings, so only the no-ID cap can stop it. */
+const roomy = async (o: SetupOptions = {}) => {
+  const s = await setup({ held: "5000", ...o });
+  s.store.setLimits({ per_tx_sats: LIMIT_CAPS.per_tx_sats, daily_sats: LIMIT_CAPS.daily_sats, require_confirm_above_sats: 0 });
+  return s;
+};
+
+describe("the daily cap on payouts with no ID check", () => {
+  const quote = async (s: S, amount: number) => (await s.svc.quoteUsdtNairaPayout(req(s, amount))) as View;
+
+  it("takes a wallet up to exactly 1,000 USDT, fees included", async () => {
+    const s = await roomy();
+    const { out } = await start(s, 999.96);
+    expect(out.status).toBe("processing");
+    await expect(quote(s, 0.5)).rejects.toThrow(/at most 1,000 USDT.*has 0 USDT left/);
+  });
+
+  it("refuses a first payout one cent over, before anything is created", async () => {
+    const s = await roomy();
+    await expect(quote(s, 999.97)).rejects.toThrow(/has 1,000 USDT left.*Nothing was sent.*Busha/);
+    expect(s.api.created()).toHaveLength(0);
+    expect(s.chain.sent).toHaveLength(0);
+  });
+
+  it("adds up a wallet's payouts and says what's left", async () => {
+    const s = await roomy();
+    await start(s, 600);
+    await expect(quote(s, 400)).rejects.toThrow(/has 399\.96 USDT left/);
+    expect((await quote(s, 399.92)).status).toBe("quoted");
+  });
+
+  it("stops at send if another payout took the allowance after this one was quoted", async () => {
+    const s = await roomy();
+    const [a, b] = [await quote(s, 600), await quote(s, 600)];
+    await s.svc.nairaPayout(a.payout_id);
+    const out = (await s.svc.nairaPayout(b.payout_id)) as unknown as View;
+    expect(out.status).toBe("failed");
+    expect(out.error).toMatch(/has 399\.96 USDT left/);
+    expect(s.api.created()).toHaveLength(1);
+    expect(s.chain.sent).toHaveLength(1);
+  });
+
+  it("lets only one of two approvals landing together take the last of it", async () => {
+    const s = await roomy();
+    const [a, b] = [await quote(s, 600), await quote(s, 600)];
+    const out = (await Promise.all([s.svc.nairaPayout(a.payout_id), s.svc.nairaPayout(b.payout_id)])) as unknown as View[];
+    expect(out.map((o) => o.status).sort()).toEqual(["failed", "processing"]);
+    expect(s.api.created()).toHaveLength(1);
+    expect(s.chain.sent).toHaveLength(1);
+  });
+
+  for (const status of ["refunded", "failed", "expired"] as const) {
+    it(`gives back what a ${status} payout used`, async () => {
+      const s = await roomy();
+      const { q } = await start(s, 900);
+      await expect(quote(s, 200)).rejects.toThrow(/at most 1,000 USDT/);
+      s.store.updateNairaPayout(q.payout_id, { status });
+      expect((await quote(s, 900)).status).toBe("quoted");
+    });
+  }
+
+  it("keeps counting a payout while its refund is on the way", async () => {
+    const s = await roomy();
+    const { q } = await start(s, 900);
+    s.store.updateNairaPayout(q.payout_id, { status: "refund_pending" });
+    await expect(quote(s, 200)).rejects.toThrow(/at most 1,000 USDT/);
+  });
+
+  it("stops counting a payout after 24 hours", async () => {
+    const s = await roomy();
+    const { q } = await start(s, 900);
+    s.store.db.prepare("UPDATE naira_payouts SET created_at = created_at - 86401 WHERE id = ?").run(q.payout_id);
+    expect((await quote(s, 900)).status).toBe("quoted");
+  });
+
+  it("counts Celo and BNB Chain together despite their different decimals", async () => {
+    const s = await roomy();
+    await start(s, 500);
+    await expect(s.svc.quoteUsdtNairaPayout({ ...req(s, 500), chain: "celo" })).rejects.toThrow(/has 499\.96 USDT left/);
+  });
+
+  it("doesn't count what went through Busha, which checks ID", async () => {
+    const s = await roomy();
+    const { q } = await start(s, 900);
+    s.store.updateNairaPayout(q.payout_id, { provider: "busha" });
+    expect((await quote(s, 900)).status).toBe("quoted");
+  });
+
+  it("reports the cap, not the wallet's limit, when both would stop a payout", async () => {
+    const s = await setup({ held: "5000" });
+    await expect(quote(s, 1500)).rejects.toThrow(/at most 1,000 USDT/);
+  });
+});
+
 describe("comparing the two routes", () => {
   const SWAP_RATE = 1446.17;
   const swaps = { previewBuy: async ({ amount }: { amount: number }) => BigInt(Math.round(amount * SWAP_RATE * 1e6)) };
@@ -521,6 +615,18 @@ describe("comparing the two routes", () => {
     identityState: async () => o.identity ?? "verified",
   });
   const compare = async (s: S, amount: number) => (await s.svc.compareNairaRoutes({ amount, chain: s.id, bank: "GTBank", accountNumber: ACCOUNT })) as unknown as { options: View[]; you_spend: string; account_ending: string; next: string };
+
+  it("shows Paycrest's daily limit and what's left, and leaves Busha open past it", async () => {
+    const s = await roomy({ busha: busha(), swaps });
+    const first = await compare(s, 10);
+    expect(first.options[1]).toMatchObject({ ready: true, daily_limit: "1,000 USDT per wallet in any 24 hours, 1,000 USDT left" });
+    await s.svc.nairaPayout(first.options[1]!.payout_id);
+    const over = await compare(s, 995);
+    expect(over.options[1]).toMatchObject({ available: true, ready: false, daily_limit: "1,000 USDT per wallet in any 24 hours, 990 USDT left" });
+    expect(over.options[1]!.needs).toMatch(/at most 1,000 USDT.*990 USDT left/);
+    expect(over.options[1]!.payout_id).toBeUndefined();
+    expect(over.options[0]).toMatchObject({ route: "Busha", available: true, id_check: "done" });
+  });
 
   it("shows Busha with its ID check, then Paycrest, each with its rate and fees", async () => {
     const s = await setup({ busha: busha(), swaps, fee: { bps: 25, minKobo: 1_000, maxKobo: 50_000, address: FEE_WALLET } });

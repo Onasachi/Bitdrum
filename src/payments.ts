@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
 import type { ApprovalMode } from "./config.js";
-import { LIMIT_CAPS, now, type Currency, type LimitsRow, type NairaPayoutRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
+import { LIMIT_CAPS, microUsdt, now, type Currency, type LimitsRow, type NairaPayoutRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import type { NairaSender } from "./naira-sender.js";
 import type { PageReply, Prompt, PromptRow } from "./passkey/bridge.js";
-import { evaluatePayment, loosensLimits } from "./policy.js";
+import { NO_ID_DAILY_CAP, evaluatePayment, loosensLimits } from "./policy.js";
 import { fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
@@ -889,6 +889,7 @@ export class PaymentService {
       provider_fee: price.providerFee,
       ...(price.bitdrumKobo > 0n ? { bitdrum_fee: fmtNaira(price.bitdrumKobo.toString()) } : {}),
       steps: "One approval.",
+      daily_limit: `${fmtToken(NO_ID_DAILY_CAP, 6)} USDT per wallet in any 24 hours, ${fmtToken(noIdLeft(this.deps.store.noIdSentSince(now() - 86_400)), 6)} USDT left`,
     };
     try {
       const bank = await engine.findBank(input.bank);
@@ -937,6 +938,11 @@ export class PaymentService {
 
   private async recordNairaQuote(wallet: WalletProvider, q: NairaPayoutQuote) {
     const { store } = this.deps;
+    // Checked first, because it's the one limit the human can't raise.
+    if (q.route?.provider === "paycrest") {
+      const sent = store.noIdSentSince(now() - 86_400);
+      if (sent + microUsdt(q.route.totalUnits, q.route.decimals) > NO_ID_DAILY_CAP) throw new UserError(overNoIdCap(sent));
+    }
     const amountSats = Math.max(1, usdToSats(q.amountUsd, await wallet.btcUsdRate()));
     const decision = evaluatePayment({ amountSats, feeSats: 0, spentLast24h: store.spentSince(now() - 86_400), isApprovedPayee: false, limits: this.limits() });
     if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent. Only the human can raise limits (set_limits needs their approval).`);
@@ -1025,7 +1031,17 @@ export class PaymentService {
         if (store.transitionNairaPayout(row.id, "awaiting_approval", "failed")) store.updateNairaPayout(row.id, { error: `${decision.reason}. Nothing was sent.` });
         return this.nairaPayoutView(store.getNairaPayout(row.id)!);
       }
-      if (!store.transitionNairaPayout(row.id, "awaiting_approval", "booking")) throw new UserError("This payout was already started.");
+      const started =
+        row.provider === "paycrest"
+          ? store.startNoIdPayout(row.id, NO_ID_DAILY_CAP, now() - 86_400)
+          : store.transitionNairaPayout(row.id, "awaiting_approval", "booking")
+            ? "started"
+            : "not_waiting";
+      if (started === "over_cap") {
+        if (store.transitionNairaPayout(row.id, "awaiting_approval", "failed")) store.updateNairaPayout(row.id, { error: overNoIdCap(store.noIdSentSince(now() - 86_400, row.id)) });
+        return this.nairaPayoutView(store.getNairaPayout(row.id)!);
+      }
+      if (started !== "started") throw new UserError("This payout was already started.");
       store.updateNairaPayout(row.id, { approval: approvedBy });
       this.activeNairaPayouts.add(row.id);
       try {
@@ -2019,12 +2035,19 @@ interface NairaRouteOption {
   provider_fee?: string;
   bitdrum_fee?: string;
   steps?: string;
+  daily_limit?: string;
   ready?: boolean;
   payout_id?: string;
   bank?: string;
   how?: string;
   needs?: string;
 }
+
+const noIdLeft = (sent: bigint) => (sent < NO_ID_DAILY_CAP ? NO_ID_DAILY_CAP - sent : 0n);
+
+/** Why a payout doesn't fit the no-ID route's daily cap, and what the human can do instead. */
+const overNoIdCap = (sent: bigint) =>
+  `Paycrest asks for no ID, so a wallet can send at most ${fmtToken(NO_ID_DAILY_CAP, 6)} USDT through it in any 24 hours, fees included. This wallet has ${fmtToken(noIdLeft(sent), 6)} USDT left. Nothing was sent. The Busha route, which checks ID, can send more.`;
 
 /** The engine that runs a payout, by who pays its bank. */
 const nairaEngine = (w: WalletProvider, r: Pick<NairaPayoutRow, "provider">): NairaSettlementApi | undefined => (r.provider === "paycrest" ? w.usdtNairaPayouts : w.nairaPayouts);

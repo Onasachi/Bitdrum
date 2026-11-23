@@ -162,6 +162,12 @@ export const DEFAULT_LIMITS: LimitsRow = { per_tx_sats: 50_000, daily_sats: 200_
  */
 export const LIMIT_CAPS: LimitsRow = { per_tx_sats: 10_000_000, daily_sats: 10_000_000, require_confirm_above_sats: 100_000 };
 
+/** A USDT amount in millionths, rounded up, so dust on an 18-decimal chain can't slip under a cap. */
+export function microUsdt(units: bigint, decimals: number): bigint {
+  const scale = 10n ** BigInt(Math.max(decimals - 6, 0));
+  return (units + scale - 1n) / scale;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS payees (
   id          TEXT PRIMARY KEY,
@@ -452,6 +458,29 @@ export class Store {
   /** Atomically moves a payout between statuses. False if it wasn't in `from`, so two calls can't both run it. */
   transitionNairaPayout(id: string, from: NairaPayoutStatus, to: NairaPayoutStatus): boolean {
     return this.db.prepare("UPDATE naira_payouts SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+  }
+
+  /** USDT sent through Paycrest since `since`, in millionths, fees included. A failed, expired or refunded payout doesn't count. */
+  noIdSentSince(since: number, excludeId = ""): bigint {
+    const rows = this.db
+      .prepare(
+        `SELECT total_units, send_units, asset_decimals FROM naira_payouts
+         WHERE provider = 'paycrest' AND status IN ('booking', 'sending', 'processing', 'refund_pending', 'completed') AND created_at >= ? AND id != ?`,
+      )
+      .all(since, excludeId) as Array<Pick<NairaPayoutRow, "total_units" | "send_units" | "asset_decimals">>;
+    return rows.reduce((sum, r) => sum + microUsdt(BigInt(r.total_units ?? r.send_units), r.asset_decimals), 0n);
+  }
+
+  /** Starts an approved Paycrest payout if it fits the cap. One write transaction, so two approvals can't both take the last of it. */
+  startNoIdPayout(id: string, cap: bigint, since: number): "started" | "over_cap" | "not_waiting" {
+    return this.db
+      .transaction((): "started" | "over_cap" | "not_waiting" => {
+        const r = this.getNairaPayout(id);
+        if (r?.status !== "awaiting_approval") return "not_waiting";
+        if (this.noIdSentSince(since, id) + microUsdt(BigInt(r.total_units ?? r.send_units), r.asset_decimals) > cap) return "over_cap";
+        return this.transitionNairaPayout(id, "awaiting_approval", "booking") ? "started" : "not_waiting";
+      })
+      .immediate();
   }
 
   /** Atomically takes a payout's due fee, so two runs can't both send it. */
