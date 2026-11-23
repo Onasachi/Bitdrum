@@ -4,13 +4,13 @@ import type { ApprovalMode } from "./config.js";
 import { LIMIT_CAPS, now, type Currency, type LimitsRow, type NairaPayoutRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import type { NairaSender } from "./naira-sender.js";
-import type { Prompt, PromptRow } from "./passkey/bridge.js";
+import type { PageReply, Prompt, PromptRow } from "./passkey/bridge.js";
 import { evaluatePayment, loosensLimits } from "./policy.js";
 import { fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
-import type { Balance, FeeChoice, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { Balance, FeeChoice, NairaIdentityState, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -47,6 +47,8 @@ export interface PasskeyApprover {
   approve(prompt: Prompt): Promise<void>;
   /** Shows the form for a Naira payout's sender on the Bitdrum page. What the human types never passes through the agent. */
   collectSender?(prompt: Prompt, accept: (details: NairaSender) => Promise<string | undefined>): Promise<void>;
+  /** Leads the human to Busha's ID check. Its link goes only to their page, after their passkey or passphrase. */
+  openIdentityCheck?(prompt: Prompt, page: () => Promise<PageReply | string>): Promise<void>;
   /** Page link the agent relays to the human (hosted). Unset locally, where the server opens the page itself. */
   readonly url?: string;
 }
@@ -119,6 +121,8 @@ export class PaymentService {
   private nairaRecipients = new Map<string, { to: NairaRecipient; until: number }>();
   /** The sender form is open on the human's page. */
   private senderFormOpen = false;
+  /** The way to Busha's ID check is open on the human's page. */
+  private identityPromptOpen = false;
 
   constructor(private readonly deps: ServiceDeps) {}
 
@@ -752,6 +756,49 @@ export class PaymentService {
         return waiting;
       } finally {
         if (!handedOver) this.senderFormOpen = false;
+      }
+    });
+  }
+
+  /**
+   * Where Busha's ID check stands, and the way to it when it's needed. The
+   * human does it on Busha's page, reached from their Bitdrum page. The agent
+   * only learns the state: that link can act for this person.
+   */
+  async nairaVerifyIdentity(ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const url = this.deps.passkey?.url;
+      const waiting = {
+        verified: false,
+        status: "awaiting_human",
+        message: `The human continues on their Bitdrum page, which takes them to Busha's verification page for their ID and a selfie. ${url ? `Give them this link: ${url}` : "It's in the Bitdrum tab in their browser, which opens by itself."} Never ask for ID details or photos in chat: you don't need them and won't see them. When they've finished, call naira_verify_identity again.`,
+      };
+      if (this.identityPromptOpen) return waiting;
+      this.identityPromptOpen = true;
+      let handedOver = false;
+      try {
+        const payouts = await this.payoutsApi();
+        const state = (await payouts.senderRegistered()) ? await payouts.identityState() : null;
+        if (state === null) throw new UserError("Busha needs the sender's details before it can check their ID. Call naira_sender_details first. Nothing was sent.");
+        if (state === "verified") return { verified: true, next: "Busha has verified the sender. Call quote_naira_payout." };
+        if (state === "pending") {
+          return { verified: false, status: "in_review", message: "Busha is reviewing the ID, which can take minutes to days. Nothing more is needed from the human. Call naira_verify_identity later to check." };
+        }
+        const method = await this.pickMethod(ctx);
+        const open = this.deps.passkey?.openIdentityCheck?.bind(this.deps.passkey);
+        if ((method !== "passkey" && method !== "passphrase") || !open) throw new UserError("Busha's ID check needs a passkey or passphrase on the Bitdrum page. Nothing was sent.");
+        const prompt = this.operation(() => open(identityPrompt(method, state), () => payouts.identityPage())).finally(() => {
+          this.identityPromptOpen = false;
+        });
+        handedOver = true;
+        const inline = await raceTimeout(prompt, this.deps.passkeyInlineWaitMs ?? PASSKEY_INLINE_WAIT_MS);
+        if (inline.done) {
+          return { verified: false, status: "opened", message: "The human has the link to Busha's verification page. When they've finished, call naira_verify_identity to see the result." };
+        }
+        prompt.catch((err) => this.deps.log?.(`ID check prompt not completed: ${errorMessage(err)}`));
+        return waiting;
+      } finally {
+        if (!handedOver) this.identityPromptOpen = false;
       }
     });
   }
@@ -1814,6 +1861,20 @@ function senderPrompt(method: "passkey" | "passphrase"): Prompt {
       "Textile keeps your name, email and phone. Your date of birth and address go to Busha.",
     ],
     action: method === "passkey" ? "Save with passkey" : "Save",
+    tone: "pay",
+  };
+}
+
+/** Bitdrum's own words too: Busha's reasons and the link reach the page only after the passkey. */
+function identityPrompt(method: "passkey" | "passphrase", state: NairaIdentityState): Prompt {
+  return {
+    title: state === "rejected" ? "Busha couldn't verify your ID" : state === "expired" ? "Busha needs a fresh ID check" : "Verify your identity with Busha",
+    detail: [
+      "Busha, which pays the bank, must verify you before it can send your payout.",
+      "You'll need a government ID, such as your NIN or passport, and a selfie.",
+      "You give them on Busha's verification page. Your AI agent and Bitdrum never see them.",
+    ],
+    action: method === "passkey" ? "Continue with passkey" : "Continue",
     tone: "pay",
   };
 }

@@ -67,15 +67,24 @@ export interface Prompt {
  * `approve` runs an assertion over a challenge from Node and returns it signed, with the PRF output.
  * `passphrase` asks the human to type their wallet passphrase (mnemonic mode) and returns it.
  * `senderDetails` shows the form for a Naira payout's sender. What the human types is never part of a job.
+ * `identityCheck` leads to Busha's ID check. Its link is never part of a job: only a checked answer gets it.
  */
-export type BridgeMethod = "deriveSeeds" | "createPasskey" | "createNative" | "approve" | "passphrase" | "isSupported" | "show" | "redirect" | "senderDetails";
+export type BridgeMethod = "deriveSeeds" | "createPasskey" | "createNative" | "approve" | "passphrase" | "isSupported" | "show" | "redirect" | "senderDetails" | "identityCheck";
+
+/** A link only the page that gave a checked answer receives, because anyone with the page link can read a job. */
+export interface PageReply {
+  open: string;
+  /** Plain text for the human, such as why a provider said no. */
+  notes: string[];
+}
 
 /**
  * Checks an answer while the page waits for the verdict. A returned message
  * goes to that page alone, and the human can correct their answer. Undefined
- * ends the job. Throwing also ends it, with that error.
+ * ends the job, and so does a `PageReply`, which goes to that page alone.
+ * Throwing also ends it, with that error.
  */
-export type AnswerCheck = (value: unknown) => Promise<string | undefined>;
+export type AnswerCheck = (value: unknown) => Promise<string | undefined | PageReply>;
 
 interface Job {
   id: string;
@@ -127,7 +136,7 @@ const OPEN_BROWSER_EVERY_MS = 15_000;
 /** Page loads remembered, so a tab still polling isn't mistaken for a new one. */
 const MAX_SEEN_PAGES = 256;
 /** Prompts a newly opened page may take over. Never a passkey being created: that would leave an orphan on the device. */
-const MOVABLE: ReadonlySet<BridgeMethod> = new Set<BridgeMethod>(["deriveSeeds", "approve", "passphrase", "senderDetails"]);
+const MOVABLE: ReadonlySet<BridgeMethod> = new Set<BridgeMethod>(["deriveSeeds", "approve", "passphrase", "senderDetails", "identityCheck"]);
 
 export class PasskeyBridge {
   private server?: http.Server;
@@ -475,12 +484,13 @@ export class PasskeyBridge {
         sendJson(res, { ok: true });
         return true;
       }
+      let reply: PageReply | undefined;
       if (body.ok === true && job.review) {
         job.reviewing = true;
         clearTimeout(job.timer);
-        let problem: string | undefined;
+        let verdict: string | undefined | PageReply;
         try {
-          problem = await job.review(body.value);
+          verdict = await job.review(body.value);
         } catch (err) {
           this.active.delete(job.id);
           job.reject(err instanceof Error ? err : new Error(String(err)));
@@ -493,11 +503,12 @@ export class PasskeyBridge {
           sendJson(res, { ok: false, error: "unknown or expired job" }, 404);
           return true;
         }
-        if (problem !== undefined) {
+        if (typeof verdict === "string") {
           job.timer = setTimeout(job.expire, job.timeoutMs);
-          sendJson(res, { ok: false, retry: true, message: problem });
+          sendJson(res, { ok: false, retry: true, message: verdict });
           return true;
         }
+        reply = verdict;
       }
       this.active.delete(job.id);
       clearTimeout(job.timer);
@@ -508,7 +519,7 @@ export class PasskeyBridge {
         err.name = String(body.error?.name ?? "Error");
         job.reject(err);
       }
-      sendJson(res, { ok: true });
+      sendJson(res, { ok: true, ...reply });
       return true;
     }
 

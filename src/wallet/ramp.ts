@@ -1,11 +1,12 @@
 import { Interface, ZeroAddress, getAddress } from "ethers";
 import { UserError } from "../errors.js";
 import type { NairaSender } from "../naira-sender.js";
+import type { PageReply } from "../passkey/bridge.js";
 import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson, type MarketPrices } from "./market.js";
 import { SWAP_VENUES, swapToken, type SwapToken, type SwapVenue } from "./swap-pairs.js";
-import type { NairaBank, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient } from "./types.js";
+import type { NairaBank, NairaIdentityState, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient } from "./types.js";
 
 /**
  * cNGN to a Nigerian bank account, through Textile's ramp and Busha.
@@ -17,7 +18,8 @@ import type { NairaBank, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, Nair
  *
  * Bank details pass through in memory for one payout and are never stored.
  * The sender's details go to Textile and Busha once per wallet, from a form on
- * the human's page, and are never stored either. Textile's answers are
+ * the human's page, and are never stored either. Busha then checks their ID on
+ * its own page, so documents never reach Bitdrum. Textile's answers are
  * untrusted: its free text never reaches the agent, and names are shown only
  * on the human's page.
  */
@@ -51,6 +53,26 @@ const ACCOUNT_NUMBER = /^\d{6,12}$/;
 const BANK_NAME = /^[A-Za-z0-9 .,'&()/-]{1,80}$/;
 /** It's shown to the human as a name, so it has to look like one. */
 const ACCOUNT_NAME = /^[\p{L}\p{M}0-9 .,'&()/-]{2,100}$/u;
+
+const IDENTITY_STATES: readonly string[] = ["unverified", "pending", "verified", "rejected", "expired"];
+/** Where Busha's ID check can live: its own sites, or Sumsub, which its API docs show hosting the page. */
+const IDENTITY_SITES = ["sumsub.com", "busha.co", "busha.io", "busha.so"];
+
+/**
+ * The link if it's safe to send a person there with their ID, else null.
+ * Textile's answers are untrusted, and a look-alike here would collect ID documents.
+ */
+export function identityPageUrl(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length > 2048) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  return IDENTITY_SITES.some((s) => url.hostname === s || url.hostname.endsWith(`.${s}`)) ? url.href : null;
+}
 
 /** What people call the big banks, against the names Busha lists. */
 const BANK_ALIASES: Record<string, string> = {
@@ -107,6 +129,8 @@ const plainText = (v: unknown) => (typeof v === "string" ? v.replace(/\p{C}+/gu,
 
 const malformed = () => new UserError("Textile sent an answer Bitdrum couldn't read. Nothing was sent.");
 
+const NEEDS_ID_CHECK = "Busha must verify the sender's identity before this payout. Call naira_verify_identity: the human does it on Busha's verification page. Never ask for ID details or photos in chat. Nothing was sent.";
+
 /** Fixed wording by error code: Textile's and Busha's own text never reaches the agent. */
 function refusal(status: number, code: unknown): RampError {
   const c = typeof code === "string" ? code : "";
@@ -114,7 +138,7 @@ function refusal(status: number, code: unknown): RampError {
   if (c === "amount_out_of_range") return new RampError("That amount is outside Busha's payout limits. Nothing was sent.", c);
   if (c === "provider_refused") return new RampError("Busha refused this payout. Nothing was sent. Check the bank and account number.", c);
   if (c === "ramp_customer_required") return new RampError("Busha needs the sender's details first. Call naira_sender_details, and don't ask for them in chat. Nothing was sent.", c);
-  if (c === "kyc_required") return new RampError("Busha wants to check the sender's ID documents before this payout, which Bitdrum can't collect yet. Nothing was sent.", c);
+  if (c === "kyc_required") return new RampError(NEEDS_ID_CHECK, c);
   if (c === "quote_drift" || c === "quote_expired") return new RampError("Busha's price changed. Nothing was sent. Quote again.", c);
   if (status === 401 || status === 403) return new RampError("Textile refused this payout request. Nothing was sent.", c || "forbidden");
   if (status >= 500) return new RampError("Textile or Busha couldn't complete this right now. Nothing was sent. Try again in a few minutes.", c || "unavailable", true);
@@ -268,6 +292,30 @@ export class RampClient {
     return plainText(c.rejectionReason) || "Busha didn't accept these details. Check them and try again.";
   }
 
+  /** Where Busha's review of this wallet's person stands. Null: Textile has no record of them. */
+  async identity(wallet: string, chainId: number, proof: RampProof): Promise<{ state: NairaIdentityState; reasons: string[] } | null> {
+    const d = await this.call("/customers/kyc/status", { provider: "busha", wallet, chainId, proof, fiat: "NGN" }, RESOLVE_TIMEOUT_MS);
+    if (d.kyc === null) return null;
+    const k = d.kyc as { state?: unknown; rejectionReasons?: unknown } | undefined;
+    if (!k || typeof k !== "object" || !IDENTITY_STATES.includes(String(k.state))) throw malformed();
+    const reasons = Array.isArray(k.rejectionReasons) ? k.rejectionReasons.map(plainText).filter(Boolean).slice(0, 5) : [];
+    return { state: k.state as NairaIdentityState, reasons };
+  }
+
+  /** A link to Busha's verification page for this person. It can act for them, so it goes only to their own page. */
+  async identityLink(wallet: string, chainId: number, proof: RampProof): Promise<string> {
+    const d = await this.call("/customers/kyc/link", { provider: "busha", wallet, chainId, proof }, RESOLVE_TIMEOUT_MS);
+    const url = identityPageUrl(d.url);
+    if (url) return url;
+    let site = "";
+    try {
+      site = new URL(String(d.url)).hostname;
+    } catch {}
+    throw Object.assign(new RampError("Textile's verification link failed Bitdrum's check. Nothing was sent.", "untrusted_link"), {
+      said: `Textile's verification link goes to ${site || "an unreadable address"}, which Bitdrum doesn't recognise as Busha's, so it wasn't opened. Please tell the Bitdrum team that name.`,
+    });
+  }
+
   /**
    * Books one payout. A lost answer is retried under the same intent key,
    * which returns the booking that exists instead of making a second one.
@@ -393,6 +441,10 @@ export class NairaPayouts implements NairaPayoutApi {
   private readonly log?: (msg: string) => void;
   /** A yes from Textile. A no is always asked again. */
   private senderOnFile = false;
+  /** A yes from Busha's ID check, dropped if a booking says otherwise. */
+  private identityClear = false;
+  /** Busha's reasons for its last no, for the human's page. */
+  private identityReasons: string[] = [];
 
   constructor(
     private readonly evm: EvmUsdt,
@@ -442,6 +494,28 @@ export class NairaPayouts implements NairaPayoutApi {
     return refused;
   }
 
+  async identityState(): Promise<NairaIdentityState | null> {
+    if (this.identityClear) return "verified";
+    const { chain } = this.place();
+    const kyc = await this.ramp.identity(this.evm.address, chain.chainId, await this.evm.takerControlProof(chain.chainId));
+    if (!kyc) this.senderOnFile = false;
+    this.identityClear = kyc?.state === "verified";
+    this.identityReasons = kyc?.reasons ?? [];
+    return kyc?.state ?? null;
+  }
+
+  async identityPage(): Promise<PageReply | string> {
+    const { chain } = this.place();
+    try {
+      const open = await this.ramp.identityLink(this.evm.address, chain.chainId, await this.evm.takerControlProof(chain.chainId));
+      return { open, notes: this.identityReasons };
+    } catch (err) {
+      if (!(err instanceof RampError)) throw err;
+      if (err.transient || err.code === "rate_limited") return "Textile is busy right now. Try again in a minute.";
+      return err.said || "Textile couldn't open Busha's verification page. Try again in a few minutes.";
+    }
+  }
+
   async quote(input: NairaPayoutInput): Promise<NairaPayoutQuote> {
     const { chain, venue, cngn, usdt } = this.place();
     if (!BANK_CODE.test(input.bankCode)) throw new UserError("That isn't a bank code. Call find_naira_bank to get one.");
@@ -466,6 +540,7 @@ export class NairaPayouts implements NairaPayoutApi {
     if (!(await this.senderRegistered())) {
       throw new UserError("Busha needs to know who is sending before the first payout from this wallet. Call naira_sender_details: the human fills in a short form on their Bitdrum page. Don't ask for these details in chat. Nothing was sent.");
     }
+    if ((await this.identityState()) !== "verified") throw new UserError(NEEDS_ID_CHECK);
 
     const bank = (await this.ramp.banks()).find((b) => b.code === input.bankCode);
     if (!bank) throw new UserError("Busha doesn't list that bank code. Call find_naira_bank to get one.");
@@ -510,8 +585,9 @@ export class NairaPayouts implements NairaPayoutApi {
       if (err instanceof RampError) {
         // Codes and references only: Textile's sentences can quote a person's details.
         this.log?.(`payout ${id}: Textile answered ${err.status ?? "nothing"} (${err.code.replace(/[^\w-]/g, "").slice(0, 40)})${err.requestId ? `, request ${err.requestId}` : ""}`);
-        // Busha no longer has the profile: the next quote asks Textile instead of trusting the remembered yes.
+        // Busha no longer has the profile or its clearance: the next quote asks Textile instead of trusting the remembered yes.
         if (err.code === "ramp_customer_required") this.senderOnFile = false;
+        if (err.code === "ramp_customer_required" || err.code === "kyc_required") this.identityClear = false;
         if (err.transient && err.requestId) throw new UserError(`${err.message} If it keeps happening, give Textile this reference: ${err.requestId}.`);
       }
       throw err;

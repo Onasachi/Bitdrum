@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { UserError, errorMessage } from "../errors.js";
 import { SENDER_FORM_MS, checkNairaSender, type NairaSender } from "../naira-sender.js";
-import { PasskeyBridge, type Prompt } from "../passkey/bridge.js";
+import { PasskeyBridge, type PageReply, type Prompt } from "../passkey/bridge.js";
 import { loadSeed } from "./seed.js";
 
 /**
@@ -83,6 +83,26 @@ export class PassphraseKeys {
       if (err instanceof UserError) throw err;
       if (err instanceof Error && err.name === "PasskeyUserCancelledError") throw new UserError("The human closed the form. Nothing was saved.");
       throw new UserError(`The details form didn't complete: ${errorMessage(err)}`);
+    }
+  }
+
+  /** Leads the human to Busha's ID check. Its link goes only to the page that gave the right passphrase. */
+  async openIdentityCheck(prompt: Prompt, page: () => Promise<PageReply | string>): Promise<void> {
+    const verifier = this.verifier;
+    if (!verifier) throw new UserError("The wallet is locked. Unlock it first.");
+    const review = async (raw: unknown) => {
+      const { passphrase } = (raw ?? {}) as { passphrase?: unknown };
+      if (typeof passphrase !== "string" || !crypto.timingSafeEqual(crypto.scryptSync(passphrase, verifier.salt, 32), verifier.hash)) {
+        throw new UserError("Wrong passphrase. Nothing was sent.");
+      }
+      return page();
+    };
+    try {
+      await this.bridge.call("identityCheck", [], prompt, { timeoutMs: SENDER_FORM_MS, review });
+    } catch (err) {
+      if (err instanceof UserError) throw err;
+      if (err instanceof Error && err.name === "PasskeyUserCancelledError") throw new UserError("The human closed the ID check prompt. Nothing was sent.");
+      throw new UserError(`The ID check prompt didn't complete: ${errorMessage(err)}`);
     }
   }
 

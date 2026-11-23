@@ -361,6 +361,44 @@ try {
   check(carrying.length === 2 && carrying.every((r) => r.url === `${senderWallet.keys.bridge.origin}/api/result` && r.method === "POST"), "the details left the page only in its two signed answers to Bitdrum");
   await senderWallet.keys.close();
 
+  // The way to Busha's ID check: the link reaches the page only in reply to the passkey, as a real link to tap.
+  const idWallet = await freshWallet();
+  pressing = true;
+  await page("Page.navigate", { url: idWallet.keys.bridge.url });
+  await idWallet.keys.unlock();
+  pressing = false;
+  await new Promise((r) => setTimeout(r, 300));
+  const KYC_LINK = "https://in.sumsub.com/websdk/p/e2e-session-token";
+  let linkAsks = 0;
+  const beforeIdCheck = cdp.events.length;
+  const idCheck = idWallet.keys.openIdentityCheck(
+    { title: "Verify your identity with Busha", detail: ["You'll need a government ID and a selfie."], action: "Continue with passkey", tone: "pay" },
+    async () => (++linkAsks === 1 ? "Textile is busy right now. Try again in a minute." : { open: KYC_LINK, notes: ["The photo was blurry."] }),
+  );
+  const onIdPrompt = `document.querySelector("#view h1")?.textContent === "Verify your identity with Busha"`;
+  await until(onIdPrompt, "the ID check prompt");
+  await page("Page.reload");
+  await until(onIdPrompt, "the ID check prompt after a reload");
+  check(idWallet.keys.bridge.busy, "reloading the page brings the ID check back");
+  check(!String(await evaluate(`document.documentElement.outerHTML`)).includes("e2e-session-token"), "the page has no link before the passkey");
+  await evaluate(`(() => { const c = navigator.credentials; c.get = () => { delete c.get; return Promise.reject(new DOMException("cancelled", "NotAllowedError")); }; })()`);
+  await tapButton("Continue with passkey");
+  await until(`(document.querySelector("#view .status.err")?.textContent ?? "").includes("cancelled")`, "the cancelled passkey message");
+  check(linkAsks === 0, "a cancelled passkey prompt asks Textile for nothing");
+  await tapButton("Continue with passkey");
+  await until(`(document.querySelector("#view .status.err")?.textContent ?? "").includes("busy")`, "Textile's busy message");
+  await tapButton("Continue with passkey");
+  await until(`!!document.querySelector("#view a.btn-primary")`, "the link to Busha's page");
+  await idCheck;
+  const shownLink = (await evaluate(`(() => { const a = document.querySelector("#view a.btn-primary"); return { href: a.href, rel: a.rel, target: a.target, text: document.querySelector("#view").innerText }; })()`)) as { href: string; rel: string; target: string; text: string };
+  check(shownLink.href === KYC_LINK && shownLink.target === "_blank" && /noopener/.test(shownLink.rel) && /noreferrer/.test(shownLink.rel), "the signed answer gets a real link that opens apart from this page");
+  check(shownLink.text.includes("in.sumsub.com") && shownLink.text.includes("The photo was blurry."), "the page names the site and Busha's last answer");
+  const idRequests = cdp.events.slice(beforeIdCheck).filter((e) => e.sessionId === sessionId && e.method === "Network.requestWillBeSent").map((e) => e.params.request);
+  check(!idRequests.some((r) => r.url.includes("sumsub")), "nothing goes to Busha's page until the human taps the link");
+  await new Promise((r) => setTimeout(r, 21_000)); // past one idle poll
+  check(!!(await evaluate(`!!document.querySelector("#view a.btn-primary")`)), "the link stays on screen instead of going back to Ready");
+  await idWallet.keys.close();
+
   const plain = await freshWallet();
   await openRecovery(plain.keys);
   const before = cdp.events.length;

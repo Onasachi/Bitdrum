@@ -1,4 +1,5 @@
 import type { NairaSender } from "../naira-sender.js";
+import type { PageReply } from "../passkey/bridge.js";
 /**
  * Wallet key material, from a passkey or the encrypted mnemonic. Same shape
  * as the Breez SDK's `Seed`, defined here so no backend's types leak into the
@@ -220,6 +221,9 @@ export interface NairaPayoutProgress {
   error?: string;
 }
 
+/** Where Busha's check of the sender's identity stands. */
+export type NairaIdentityState = "unverified" | "pending" | "verified" | "rejected" | "expired";
+
 /** cNGN to a Nigerian bank account, when enabled. */
 export interface NairaPayoutApi {
   banks(search?: string): Promise<NairaBank[]>;
@@ -227,6 +231,10 @@ export interface NairaPayoutApi {
   senderRegistered(): Promise<boolean>;
   /** Hands the sender to Textile and Busha. Returns what to tell the human if they weren't accepted. */
   registerSender(details: NairaSender): Promise<string | undefined>;
+  /** Where Busha's ID check stands. Null: Textile has no sender for this wallet. */
+  identityState(): Promise<NairaIdentityState | null>;
+  /** Busha's verification page, for the human's page only, or what to tell them if it can't be opened. */
+  identityPage(): Promise<PageReply | string>;
   quote(input: NairaPayoutInput): Promise<NairaPayoutQuote>;
   execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;
   settle(id: string, plan: NairaPayoutPlan, textileId: string | null): Promise<NairaPayoutProgress | undefined>;

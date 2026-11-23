@@ -719,6 +719,94 @@ describe("the sender form on the passkey page", () => {
     await locked.close();
   });
 
+  describe("the way to Busha's ID check", () => {
+    const LINK = { open: "https://in.sumsub.com/websdk/p/secret-session-token", notes: ["Busha's reason"] };
+    const IDENTITY = { title: "Verify your identity with Busha", detail: ["Bitdrum's words"], action: "Continue with passkey" };
+    let asked: number;
+    beforeEach(() => { asked = 0; });
+    const check = (answer: string | typeof LINK = LINK) => watched(wallet.openIdentityCheck(IDENTITY, async () => { asked++; return answer; }));
+    const proofFor = (job: Job, secret = "owner") => assertion(wallet.bridge, secret, unb64(job.args[0]), job.args[2] as string);
+    async function send(job: Job, value: unknown, page = "human") {
+      const url = new URL(wallet.bridge.url);
+      const res = await fetch(`${url.origin}/api/result`, {
+        method: "POST",
+        headers: { "x-bitdrum-token": url.searchParams.get("t")!, "x-bitdrum-page": page, "Content-Type": "application/json" },
+        body: JSON.stringify({ id: job.id, claim: job.claim, ok: true, value }),
+      });
+      return { status: res.status, text: await res.text() };
+    }
+
+    it("puts no link in the job, and gives it only to the page that signed", async () => {
+      const opening = check();
+      const job = await client(wallet.bridge).next();
+      expect(job.method).toBe("identityCheck");
+      expect(JSON.stringify(job)).not.toContain("secret-session-token");
+      expect(asked).toBe(0);
+      const out = await send(job, { proof: proofFor(job) });
+      expect(JSON.parse(out.text)).toEqual({ ok: true, ...LINK });
+      await opening;
+      expect(asked).toBe(1);
+    });
+
+    it("gives an agent holding the page link nothing", async () => {
+      const opening = check();
+      const job = await client(wallet.bridge, "agent").next();
+      const out = await send(job, {}, "agent");
+      expect(out.text).not.toContain("secret-session-token");
+      expect(JSON.parse(out.text).ok).toBe(false);
+      await expect(opening).rejects.toThrow(/malformed/);
+      expect(asked).toBe(0);
+    });
+
+    it("refuses another passkey", async () => {
+      const opening = check();
+      const job = await client(wallet.bridge).next();
+      const out = await send(job, { proof: proofFor(job, "stranger") });
+      expect(out.text).not.toContain("secret-session-token");
+      await expect(opening).rejects.toThrow(/didn't come from this wallet's passkey/);
+      expect(asked).toBe(0);
+    });
+
+    it("refuses a signature from an earlier prompt", async () => {
+      const first = check();
+      const old = await client(wallet.bridge).next();
+      const proof = proofFor(old);
+      await send(old, { proof });
+      await first;
+      const second = check();
+      const job = await client(wallet.bridge).next();
+      const out = await send(job, { proof });
+      expect(out.text).not.toContain("secret-session-token");
+      await expect(second).rejects.toThrow(/different challenge/);
+      expect(asked).toBe(1);
+    });
+
+    it("lets the human try again when Textile can't answer", async () => {
+      const opening = check("Textile is busy right now. Try again in a minute.");
+      const job = await client(wallet.bridge).next();
+      expect(JSON.parse((await send(job, { proof: proofFor(job) })).text)).toEqual({ ok: false, retry: true, message: "Textile is busy right now. Try again in a minute." });
+      await wallet.bridge.stop();
+      await expect(opening).rejects.toThrow();
+    });
+
+    it("hands the prompt to the next page when its page goes away", async () => {
+      const opening = check();
+      const first = client(wallet.bridge, "before-reload");
+      const job = await first.next();
+      expect(await first.post({ id: job.id, claim: job.claim, release: true })).toBe(200);
+      const again = await client(wallet.bridge, "after-reload").next();
+      expect(again.id).toBe(job.id);
+      expect(JSON.parse((await send(again, { proof: proofFor(again) }, "after-reload")).text).open).toBe(LINK.open);
+      await opening;
+    });
+
+    it("needs an unlocked wallet", async () => {
+      const locked = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+      await expect(locked.openIdentityCheck(IDENTITY, async () => LINK)).rejects.toThrow(/locked/);
+      await locked.close();
+    });
+  });
+
   describe("on a passphrase wallet", () => {
     const PHRASE = "correct horse battery staple";
     let phraseDir: string;
@@ -756,6 +844,23 @@ describe("the sender form on the passkey page", () => {
       expect((await post(job, { details: PERSON, passphrase: PHRASE })).ok).toBe(true);
       await form;
       expect(accepted).toEqual([PERSON]);
+    });
+
+    it("gives the ID check's link only for the right passphrase", async () => {
+      const link = { open: "https://in.sumsub.com/websdk/p/secret-session-token", notes: [] };
+      const prompt = { title: "Verify your identity with Busha", action: "Continue" };
+      const opening = watched(keys.openIdentityCheck(prompt, async () => link));
+      const job = await client(keys.bridge).next();
+      expect(job.method).toBe("identityCheck");
+      expect(await post(job, { passphrase: PHRASE })).toEqual({ ok: true, ...link });
+      await opening;
+
+      const guessing = watched(keys.openIdentityCheck(prompt, async () => link));
+      const next = await client(keys.bridge).next();
+      const out = await post(next, { passphrase: "a guess" });
+      expect(out.ok).toBe(false);
+      expect(JSON.stringify(out)).not.toContain("secret-session-token");
+      await expect(guessing).rejects.toThrow(/Wrong passphrase/);
     });
 
     it("ends the form on a wrong passphrase, so its link can't be used to keep guessing", async () => {
