@@ -16,9 +16,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { loadConfig } from "../src/config.ts";
 import { PasskeyBridge } from "../src/passkey/bridge.ts";
 import { PasskeyKeys } from "../src/passkey/index.ts";
 import type { NairaSender } from "../src/naira-sender.ts";
+import { createRuntime } from "../src/runtime.ts";
 import { PassphraseKeys } from "../src/wallet/passphrase.ts";
 import { createSeed } from "../src/wallet/seed.ts";
 
@@ -361,25 +363,36 @@ try {
   check(carrying.length === 2 && carrying.every((r) => r.url === `${senderWallet.keys.bridge.origin}/api/result` && r.method === "POST"), "the details left the page only in its two signed answers to Bitdrum");
   await senderWallet.keys.close();
 
-  // The way to Busha's ID check: the link reaches the page only in reply to the passkey, as a real link to tap.
+  // The way to Busha's ID check, through the real server's wiring: the link reaches the page only in reply to the passkey, as a real link to tap.
   const idWallet = await freshWallet();
-  pressing = true;
-  await page("Page.navigate", { url: idWallet.keys.bridge.url });
-  await idWallet.keys.unlock();
-  pressing = false;
-  await new Promise((r) => setTimeout(r, 300));
+  await idWallet.keys.close();
+  const idHome = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-e2e-identity-"));
+  dirs.push(idHome);
+  fs.mkdirSync(path.join(idHome, "regtest"), { recursive: true });
+  fs.copyFileSync(idWallet.file, path.join(idHome, "regtest", "passkey.json"));
+  const idRuntime = await createRuntime(loadConfig({ BITDRUM_HOME: idHome, BITDRUM_NETWORK: "regtest", BITDRUM_DESKTOP_NOTIFY: "0" }), { openBrowser: false });
   const KYC_LINK = "https://in.sumsub.com/websdk/p/e2e-session-token";
   let linkAsks = 0;
+  // Only the wallet is a stand-in: the tool's service, the runtime's wiring, the page and the passkey are real.
+  idRuntime.session.get = (async () => ({
+    nairaPayouts: {
+      senderRegistered: async () => true,
+      identityState: async () => "unverified",
+      identityPage: async () => (++linkAsks === 1 ? "Textile is busy right now. Try again in a minute." : { open: KYC_LINK, notes: ["The photo was blurry."] }),
+    },
+  })) as never;
+  pressing = true;
+  await page("Page.navigate", { url: idRuntime.passkeys!.bridge.url });
+  await idRuntime.passkeys!.unlock();
+  pressing = false;
+  await new Promise((r) => setTimeout(r, 300));
   const beforeIdCheck = cdp.events.length;
-  const idCheck = idWallet.keys.openIdentityCheck(
-    { title: "Verify your identity with Busha", detail: ["You'll need a government ID and a selfie."], action: "Continue with passkey", tone: "pay" },
-    async () => (++linkAsks === 1 ? "Textile is busy right now. Try again in a minute." : { open: KYC_LINK, notes: ["The photo was blurry."] }),
-  );
+  const idCheck = idRuntime.service.nairaVerifyIdentity();
   const onIdPrompt = `document.querySelector("#view h1")?.textContent === "Verify your identity with Busha"`;
   await until(onIdPrompt, "the ID check prompt");
   await page("Page.reload");
   await until(onIdPrompt, "the ID check prompt after a reload");
-  check(idWallet.keys.bridge.busy, "reloading the page brings the ID check back");
+  check(idRuntime.passkeys!.bridge.busy, "reloading the page brings the ID check back");
   check(!String(await evaluate(`document.documentElement.outerHTML`)).includes("e2e-session-token"), "the page has no link before the passkey");
   await evaluate(`(() => { const c = navigator.credentials; c.get = () => { delete c.get; return Promise.reject(new DOMException("cancelled", "NotAllowedError")); }; })()`);
   await tapButton("Continue with passkey");
@@ -389,7 +402,8 @@ try {
   await until(`(document.querySelector("#view .status.err")?.textContent ?? "").includes("busy")`, "Textile's busy message");
   await tapButton("Continue with passkey");
   await until(`!!document.querySelector("#view a.btn-primary")`, "the link to Busha's page");
-  await idCheck;
+  const idAnswer = (await idCheck) as { status?: string };
+  check(idAnswer.status === "opened" && !JSON.stringify(idAnswer).includes("e2e-session-token"), "the agent learns the prompt was answered and never sees the link");
   const shownLink = (await evaluate(`(() => { const a = document.querySelector("#view a.btn-primary"); return { href: a.href, rel: a.rel, target: a.target, text: document.querySelector("#view").innerText }; })()`)) as { href: string; rel: string; target: string; text: string };
   check(shownLink.href === KYC_LINK && shownLink.target === "_blank" && /noopener/.test(shownLink.rel) && /noreferrer/.test(shownLink.rel), "the signed answer gets a real link that opens apart from this page");
   check(shownLink.text.includes("in.sumsub.com") && shownLink.text.includes("The photo was blurry."), "the page names the site and Busha's last answer");
@@ -397,7 +411,7 @@ try {
   check(!idRequests.some((r) => r.url.includes("sumsub")), "nothing goes to Busha's page until the human taps the link");
   await new Promise((r) => setTimeout(r, 21_000)); // past one idle poll
   check(!!(await evaluate(`!!document.querySelector("#view a.btn-primary")`)), "the link stays on screen instead of going back to Ready");
-  await idWallet.keys.close();
+  await idRuntime.close();
 
   const plain = await freshWallet();
   await openRecovery(plain.keys);

@@ -6,7 +6,7 @@ import type { AppConfig } from "./config.js";
 import { Store } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import { PasskeyKeys } from "./passkey/index.js";
-import { PaymentService } from "./payments.js";
+import { PaymentService, type PasskeyApprover } from "./payments.js";
 import { createWallet, needsKeys, passkeyDerivation } from "./wallet/index.js";
 import { PassphraseKeys } from "./wallet/passphrase.js";
 import { hasSeed } from "./wallet/seed.js";
@@ -14,6 +14,9 @@ import type { WalletProvider, WalletSeed } from "./wallet/types.js";
 
 /** How long a tool call waits for the wallet to unlock before telling the agent to retry. */
 const UNLOCK_WAIT_MS = 45_000;
+
+/** Every prompt the Bitdrum page offers. They're optional for test doubles, but a real wallet missing one would fail only in production. */
+type PagePrompts = Required<Omit<PasskeyApprover, "kind" | "url">> & Pick<PasskeyApprover, "kind" | "url">;
 
 export const log = (msg: string): void => {
   process.stderr.write(`[bitdrum] ${msg}\n`);
@@ -241,7 +244,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     codes: new ApprovalCodes(config.approvalTtlSecs),
     channels,
     passkey: passkeys
-      ? {
+      ? ({
           approve: async (prompt) => {
             await session.get();
             await passkeys.approve(prompt);
@@ -250,12 +253,21 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
             await session.get();
             await passkeys.collectSender(prompt, accept);
           },
+          openIdentityCheck: async (prompt, page) => {
+            await session.get();
+            await passkeys.openIdentityCheck(prompt, page);
+          },
           get url() {
             return remote ? passkeys.bridge.url : undefined;
           },
-        }
+        } satisfies PagePrompts)
       : passphrases
-        ? { kind: "passphrase", approve: (prompt) => passphrases.approve(prompt), collectSender: (prompt, accept) => passphrases.collectSender(prompt, accept) }
+        ? ({
+            kind: "passphrase",
+            approve: (prompt) => passphrases.approve(prompt),
+            collectSender: (prompt, accept) => passphrases.collectSender(prompt, accept),
+            openIdentityCheck: (prompt, page) => passphrases.openIdentityCheck(prompt, page),
+          } satisfies PagePrompts)
         : undefined,
     log,
     runOperation: (work) => activity.run(work),

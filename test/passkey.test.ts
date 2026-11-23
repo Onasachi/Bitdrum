@@ -805,6 +805,30 @@ describe("the sender form on the passkey page", () => {
       await expect(locked.openIdentityCheck(IDENTITY, async () => LINK)).rejects.toThrow(/locked/);
       await locked.close();
     });
+
+    it("reaches the page through the real server's wiring", async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-identity-"));
+      fs.mkdirSync(path.join(home, "regtest"), { recursive: true });
+      fs.copyFileSync(path.join(dir, "passkey.json"), path.join(home, "regtest", "passkey.json"));
+      const rt = await createRuntime(loadConfig({ BITDRUM_HOME: home, BITDRUM_NETWORK: "regtest", BITDRUM_DESKTOP_NOTIFY: "0" }), { openBrowser: false });
+      try {
+        rt.session.get = (async () => ({ nairaPayouts: { senderRegistered: async () => true, identityState: async () => "unverified", identityPage: async () => LINK } })) as never;
+        const bridge = rt.passkeys!.bridge;
+        const unlocking = rt.passkeys!.unlock();
+        await answer(bridge, "owner");
+        await answer(bridge, "owner");
+        await unlocking;
+        const opening = rt.service.nairaVerifyIdentity();
+        const page = client(bridge);
+        const job = await page.next();
+        expect(job.method).toBe("identityCheck");
+        expect(await page.post({ id: job.id, claim: job.claim, ok: true, value: { proof: assertion(bridge, "owner", unb64(job.args[0]), job.args[2] as string) } })).toBe(200);
+        expect(await opening).toMatchObject({ verified: false, status: "opened" });
+      } finally {
+        await rt.close();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("on a passphrase wallet", () => {
@@ -861,6 +885,30 @@ describe("the sender form on the passkey page", () => {
       expect(out.ok).toBe(false);
       expect(JSON.stringify(out)).not.toContain("secret-session-token");
       await expect(guessing).rejects.toThrow(/Wrong passphrase/);
+    });
+
+    it("reaches the page through the real server's wiring", async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-identity-phrase-"));
+      const config = loadConfig({ BITDRUM_HOME: home, BITDRUM_KEYS: "mnemonic", BITDRUM_NETWORK: "regtest", BITDRUM_DESKTOP_NOTIFY: "0" });
+      createSeed(config.dataDir, PHRASE);
+      const rt = await createRuntime(config, { openBrowser: false });
+      try {
+        const link = { open: "https://in.sumsub.com/websdk/p/secret-session-token", notes: [] };
+        rt.session.get = (async () => ({ nairaPayouts: { senderRegistered: async () => true, identityState: async () => "unverified", identityPage: async () => link } })) as never;
+        const page = client(rt.passphrases!.bridge);
+        const unlocking = rt.passphrases!.unlock();
+        const first = await page.next();
+        await page.post({ id: first.id, claim: first.claim, ok: true, value: PHRASE });
+        await unlocking;
+        const opening = rt.service.nairaVerifyIdentity();
+        const job = await page.next();
+        expect(job.method).toBe("identityCheck");
+        expect(await page.post({ id: job.id, claim: job.claim, ok: true, value: { passphrase: PHRASE } })).toBe(200);
+        expect(await opening).toMatchObject({ verified: false, status: "opened" });
+      } finally {
+        await rt.close();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
     });
 
     it("ends the form on a wrong passphrase, so its link can't be used to keep guessing", async () => {
