@@ -6,7 +6,7 @@ import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson, type MarketPrices } from "./market.js";
 import { SWAP_VENUES, swapToken, type SwapToken, type SwapVenue } from "./swap-pairs.js";
-import type { NairaBank, NairaFeePolicy, NairaIdentityState, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient } from "./types.js";
+import type { NairaBank, NairaFeePolicy, NairaIdentityState, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient, NairaRoutePrice } from "./types.js";
 
 /**
  * cNGN to a Nigerian bank account, through Textile's ramp and Busha.
@@ -401,6 +401,43 @@ export function checkBooking(t: RampTransfer, c: BookingCheck): string {
   return to;
 }
 
+const BUSHA_QUOTES = "https://api.busha.io/v1/quotes/unauthenticated";
+/** That public endpoint is rate limited, and its cNGN rate is fixed. */
+const BUSHA_RATE_TTL_MS = 60_000;
+/** Busha's fixed Naira bank transfer fee, from its API docs. With its rate it matched a real payout to the kobo in November 2026. */
+const BUSHA_TRANSFER_FEE_KOBO = 10_750n;
+let bushaRateCache: { at: number; rate: string } | undefined;
+
+/** Naira per cNGN, from Busha's public quote. It needs no key, carries no personal data and books nothing. */
+export async function bushaSellRate(doFetch: typeof fetch = (...args) => fetch(...args)): Promise<string> {
+  if (bushaRateCache && Date.now() - bushaRateCache.at < BUSHA_RATE_TTL_MS) return bushaRateCache.rate;
+  const unavailable = () => new UserError("Busha's price isn't available right now.");
+  let json: unknown;
+  try {
+    const res = await doFetch(BUSHA_QUOTES, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ source_currency: "CNGN", target_currency: "NGN", source_amount: "1000" }),
+      redirect: "error",
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!res.ok) throw unavailable();
+    json = await cappedJson(res, MAX_BODY);
+  } catch {
+    throw unavailable();
+  }
+  const rate = (json as { data?: { rate?: { rate?: unknown } } } | null | undefined)?.data?.rate?.rate;
+  if (typeof rate !== "string" || !/^\d(\.\d{1,8})?$/.test(rate) || Number(rate) < 0.9 || Number(rate) > 1.1) throw unavailable();
+  bushaRateCache = { at: Date.now(), rate };
+  return rate;
+}
+
+/** What Busha pays a bank for this much cNGN: its rate, cut to the kobo, less its transfer fee. */
+export function bushaBankKobo(cngnUnits: bigint, rate: string): bigint {
+  const gross = (cngnUnits * decimalUnits(rate, 8)) / 10n ** 12n;
+  return gross > BUSHA_TRANSFER_FEE_KOBO ? gross - BUSHA_TRANSFER_FEE_KOBO : 0n;
+}
+
 /** Bitdrum's fee on a payout worth this many kobo: the percentage, rounded down, held between the minimum and the cap. */
 export function nairaFeeKobo(fee: NairaFeePolicy, payoutKobo: bigint): bigint {
   const share = (payoutKobo * BigInt(fee.bps)) / 10_000n;
@@ -473,6 +510,7 @@ export class NairaPayouts implements NairaPayoutApi {
   private readonly depositWaitMs: number;
   private readonly log?: (msg: string) => void;
   private readonly bitdrumFee?: NairaFeePolicy;
+  private readonly bushaRate: () => Promise<string>;
   /** A yes from Textile. A no is always asked again. */
   private senderOnFile = false;
   /** A yes from Busha's ID check, dropped if a booking says otherwise. */
@@ -484,12 +522,13 @@ export class NairaPayouts implements NairaPayoutApi {
     private readonly evm: EvmUsdt,
     private readonly ramp: RampClient,
     private readonly market: Pick<MarketPrices, "rate">,
-    opts: { pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; fee?: NairaFeePolicy } = {},
+    opts: { pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; fee?: NairaFeePolicy; bushaRate?: () => Promise<string> } = {},
   ) {
     this.pollMs = opts.pollMs ?? 1_500;
     this.depositWaitMs = opts.depositWaitMs ?? DEPOSIT_WAIT_MS;
     this.log = opts.log;
     this.bitdrumFee = opts.fee;
+    this.bushaRate = opts.bushaRate ?? (() => bushaSellRate());
   }
 
   private place(): { chain: EvmChain; venue: SwapVenue; cngn: SwapToken; usdt: SwapToken } {
@@ -523,6 +562,24 @@ export class NairaPayouts implements NairaPayoutApi {
     }
     this.senderOnFile = refused === undefined;
     return refused;
+  }
+
+  async priceFromCngn(cngnUnits: bigint): Promise<NairaRoutePrice> {
+    const { chain } = this.place();
+    const [rate, limits] = await Promise.all([this.bushaRate(), this.ramp.limits(chain.chainId)]);
+    const charge = this.bitdrumFee && getAddress(this.bitdrumFee.address) !== getAddress(this.evm.address) ? this.bitdrumFee : undefined;
+    const sendUnits = mostWithFee(cngnUnits, 10_000n, (u) => (charge ? feeInCngn(charge, u) : 0n));
+    if (sendUnits < limits.min) throw new UserError(`After fees this is below Busha's smallest payout of ${amountText(limits.min)} cNGN.`);
+    const bankKobo = bushaBankKobo(sendUnits, rate);
+    if (bankKobo <= 0n) throw new UserError("Busha's transfer fee would take all of this payout.");
+    const spread = Math.round((1 - Number(rate)) * 10_000) / 100;
+    return {
+      sendUnits,
+      sendAmount: Number(sendUnits) / 1e6,
+      bankKobo,
+      providerFee: `${naira(BUSHA_TRANSFER_FEE_KOBO)} transfer fee${spread > 0 ? ` and ${spread}% on the rate` : ""}`,
+      bitdrumKobo: charge ? nairaFeeKobo(charge, sendUnits / 10_000n) : 0n,
+    };
   }
 
   async identityState(): Promise<NairaIdentityState | null> {

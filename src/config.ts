@@ -217,7 +217,7 @@ function paycrestConfig(env: NodeJS.ProcessEnv, nairaOn: boolean, chains: readon
   if (!raw) return undefined;
   const apiKey = env.PAYCREST_API_KEY?.trim();
   if (!apiKey) throw new Error("BITDRUM_PAYCREST needs PAYCREST_API_KEY.");
-  if (!nairaOn) throw new Error("BITDRUM_PAYCREST needs BITDRUM_NAIRA_PAYOUTS=on, because Busha's ID check is how Bitdrum verifies each sender.");
+  if (!nairaOn) throw new Error("BITDRUM_PAYCREST needs BITDRUM_NAIRA_PAYOUTS=on.");
   if (!chains.includes("celo") && !chains.includes("bsc")) throw new Error("BITDRUM_PAYCREST needs celo or bsc in BITDRUM_EVM_CHAINS.");
   let wallets: "all" | string[] = "all";
   if (raw.toLowerCase() !== "on") {

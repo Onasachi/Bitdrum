@@ -23,6 +23,7 @@ import { EVM_CHAINS } from "../src/wallet/evm-chains.js";
 import { EvmUsdt, RpcError, wdkSigner, type EvmReceipt, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
 import { FakeWallet } from "../src/wallet/fake.js";
 import { createWallet } from "../src/wallet/index.js";
+import { bushaBankKobo } from "../src/wallet/ramp.js";
 import { PaycrestClient, PaycrestPayouts, checkOrder, orderProgress, parseReference, verifyPaycrestSignature, type PaycrestOrder } from "../src/wallet/paycrest.js";
 import { WithEvmUsdt } from "../src/wallet/with-evm.js";
 import type { NairaFeePolicy } from "../src/wallet/types.js";
@@ -156,9 +157,10 @@ interface SetupOptions extends ApiOptions {
   decline?: boolean;
   wallets?: "all" | string[];
   fee?: NairaFeePolicy;
-  identity?: string | null;
-  noSender?: boolean;
   owner?: string;
+  /** Stand-ins for the Busha route, for comparing the two. */
+  busha?: Record<string, unknown>;
+  swaps?: Record<string, unknown>;
 }
 
 async function setup(o: SetupOptions = {}) {
@@ -171,18 +173,14 @@ async function setup(o: SetupOptions = {}) {
   const dir = tempDir();
   const evm = new EvmUsdt({ signer, chains: [EVM_CHAINS.bsc!, EVM_CHAINS.celo!], rpc: () => chain, dataDir: dir });
   const api = fakeApi(o);
-  const identity = {
-    senderRegistered: async () => !o.noSender,
-    identityState: async () => (o.identity === undefined ? "verified" : o.identity) as "verified",
-  };
-  const payouts = new PaycrestPayouts(evm, new PaycrestClient(API_KEY, api.fetchImpl), identity, {
+  const payouts = new PaycrestPayouts(evm, new PaycrestClient(API_KEY, api.fetchImpl), {
     wallets: o.wallets ?? "all",
     pollMs: 1,
     depositWaitMs: 5,
     ...(o.fee ? { fee: o.fee } : {}),
     ...(o.owner ? { owner: o.owner } : {}),
   });
-  const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000 }), evm, async () => ({}), undefined, undefined, payouts);
+  const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000 }), evm, async () => ({}), o.swaps as never, o.busha as never, payouts);
   const store = new Store(path.join(dir, "payout.db"));
   const prompts: Prompt[] = [];
   const svc = new PaymentService({
@@ -227,28 +225,13 @@ describe("quoting USDT to a bank", () => {
     expect((await mine.svc.quoteUsdtNairaPayout(req(mine))).status).toBe("quoted");
   });
 
-  for (const identity of ["unverified", "pending", "rejected", "expired", null]) {
-    it(`won't quote or look up a name while the ID check is ${identity}`, async () => {
-      const s = await setup({ identity });
-      await expect(s.svc.quoteUsdtNairaPayout(req(s))).rejects.toThrow(/naira_verify_identity/);
-      expect(s.api.lookups()).toHaveLength(0);
-    });
-  }
-
-  it("lets the operator's listed wallets skip the ID check, and nobody else", async () => {
-    const listed = await setup({ wallets: [ME], identity: "unverified", noSender: true });
-    expect((await listed.svc.quoteUsdtNairaPayout(req(listed))).status).toBe("quoted");
-    expect((await listed.svc.nairaPayout(((await listed.svc.quoteUsdtNairaPayout(req(listed))) as View).payout_id) as unknown as View).status).toBe("processing");
-    const everyone = await setup({ wallets: "all", identity: "unverified" });
-    await expect(everyone.svc.quoteUsdtNairaPayout(req(everyone))).rejects.toThrow(/naira_verify_identity/);
-    const unlisted = await setup({ wallets: [FEE_WALLET], identity: "verified" });
-    await expect(unlisted.svc.quoteUsdtNairaPayout(req(unlisted))).rejects.toThrow(/aren't available on this wallet/);
-  });
-
-  it("sends a new user to the details form first", async () => {
-    const s = await setup({ noSender: true });
-    await expect(s.svc.quoteUsdtNairaPayout(req(s))).rejects.toThrow(/naira_sender_details/);
-    expect(s.api.lookups()).toHaveLength(0);
+  it("asks for no ID check", async () => {
+    for (const wallets of ["all", [ME]] as const) {
+      const s = await setup({ wallets: wallets === "all" ? "all" : [...wallets] });
+      const { out } = await start(s);
+      expect(out.status).toBe("processing");
+      expect(s.chain.sent).toHaveLength(1);
+    }
   });
 
   it("checks the wallet before it looks up anyone's name", async () => {
@@ -504,6 +487,121 @@ describe("running a USDT payout", () => {
   });
 });
 
+describe("comparing the two routes", () => {
+  const SWAP_RATE = 1446.17;
+  const swaps = { previewBuy: async ({ amount }: { amount: number }) => BigInt(Math.round(amount * SWAP_RATE * 1e6)) };
+  const busha = (o: { sender?: boolean; identity?: string; fail?: boolean } = {}) => ({
+    priceFromCngn: async (units: bigint) => {
+      if (o.fail) throw new UserError("Busha's price isn't available right now.");
+      return { sendUnits: units, sendAmount: Number(units) / 1e6, bankKobo: bushaBankKobo(units, "0.9995"), providerFee: "₦107.50 transfer fee and 0.05% on the rate", bitdrumKobo: 0n };
+    },
+    senderRegistered: async () => o.sender ?? true,
+    identityState: async () => o.identity ?? "verified",
+  });
+  const compare = async (s: S, amount: number) => (await s.svc.compareNairaRoutes({ amount, chain: s.id, bank: "GTBank", accountNumber: ACCOUNT })) as unknown as { options: View[]; you_spend: string; account_ending: string; next: string };
+
+  it("shows Busha with its ID check, then Paycrest, each with its rate and fees", async () => {
+    const s = await setup({ busha: busha(), swaps, fee: { bps: 25, minKobo: 1_000, maxKobo: 50_000, address: FEE_WALLET } });
+    const out = await compare(s, 10);
+    expect(out.you_spend).toBe("10 USDT on BNB Smart Chain");
+    expect(out.account_ending).toBe("6789");
+    expect(out.options.map((o) => o.route)).toEqual(["Busha", "Paycrest"]);
+    expect(out.options[0]).toMatchObject({ id_check: "done", available: true, ready: false, steps: "Two approvals: a swap, then the payout.", provider_fee: "₦107.50 transfer fee and 0.05% on the rate" });
+    expect(out.options[0]!.how).toMatch(/quote_swap.*quote_naira_payout.*min_naira/);
+    expect(out.options[1]).toMatchObject({ id_check: "not required", available: true, ready: true, steps: "One approval.", provider_fee: "0.04 USDT", bitdrum_fee: "₦35.67", you_convert: "9.93 USDT", bank: "Guaranty Trust Bank" });
+    for (const o of out.options) {
+      expect(o.bank_gets_about).toMatch(/^₦/);
+      expect(o.naira_per_usdt_after_all_fees).toMatch(/^₦/);
+    }
+    expect(JSON.stringify(out)).not.toContain(HOLDER);
+    expect(JSON.stringify(out)).not.toContain(ACCOUNT);
+  });
+
+  it("moves nothing and books nothing", async () => {
+    const s = await setup({ busha: busha(), swaps });
+    await compare(s, 10);
+    expect(s.api.created()).toHaveLength(0);
+    expect(s.chain.sent).toHaveLength(0);
+  });
+
+  it("runs the Paycrest option the human picks", async () => {
+    const s = await setup({ busha: busha(), swaps });
+    const out = await compare(s, 10);
+    const paycrest = out.options.find((o) => o.route === "Paycrest")!;
+    const paid = (await s.svc.nairaPayout(paycrest.payout_id)) as unknown as View;
+    expect(paid.status).toBe("processing");
+    expect(ERC20.decodeFunctionData("transfer", s.chain.sent[0]!.data)[1]).toBe(parseUnits("10", 18));
+  });
+
+  it("spends the same USDT on both routes, fees included", async () => {
+    const s = await setup({ busha: busha(), swaps });
+    const out = await compare(s, 10);
+    expect(out.options[1]!.you_convert).toBe("9.96 USDT");
+    expect(out.options[1]!.bank_gets_about).toBe("₦14,313.01");
+    expect(out.options[0]!.bank_gets_about).toBe("₦14,346.96");
+  });
+
+  it("marks whichever route pays more, which depends on the size", async () => {
+    const small = await setup({ busha: busha(), swaps, held: "1000" });
+    expect((await compare(small, 1)).options.filter((o) => o.pays_most).map((o) => o.route)).toEqual(["Paycrest"]);
+    const large = await setup({ busha: busha(), swaps, held: "1000" });
+    expect((await compare(large, 100)).options.filter((o) => o.pays_most).map((o) => o.route)).toEqual(["Busha"]);
+  });
+
+  it("shows Busha's price but says it can't run from Celo", async () => {
+    const s = await setup({ chain: "celo", busha: busha(), swaps });
+    const out = await compare(s, 10);
+    expect(out.options[0]).toMatchObject({ route: "Busha", ready: false, available: true });
+    expect(out.options[0]!.needs).toMatch(/runs from BNB Smart Chain/);
+    expect(out.options[0]!.bank_gets_about).toMatch(/^₦/);
+    expect(out.options[1]).toMatchObject({ route: "Paycrest", ready: true, provider_fee: "0.02 USDT" });
+  });
+
+  it("says what Busha still needs from a new user", async () => {
+    const noSender = await setup({ busha: busha({ sender: false }), swaps });
+    expect((await compare(noSender, 10)).options[0]).toMatchObject({ id_check: "required once", needs: expect.stringMatching(/naira_sender_details/) });
+    const noId = await setup({ busha: busha({ identity: "unverified" }), swaps });
+    expect((await compare(noId, 10)).options[0]).toMatchObject({ id_check: "required once", needs: expect.stringMatching(/naira_verify_identity/) });
+  });
+
+  it("still offers the other route when one can't price", async () => {
+    const s = await setup({ busha: busha({ fail: true }), swaps });
+    const out = await compare(s, 10);
+    expect(out.options[0]).toMatchObject({ route: "Busha", available: false, needs: "Busha's price isn't available right now." });
+    expect(out.options[0]!.bank_gets_about).toBeUndefined();
+    expect(out.options[1]).toMatchObject({ route: "Paycrest", ready: true });
+    expect(out.options[1]!.pays_most).toBeUndefined();
+  });
+
+  it("still shows Paycrest's price when the wallet can't run it yet", async () => {
+    const s = await setup({ busha: busha(), swaps, held: "1" });
+    const out = await compare(s, 10);
+    expect(out.options[1]).toMatchObject({ route: "Paycrest", available: true, ready: false, needs: expect.stringMatching(/Not enough USDT/) });
+    expect(out.options[1]!.bank_gets_about).toMatch(/^₦/);
+  });
+
+  it("works with only Paycrest on", async () => {
+    const s = await setup();
+    const out = await compare(s, 10);
+    expect(out.options[0]).toMatchObject({ route: "Busha", available: false });
+    expect(out.options[1]).toMatchObject({ route: "Paycrest", ready: true });
+  });
+
+  it("asks for a clearer bank name rather than guessing", async () => {
+    const s = await setup({ busha: busha(), swaps });
+    const out = (await s.svc.compareNairaRoutes({ amount: 10, chain: "bsc", bank: "a", accountNumber: ACCOUNT })) as unknown as { options: View[] };
+    expect(out.options[1]).toMatchObject({ route: "Paycrest", ready: false, needs: expect.stringMatching(/Several banks match/) });
+    expect(s.api.lookups()).toHaveLength(0);
+  });
+
+  it("is refused for a wallet Paycrest isn't on for, while Busha still shows", async () => {
+    const s = await setup({ wallets: [FEE_WALLET], busha: busha(), swaps });
+    const out = await compare(s, 10);
+    expect(out.options[1]).toMatchObject({ route: "Paycrest", available: false, needs: expect.stringMatching(/aren't available on this wallet/) });
+    expect(out.options[0]).toMatchObject({ route: "Busha", available: true });
+  });
+});
+
 describe("Paycrest's order rules", () => {
   const order = (over: Partial<PaycrestOrder> = {}): PaycrestOrder => ({
     id: ORDER_ID, status: "initiated", reference: null, amount: "1", rate: "1437.05", senderFee: "0", transactionFee: "0.02", amountPaid: "0", amountReturned: "0",
@@ -700,7 +798,7 @@ describe("Paycrest's settings", () => {
   it("refuse what can't work at startup", () => {
     expect(() => loadConfig({ ...base, BITDRUM_PAYCREST: "on" })).toThrow(/PAYCREST_API_KEY/);
     expect(() => loadConfig({ ...on, BITDRUM_PAYCREST: "yes" })).toThrow(/comma list/);
-    expect(() => loadConfig({ ...on, BITDRUM_NAIRA_PAYOUTS: "" })).toThrow(/ID check/);
+    expect(() => loadConfig({ ...on, BITDRUM_NAIRA_PAYOUTS: "" })).toThrow(/BITDRUM_NAIRA_PAYOUTS/);
     expect(() => loadConfig({ ...on, BITDRUM_EVM_CHAINS: "arbitrum" })).toThrow(/celo or bsc/);
   });
 
@@ -731,7 +829,7 @@ describe("Paycrest's settings", () => {
       const client = new Client({ name: "test", version: "1" });
       await Promise.all([createServer(rt).connect(a), client.connect(b)]);
       const names = (await client.listTools()).tools.map((t) => t.name);
-      for (const n of ["find_usdt_naira_bank", "quote_usdt_naira_payout"]) expect(names.includes(n)).toBe(shown);
+      for (const n of ["find_usdt_naira_bank", "compare_naira_routes", "quote_usdt_naira_payout"]) expect(names.includes(n)).toBe(shown);
       expect(names).toContain("naira_payout");
       await client.close();
       await rt.close();

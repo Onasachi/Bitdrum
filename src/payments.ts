@@ -10,7 +10,7 @@ import { fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
-import type { Balance, FeeChoice, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { Balance, FeeChoice, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaRoutePrice, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -836,6 +836,103 @@ export class PaymentService {
       if (!wallet.usdtNairaPayouts) throw new UserError("USDT payouts to Nigerian banks aren't enabled on this wallet.");
       return this.recordNairaQuote(wallet, await wallet.usdtNairaPayouts.quote(input));
     });
+  }
+
+  /**
+   * What each route would pay for the same USDT leaving the wallet, so the
+   * human can choose. Nothing is booked. A route that can't run yet still
+   * shows its price, with what it needs.
+   */
+  async compareNairaRoutes(input: NairaCompareInput) {
+    return this.operation(async () => {
+      const wallet = await this.deps.wallet();
+      const options = await Promise.all([this.bushaOption(wallet, input), this.paycrestOption(wallet, input)]);
+      const priced = options.filter((o) => o.bankKobo !== undefined);
+      const top = priced.reduce<bigint>((most, o) => (o.bankKobo! > most ? o.bankKobo! : most), 0n);
+      const view = options.map(({ bankKobo, ...o }) => ({
+        ...o,
+        ...(bankKobo === undefined
+          ? {}
+          : {
+              bank_gets_about: fmtNaira(bankKobo.toString()),
+              naira_per_usdt_after_all_fees: fmtNaira(((bankKobo * 100n) / BigInt(Math.round(input.amount * 100))).toString()),
+              ...(priced.length > 1 && bankKobo === top ? { pays_most: true } : {}),
+            }),
+      }));
+      return {
+        you_spend: `${input.amount} USDT on ${chainName(input.chain)}`,
+        account_ending: input.accountNumber.slice(-4),
+        options: view,
+        next: "Show the human every option with its rate and fees, and let them choose. Don't choose for them. For a ready option, call naira_payout with its payout_id. Otherwise follow its `how`, or tell them what it `needs`. Amounts are estimates until the human approves one.",
+      };
+    });
+  }
+
+  private async paycrestOption(wallet: WalletProvider, input: NairaCompareInput): Promise<NairaRouteOption> {
+    const route = "Paycrest";
+    const id_check = "not required";
+    const engine = wallet.usdtNairaPayouts;
+    if (!engine) return { route, id_check, available: false, needs: "Paycrest isn't enabled on this wallet." };
+    let price: NairaRoutePrice;
+    try {
+      price = await engine.price(input);
+    } catch (err) {
+      if (err instanceof UserError) return { route, id_check, available: false, needs: err.message };
+      throw err;
+    }
+    const shown: NairaRouteOption = {
+      route,
+      id_check,
+      available: true,
+      bankKobo: price.bankKobo,
+      you_convert: `${price.sendAmount} USDT`,
+      provider_fee: price.providerFee,
+      ...(price.bitdrumKobo > 0n ? { bitdrum_fee: fmtNaira(price.bitdrumKobo.toString()) } : {}),
+      steps: "One approval.",
+    };
+    try {
+      const bank = await engine.findBank(input.bank);
+      const q = await this.recordNairaQuote(wallet, await engine.quote({ amount: price.sendAmount, chain: input.chain, bankCode: bank.code, accountNumber: input.accountNumber }));
+      return { ...shown, ready: true, payout_id: q.payout_id, bank: bank.name };
+    } catch (err) {
+      if (err instanceof UserError) return { ...shown, ready: false, needs: err.message };
+      throw err;
+    }
+  }
+
+  private async bushaOption(wallet: WalletProvider, input: NairaCompareInput): Promise<NairaRouteOption> {
+    const route = "Busha";
+    const id_check = "required once";
+    const engine = wallet.nairaPayouts;
+    if (!engine || !wallet.swaps) return { route, id_check, available: false, needs: "Busha isn't enabled on this wallet." };
+    let price: NairaRoutePrice;
+    try {
+      price = await engine.priceFromCngn(await wallet.swaps.previewBuy({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: input.amount }));
+    } catch (err) {
+      if (err instanceof UserError) return { route, id_check, available: false, needs: err.message };
+      throw err;
+    }
+    const shown: NairaRouteOption = {
+      route,
+      id_check,
+      available: true,
+      bankKobo: price.bankKobo,
+      you_convert: `${input.amount} USDT to cNGN, then ${price.sendAmount} cNGN to the bank`,
+      provider_fee: price.providerFee,
+      ...(price.bitdrumKobo > 0n ? { bitdrum_fee: fmtNaira(price.bitdrumKobo.toString()) } : {}),
+      steps: "Two approvals: a swap, then the payout.",
+      ready: false,
+    };
+    if (input.chain !== "bsc") return { ...shown, needs: "This route runs from BNB Smart Chain, and Bitdrum can't move USDT there from this network." };
+    try {
+      if (!(await engine.senderRegistered())) return { ...shown, needs: "Busha needs the sender's details first. Call naira_sender_details." };
+      if ((await engine.identityState()) !== "verified") return { ...shown, needs: "Busha must verify the sender's ID first. Call naira_verify_identity." };
+    } catch (err) {
+      if (err instanceof UserError) return { ...shown, needs: "Busha's verification status isn't available right now." };
+      throw err;
+    }
+    const least = ((price.bankKobo * 99n) / 100n).toString();
+    return { ...shown, id_check: "done", how: `Call quote_swap (chain bsc, sell USDT, buy cNGN, amount ${input.amount}), then swap. Then call find_naira_bank, and quote_naira_payout with amount_cngn ${price.sendAmount} and min_naira ${Number(least) / 100}, then naira_payout.` };
   }
 
   private async recordNairaQuote(wallet: WalletProvider, q: NairaPayoutQuote) {
@@ -1903,6 +2000,30 @@ function nairaPlan(r: NairaPayoutRow): NairaPayoutPlan {
     feeUnits: BigInt(r.bitdrum_fee),
     ...(r.provider === "paycrest" ? { chain: r.chain, totalUnits: BigInt(r.total_units ?? "0"), feeIn: r.gas_asset === "USDT" ? ("usdt" as const) : ("native" as const) } : {}),
   };
+}
+
+export interface NairaCompareInput {
+  /** USDT leaving the wallet, all fees included. */
+  amount: number;
+  chain: string;
+  bank: string;
+  accountNumber: string;
+}
+
+interface NairaRouteOption {
+  route: string;
+  id_check: string;
+  available: boolean;
+  bankKobo?: bigint;
+  you_convert?: string;
+  provider_fee?: string;
+  bitdrum_fee?: string;
+  steps?: string;
+  ready?: boolean;
+  payout_id?: string;
+  bank?: string;
+  how?: string;
+  needs?: string;
 }
 
 /** The engine that runs a payout, by who pays its bank. */

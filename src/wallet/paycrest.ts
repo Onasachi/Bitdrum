@@ -4,8 +4,8 @@ import { UserError } from "../errors.js";
 import type { EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson } from "./market.js";
-import { NEEDS_ID_CHECK, mostWithFee, nairaFeeKobo, pickBanks } from "./ramp.js";
-import type { FeeChoice, NairaBank, NairaFeePolicy, NairaPayoutApi, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient, UsdtNairaApi, UsdtNairaInput } from "./types.js";
+import { mostWithFee, nairaFeeKobo, pickBanks } from "./ramp.js";
+import type { FeeChoice, NairaBank, NairaFeePolicy, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient, NairaRoutePrice, UsdtNairaApi, UsdtNairaInput } from "./types.js";
 
 /**
  * USDT to a Nigerian bank account through Paycrest.
@@ -14,9 +14,8 @@ import type { FeeChoice, NairaBank, NairaFeePolicy, NairaPayoutApi, NairaPayoutP
  * one-time deposit address and a provider pays the bank. So nothing is ordered
  * until the human has approved, the order is checked against that approval
  * before any USDT moves, and the send goes through the journal, so it happens
- * at most once. Paycrest leaves its senders' customer checks to them, so when
- * the route is on for everyone a wallet must have passed Busha's ID check
- * first. Wallets the operator lists by address are its own and skip that check.
+ * at most once. This route asks for no ID. Paycrest leaves customer checks to
+ * its senders, so that duty sits with whoever operates this server.
  *
  * Bank details pass through in memory for one payout and are never stored.
  * Paycrest's answers are untrusted: its free text never reaches the agent.
@@ -360,8 +359,6 @@ export class PaycrestPayouts implements UsdtNairaApi {
   constructor(
     private readonly evm: EvmUsdt,
     private readonly client: PaycrestClient,
-    /** Busha's ID check is how Bitdrum knows who is sending, for wallets the operator hasn't listed. */
-    private readonly identity: Pick<NairaPayoutApi, "senderRegistered" | "identityState">,
     opts: { wallets: "all" | readonly string[]; fee?: NairaFeePolicy; owner?: string; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void },
   ) {
     this.wallets = opts.wallets;
@@ -384,6 +381,35 @@ export class PaycrestPayouts implements UsdtNairaApi {
   async banks(search?: string): Promise<NairaBank[]> {
     this.allowed();
     return pickBanks(await this.client.banks(), search);
+  }
+
+  async findBank(name: string): Promise<NairaBank> {
+    this.allowed();
+    const asked = name.trim().toLowerCase();
+    const matches = pickBanks(await this.client.banks(), name);
+    const exact = matches.find((b) => b.name.toLowerCase() === asked);
+    if (exact) return exact;
+    if (matches.length === 1) return matches[0]!;
+    throw new UserError(matches.length ? "Several banks match that name. Call find_usdt_naira_bank and use the full name." : "Paycrest doesn't list a bank by that name. Call find_usdt_naira_bank.");
+  }
+
+  async price(input: { chain: string; amount: number }): Promise<NairaRoutePrice> {
+    this.allowed();
+    const chain = this.place(input.chain);
+    const spend = usdtCents(input.amount) * 10n ** BigInt(chain.decimals - 2);
+    const [rate, networkFeeUnits] = await Promise.all([this.client.rate(chain, decimalText(spend, chain.decimals)), this.client.networkFee(chain)]);
+    const charge = this.bitdrumFee && getAddress(this.bitdrumFee.address) !== this.evm.address ? this.bitdrumFee : undefined;
+    const step = 10n ** BigInt(chain.decimals - 2);
+    const sendUnits = mostWithFee(spend > networkFeeUnits ? spend - networkFeeUnits : 0n, step, (u) => (charge ? feeInUsdt(charge, u, chain.decimals, rate) : 0n));
+    if (sendUnits < MIN_CENTS * step) throw new UserError("After fees this is below Paycrest's smallest payout of 0.50 USDT.");
+    const bankKobo = koboFor(sendUnits, chain.decimals, rate);
+    return {
+      sendUnits,
+      sendAmount: Number(formatUnits(sendUnits, chain.decimals)),
+      bankKobo,
+      providerFee: `${decimalText(networkFeeUnits, chain.decimals)} USDT`,
+      bitdrumKobo: charge ? nairaFeeKobo(charge, bankKobo) : 0n,
+    };
   }
 
   async quote(input: UsdtNairaInput): Promise<NairaPayoutQuote> {
@@ -420,13 +446,6 @@ export class PaycrestPayouts implements UsdtNairaApi {
       const step = 10n ** BigInt(chain.decimals - 2);
       const most = mostWithFee(spendable, step, (u) => (charge ? feeInUsdt(charge, u, chain.decimals, rate) : 0n));
       throw new UserError(`Not enough USDT on ${chain.name}. With fees, the most this wallet can send is ${decimalText(most, chain.decimals)} USDT. Fund ${me} to send more.`);
-    }
-
-    if (this.wallets === "all") {
-      if (!(await this.identity.senderRegistered())) {
-        throw new UserError("Bitdrum needs to know who is sending before the first payout from this wallet. Call naira_sender_details: the human fills in a short form on their Bitdrum page. Don't ask for these details in chat. Nothing was sent.");
-      }
-      if ((await this.identity.identityState()) !== "verified") throw new UserError(NEEDS_ID_CHECK);
     }
 
     const bank = (await this.client.banks()).find((b) => b.code === input.bankCode);

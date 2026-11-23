@@ -64,7 +64,7 @@ async function withEvmUsdt(base: WalletProvider, config: AppConfig, seed: Wallet
     const payouts = new NairaPayouts(evm, sharedRamp(config.textile.apiKey), marketPrices, { log, ...fee });
     if (!config.paycrest) return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps, payouts);
     const { PaycrestPayouts, sharedPaycrest } = await import("./paycrest.js");
-    const usdtPayouts = new PaycrestPayouts(evm, sharedPaycrest(config.paycrest.apiKey), payouts, { wallets: config.paycrest.wallets, log, ...fee, ...(config.hostedUser ? { owner: config.hostedUser } : {}) });
+    const usdtPayouts = new PaycrestPayouts(evm, sharedPaycrest(config.paycrest.apiKey), { wallets: config.paycrest.wallets, log, ...fee, ...(config.hostedUser ? { owner: config.hostedUser } : {}) });
     return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps, payouts, usdtPayouts);
   } catch (err) {
     // The sats wallet must still open without it.

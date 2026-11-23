@@ -233,6 +233,15 @@ export class SwapEngine implements SwapApi {
     };
   }
 
+  async previewBuy(input: SwapQuoteInput): Promise<bigint> {
+    const { venue, chain } = this.place(input.chain);
+    const { sell, buy } = this.tokens(venue, chain, input.sell, input.buy);
+    const sellUnits = usdtUnits(input.amount, sell.decimals);
+    const preview = await this.textile.preview({ chainId: chain.chainId, sellToken: sell.address, buyToken: buy.address, sellAmount: sellUnits.toString() });
+    if (preview.takerPays > sellUnits || preview.buyAmount === 0n) throw new UserError("Textile's price didn't match that amount.");
+    return preview.buyAmount;
+  }
+
   async marketCheck(plan: SwapPlan): Promise<SwapMarket> {
     const { venue, chain } = this.place(plan.chain);
     const { sell, buy } = this.tokens(venue, chain, plan.sell, plan.buy);

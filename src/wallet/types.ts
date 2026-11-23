@@ -165,6 +165,8 @@ export interface SwapMarket {
 /** Swaps between tokens this wallet holds, when enabled. */
 export interface SwapApi {
   quote(input: SwapQuoteInput): Promise<SwapQuoteResult>;
+  /** Textile's live price for a swap, in units of the bought token. Needs no balance and creates nothing. */
+  previewBuy(input: SwapQuoteInput): Promise<bigint>;
   /** Refuses a floor too far below the independent market rate. */
   marketCheck(plan: SwapPlan): Promise<SwapMarket>;
   execute(id: string, plan: SwapPlan, note: (p: SwapProgress) => void): Promise<SwapProgress>;
@@ -247,6 +249,19 @@ export interface NairaFeePolicy {
   address: string;
 }
 
+/** What one route would pay a bank for a given spend, before anything is booked. */
+export interface NairaRoutePrice {
+  /** The token amount that converts once the fees are set aside. */
+  sendUnits: bigint;
+  sendAmount: number;
+  /** What the bank should receive, in kobo. */
+  bankKobo: bigint;
+  /** The provider's own charge, in words for the human. */
+  providerFee: string;
+  /** Bitdrum's fee, in kobo. */
+  bitdrumKobo: bigint;
+}
+
 /** What running and following an approved payout takes, whichever provider pays the bank. */
 export interface NairaSettlementApi {
   execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;
@@ -267,6 +282,10 @@ export interface UsdtNairaInput {
 /** USDT to a Nigerian bank account through Paycrest, when enabled. */
 export interface UsdtNairaApi extends NairaSettlementApi {
   banks(search?: string): Promise<NairaBank[]>;
+  /** The one bank a name means, or a refusal asking for a clearer one. */
+  findBank(name: string): Promise<NairaBank>;
+  /** What this route would pay for `amount` USDT leaving the wallet, fees included. */
+  price(input: { chain: string; amount: number }): Promise<NairaRoutePrice>;
   quote(input: UsdtNairaInput): Promise<NairaPayoutQuote>;
 }
 
@@ -277,6 +296,8 @@ export interface NairaPayoutApi extends NairaSettlementApi {
   senderRegistered(): Promise<boolean>;
   /** Hands the sender to Textile and Busha. Returns what to tell the human if they weren't accepted. */
   registerSender(details: NairaSender): Promise<string | undefined>;
+  /** What Busha would pay a bank for this much cNGN, Bitdrum's fee set aside. */
+  priceFromCngn(cngnUnits: bigint): Promise<NairaRoutePrice>;
   /** Where Busha's ID check stands. Null: Textile has no sender for this wallet. */
   identityState(): Promise<NairaIdentityState | null>;
   /** Busha's verification page, for the human's page only, or what to tell them if it can't be opened. */

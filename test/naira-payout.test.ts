@@ -18,7 +18,7 @@ import { EVM_CHAINS } from "../src/wallet/evm-chains.js";
 import { EvmUsdt, RpcError, wdkSigner, type EvmReceipt, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
 import { FakeWallet } from "../src/wallet/fake.js";
 import { createWallet } from "../src/wallet/index.js";
-import { NairaPayouts, RampClient, identityPageUrl } from "../src/wallet/ramp.js";
+import { NairaPayouts, RampClient, bushaBankKobo, bushaSellRate, identityPageUrl } from "../src/wallet/ramp.js";
 import { SWAP_VENUES, swapToken, type SwapToken, type SwapVenue } from "../src/wallet/swap-pairs.js";
 import { WithEvmUsdt } from "../src/wallet/with-evm.js";
 import type { NairaFeePolicy } from "../src/wallet/types.js";
@@ -797,6 +797,54 @@ describe("Bitdrum's fee on a payout", () => {
       const { BITDRUM_NAIRA_PAYOUTS: _, ...off } = base;
       expect(loadConfig({ ...off, BITDRUM_NAIRA_FEE_ADDRESS: FEE_WALLET }).nairaFee).toBeUndefined();
     });
+  });
+});
+
+describe("Busha's price before anything is booked", () => {
+  const rateOk = () => new Response(JSON.stringify({ status: "success", data: { rate: { product: "CNGNNGN", rate: "0.9995", side: "sell", type: "FIXED" }, fees: [] } }), { status: 201, headers: { "content-type": "application/json" } });
+
+  it("matches the first real payout to the kobo", () => {
+    expect(bushaBankKobo(CNGN(3_881n) + 840_000n, "0.9995")).toBe(377_239n);
+  });
+
+  it("is worth nothing when the transfer fee takes it all", () => {
+    expect(bushaBankKobo(CNGN(100n), "0.9995")).toBe(0n);
+  });
+
+  it("reads Busha's public rate once a minute, and refuses a strange one", async () => {
+    let calls = 0;
+    const bad = (async () => { calls++; return new Response(JSON.stringify({ data: { rate: { rate: "7" } } }), { status: 201 }); }) as unknown as typeof fetch;
+    await expect(bushaSellRate(bad)).rejects.toThrow(/isn't available/);
+    const down = (async () => { calls++; return new Response("{}", { status: 503 }); }) as unknown as typeof fetch;
+    await expect(bushaSellRate(down)).rejects.toThrow(/isn't available/);
+    let sent: Record<string, unknown> = {};
+    const good = (async (_url: string, init: RequestInit) => { calls++; sent = JSON.parse(String(init.body)); return rateOk(); }) as unknown as typeof fetch;
+    expect(await bushaSellRate(good)).toBe("0.9995");
+    expect(sent).toEqual({ source_currency: "CNGN", target_currency: "NGN", source_amount: "1000" });
+    expect(calls).toBe(3);
+    expect(await bushaSellRate(good)).toBe("0.9995");
+    expect(calls).toBe(3);
+  });
+
+  const priced = async (fee?: NairaFeePolicy) => {
+    const s = await setup(fee ? { fee } : {});
+    const engine = new NairaPayouts(s.evm, new RampClient(API_KEY, s.ramp.fetchImpl, 1), market, { pollMs: 1, depositWaitMs: 5, bushaRate: async () => "0.9995", ...(fee ? { fee } : {}) });
+    return engine;
+  };
+
+  it("prices a payout with no Bitdrum fee", async () => {
+    const p = await (await priced()).priceFromCngn(CNGN(3_881n) + 840_000n);
+    expect(p).toMatchObject({ sendAmount: 3881.84, bankKobo: 377_239n, bitdrumKobo: 0n, providerFee: "₦107.50 transfer fee and 0.05% on the rate" });
+  });
+
+  it("sets Bitdrum's fee aside first", async () => {
+    const p = await (await priced({ bps: 25, minKobo: 1_000, maxKobo: 50_000, address: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" })).priceFromCngn(CNGN(10_000n));
+    expect(p.sendAmount).toBe(9975.07);
+    expect(p.bitdrumKobo).toBe(2_493n);
+  });
+
+  it("says when fees leave too little for Busha", async () => {
+    await expect((await priced({ bps: 25, minKobo: 1_000, maxKobo: 50_000, address: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" })).priceFromCngn(CNGN(205n))).rejects.toThrow(/smallest payout/);
   });
 });
 
