@@ -165,6 +165,7 @@ describe("security audit: payment adapter and reconciliation", () => {
     const prompted = new Promise<void>((resolve) => { pending = resolve; });
     const wait = new Promise<void>((resolve) => { complete = resolve; });
     const t = service(new FakeWallet(), async () => { pending(); await wait; });
+    await t.service.setLimits({ per_tx: 50_000, daily: 200_000, currency: "sats" });
     const oldRaise = t.service.setLimits({ per_tx: 100_000, currency: "sats" });
     await prompted;
     await t.service.setLimits({ daily: 0, per_tx: 0, currency: "sats" });

@@ -153,7 +153,13 @@ export interface LimitsRow {
   require_confirm_above_sats: number;
 }
 
-export const DEFAULT_LIMITS: LimitsRow = { per_tx_sats: 50_000, daily_sats: 200_000, require_confirm_above_sats: 0 };
+/**
+ * Where a new wallet starts: about $1,000 per payment and per 24 hours at
+ * November 2026's Bitcoin price, with room for a small dip. Every payment still
+ * asks the human. A wallet that already exists keeps its limits, because
+ * raising them takes its owner's passkey.
+ */
+export const DEFAULT_LIMITS: LimitsRow = { per_tx_sats: 1_700_000, daily_sats: 1_700_000, require_confirm_above_sats: 0 };
 
 /**
  * Hard ceilings no approval can lift: 0.1 BTC per payment and per day, and

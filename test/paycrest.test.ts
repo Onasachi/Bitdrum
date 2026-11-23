@@ -599,7 +599,14 @@ describe("the daily cap on payouts with no ID check", () => {
 
   it("reports the cap, not the wallet's limit, when both would stop a payout", async () => {
     const s = await setup({ held: "5000" });
+    s.store.setLimits({ per_tx_sats: 50_000, daily_sats: 200_000, require_confirm_above_sats: 0 });
     await expect(quote(s, 1500)).rejects.toThrow(/at most 1,000 USDT/);
+  });
+
+  it("lets a new wallet use the whole allowance without raising its limits", async () => {
+    const s = await setup({ held: "5000" });
+    const { out } = await start(s, 999.96);
+    expect(out.status).toBe("processing");
   });
 });
 
