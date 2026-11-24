@@ -5,7 +5,7 @@ import { UserError, errorMessage } from "./errors.js";
 import { PROMPTS, buildGuide } from "./guide.js";
 import type { ElicitResult, RequestContext } from "./payments.js";
 import { log, type Runtime } from "./runtime.js";
-import { SWAP_SYMBOLS } from "./wallet/swap-pairs.js";
+import { SWAP_NOTES, SWAP_SYMBOLS, swapCatalog } from "./wallet/swap-pairs.js";
 
 const REDACT = new Set(["confirmation_code", "code", "account_number", "bank_code", "search"]);
 /** Their answers name a person's bank, which Bitdrum doesn't keep, so the audit log records only that they ran. */
@@ -228,6 +228,24 @@ export function createServer(rt: Runtime): McpServer {
         amount: z.number().positive().describe("How much of the `sell` token to swap"),
       },
       (a) => s.quoteSwap(a),
+      { readOnlyHint: true },
+    );
+    tool(
+      "list_swaps",
+      "List every swap Bitdrum supports, by chain: each token, what it is, what it swaps with directly, and its contract address. Use this when the user asks what they can swap, or before suggesting a swap. Moves nothing.",
+      {},
+      () => ({
+        chains: swapCatalog().map((c) => ({
+          chain: c.chain,
+          name: c.name,
+          pairs: c.pairs,
+          tokens: c.tokens.map((t) => ({ symbol: t.symbol, name: t.name, swaps_with: t.swapsWith, contract: t.contract })),
+        })),
+        good_to_know: SWAP_NOTES,
+        // Only the hosted service serves the page.
+        ...(rt.config.hostedUser && rt.passkeys ? { page: `${rt.passkeys.bridge.origin}/swaps` } : {}),
+        next: "To swap, call quote_swap with the chain, the token to sell, the token to buy and the amount.",
+      }),
       { readOnlyHint: true },
     );
     tool(

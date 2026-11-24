@@ -137,6 +137,8 @@
 
   .rails { display: grid; gap: 16px; grid-template-columns: repeat(3, 1fr); }
   @media (max-width: 820px) { .rails { grid-template-columns: 1fr; } }
+  .rails-more { margin-top: 20px; color: var(--body); }
+  .rails-more a { font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
   .rail { padding: 26px; display: grid; gap: 8px; align-content: start; }
   .rail h3 { font-size: 19px; font-stretch: 110%; }
   .rail p { font-size: 15px; color: var(--body); }
@@ -357,6 +359,7 @@
           <p>Deposit over Lightning or on-chain, and claim stuck deposits straight from the chat.</p>
         </div>
       </div>
+      <!--swaps--><p class="rails-more">Stablecoins too: swap USDT with cNGN, USDC, CELO and local-currency tokens on Celo and BNB Smart Chain. <a href="/swaps">See every supported swap</a></p><!--/swaps-->
     </div>
   </section>
 
@@ -419,6 +422,7 @@
       <span class="wordmark">bitdrum</span>
     </span>
     <p>Built on Breez SDK and Spark for the Bitcoin Build-a-thon 2026.</p>
+    <!--swaps--><a href="/swaps">Supported swaps</a><!--/swaps-->
     <a href="/recovery">Recovery phrase</a>
     <a href="/privacy">Privacy policy</a>
     <a href="https://bitbucket.org/crackedstudios/bitdrum">Source</a>

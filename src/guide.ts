@@ -56,9 +56,9 @@ const MENU: Record<string, MenuOption> = {
     what_happens: "Per-payment and daily caps. Lowering applies at once; raising needs Face ID.",
   },
   swap: {
-    option: "Swap USDT and cNGN",
-    say: "Swap 10 USDT to cNGN on BNB Chain",
-    what_happens: "Quotes a swap between USDT and cNGN (a Naira stablecoin) in your wallet. You approve the amount and the minimum you'll get with Face ID.",
+    option: "Swap tokens",
+    say: "What can I swap?",
+    what_happens: "Lists every token you can swap, on Celo and BNB Smart Chain: USDT with cNGN, USDC, CELO and local-currency tokens like the Argentine peso. Then say, for example, \"Swap 10 USDT to cNGN on Celo\", and approve the amount and the least you'll get with Face ID.",
   },
   naira: {
     option: "Send Naira to a bank",

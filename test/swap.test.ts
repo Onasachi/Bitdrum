@@ -885,9 +885,18 @@ describe("turning swaps on", () => {
       const tools = (await client.listTools()).tools;
       const names = tools.map((t) => t.name);
       expect(names.includes("quote_swap") && names.includes("swap") && names.includes("swap_status")).toBe(on);
+      expect(names.includes("list_swaps")).toBe(on);
       if (on) {
         const sell = (tools.find((t) => t.name === "quote_swap")!.inputSchema.properties as Record<string, { enum?: string[] }>).sell!;
         expect(sell.enum).toEqual([...SWAP_SYMBOLS]);
+        expect(tools.find((t) => t.name === "list_swaps")!.annotations?.readOnlyHint).toBe(true);
+        const listed = JSON.parse(((await client.callTool({ name: "list_swaps", arguments: {} })).content as Array<{ text: string }>)[0]!.text);
+        expect(listed.chains.map((c: { chain: string }) => c.chain)).toEqual(["celo", "bsc"]);
+        expect(listed.chains[0].pairs).toHaveLength(15);
+        expect(listed.chains[1].pairs).toEqual(["cNGN ↔ USDT"]);
+        expect(listed.chains[0].tokens.find((t: { symbol: string }) => t.symbol === "wARS")).toMatchObject({ name: "Argentine peso", swaps_with: ["USDT"] });
+        // A wallet on this machine has no hosted page to point to.
+        expect(listed.page).toBeUndefined();
       }
       await client.close();
       await rt.close();
