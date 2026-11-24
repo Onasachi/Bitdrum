@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { adminPage } from "./admin.js";
 import type { AppConfig } from "./config.js";
 import { errorMessage } from "./errors.js";
 import { Hub, OWNER_ID, connectorPrompt } from "./hosted.js";
@@ -15,8 +16,10 @@ import { OAuthServer } from "./oauth.js";
 import { log } from "./runtime.js";
 import { createServer } from "./server.js";
 import { pageHeaders, sendNotice, serveAsset } from "./web/static.js";
+import { swapsPage } from "./web/swaps-page.js";
 
 const LANDING_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "landing.html");
+const PRIVACY_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "privacy.html");
 const SIGNUPS_PER_IP_PER_HOUR = 10;
 /** Whatever addresses claim, sign-ups overall stay bounded. */
 const SIGNUPS_PER_HOUR = 300;
@@ -82,6 +85,8 @@ export interface HttpOptions {
   canonicalRedirect?: boolean;
   /** Exact peers allowed to set CF-Connecting-IP; those proxies must overwrite that header. */
   trustedProxyIps?: readonly string[];
+  /** Opens the private totals page at /admin/. Without it that page doesn't exist. */
+  adminKey?: string;
 }
 
 interface McpSession {
@@ -100,9 +105,12 @@ interface McpSession {
  */
 const escAttr = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
-/** The landing page with the origin filled in, and the hashes its CSP allows for its inline scripts. */
-function landingPage(origin: string): { html: string; hashes: string[] } {
-  const html = fs.readFileSync(LANDING_FILE, "utf8").replaceAll("__ORIGIN__", escAttr(origin));
+/** The landing page with the origin filled in, and the hashes its CSP allows for its inline scripts. Links to the swap list only where swaps are on. */
+function landingPage(origin: string, swaps: boolean): { html: string; hashes: string[] } {
+  const html = fs
+    .readFileSync(LANDING_FILE, "utf8")
+    .replaceAll("__ORIGIN__", escAttr(origin))
+    .replace(/<!--swaps-->([\s\S]*?)<!--\/swaps-->/g, swaps ? "$1" : "");
   const hashes = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => crypto.createHash("sha256").update(m[1]!).digest("base64"));
   return { html, hashes };
 }
@@ -149,8 +157,31 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     allowRegister: hourlyLimiter(REGISTRATIONS_PER_IP_PER_HOUR, REGISTRATIONS_PER_HOUR, opts.trustedProxyIps),
     allowToken: hourlyLimiter(1_200, 12_000, opts.trustedProxyIps) });
 
-  const landing = landingPage(opts.origin);
+  const landing = landingPage(opts.origin, Boolean(config.textile));
+  const swaps = config.textile ? swapsPage() : undefined;
+  const privacy = fs.readFileSync(PRIVACY_FILE, "utf8");
   const recovery = new RecoveryPage(hub.recoverySource());
+  // Only with the API secret: without it no event could be told from a forgery.
+  const paycrestEvents = config.paycrest?.apiSecret
+    ? (await import("./paycrest-webhook.js")).paycrestWebhook({
+        secret: config.paycrest.apiSecret,
+        client: (await import("./wallet/paycrest.js")).sharedPaycrest(config.paycrest.apiKey),
+        withStore: (id, work) => hub.withStore(id, work),
+        log,
+      })
+    : undefined;
+
+  // Paycrest's webhook needs its API secret. Open payouts are checked every minute either way.
+  const paycrestWatch = config.paycrest
+    ? (await import("./paycrest-watch.js")).watchPaycrestPayouts({
+        client: (await import("./wallet/paycrest.js")).sharedPaycrest(config.paycrest.apiKey),
+        wallets: () => hub.walletFiles(),
+        withStore: (id, work) => hub.withStore(id, work),
+        log,
+      })
+    : undefined;
+
+  const admin = opts.adminKey ? adminPage({ key: opts.adminKey, wallets: () => hub.walletRecords() }) : undefined;
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
     // Reading a request body and opening a wallet can both wait on another
@@ -243,6 +274,14 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       res.writeHead(308, { Location: `${opts.origin}${req.url ?? "/"}` }).end();
       return;
     }
+    if (p === "/webhooks/paycrest" && paycrestEvents) return paycrestEvents(req, res);
+    if (admin && p === "/admin") {
+      // A browser reuses a password for everything at or below the folder that asked for it.
+      // Asking from /admin/ keeps the key off every other Bitdrum request.
+      res.writeHead(308, { Location: "/admin/" }).end();
+      return;
+    }
+    if (admin && p === "/admin/") return admin(req, res);
     if (await oauth.handle(req, res)) return;
     // Global connector URL: one address for everyone, the OAuth token says who's calling.
     if (p === "/mcp") {
@@ -283,6 +322,16 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       return;
     }
 
+    if (p === "/swaps" && swaps && (req.method === "GET" || req.method === "HEAD")) {
+      res.writeHead(200, { ...pageHeaders(), "Cache-Control": "public, max-age=300" }).end(swaps);
+      return;
+    }
+
+    if (p === "/privacy" && (req.method === "GET" || req.method === "HEAD")) {
+      res.writeHead(200, { ...pageHeaders(), "Cache-Control": "no-cache" }).end(privacy);
+      return;
+    }
+
     const token = requestToken(req);
     if (p === "/" && !token && req.method === "GET") {
       res.writeHead(200, { ...pageHeaders(landing.hashes), "Cache-Control": "no-cache" }).end(landing.html);
@@ -306,6 +355,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     });
   });
 
+  server.on("close", () => paycrestWatch?.stop());
   await new Promise<void>((resolve) => server.listen(opts.port, opts.host ?? "0.0.0.0", resolve));
   log(`HTTP server on :${opts.port}, home page ${opts.origin}`);
   if (opts.ownerSecret) log(`owner connector URL: ${opts.origin}/mcp/<BITDRUM_SECRET>`);

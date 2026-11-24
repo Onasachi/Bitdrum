@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { getAddress } from "ethers/address";
 import { EVM_CHAIN_IDS } from "./wallet/evm-chains.js";
+import type { NairaFeePolicy } from "./wallet/types.js";
 
 export type Network = "mainnet" | "regtest";
 export type WalletBackend = "breez" | "wdk" | "fake";
@@ -41,6 +43,16 @@ export interface AppConfig {
    * replaces a chain's public RPC endpoint.
    */
   evmUsdt?: { chains: string[]; rpc: Record<string, string> };
+  /** Swaps through Textile's RFQ venue, on when TEXTILE_LIVE_API is set and the EVM balance is on. Mainnet only. */
+  textile?: { apiKey: string };
+  /** Payouts from cNGN to Nigerian banks: its own switch, because this step hands funds to Textile and Busha. Needs `textile`. */
+  nairaPayouts?: boolean;
+  /** Bitdrum's fee on Naira payouts. Off until BITDRUM_NAIRA_FEE_ADDRESS names the wallet that collects it. */
+  nairaFee?: NairaFeePolicy;
+  /** USDT to Nigerian banks through Paycrest, for every wallet or only those listed. `apiSecret` turns on its webhook. */
+  paycrest?: { apiKey: string; apiSecret?: string; wallets: "all" | string[] };
+  /** Hosted mode: whose wallet this runtime is, so a provider's event can find their records. */
+  hostedUser?: string;
 }
 
 function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], fallback: T): T {
@@ -69,7 +81,7 @@ export function loadEnvFiles(): void {
 const KNOWN_SETTINGS = [
   "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
-  "EVM_CHAINS",
+  "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "ADMIN_KEY",
 ];
 
 /**
@@ -109,6 +121,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error("BITDRUM_NTFY_TOPIC must be at least 20 characters: anyone who guesses an ntfy topic can read its codes. Use a long random one.");
   }
   const walletBackend = oneOf("BITDRUM_WALLET", env.BITDRUM_WALLET, ["breez", "wdk", "fake"] as const, "breez");
+  const evmUsdt = evmUsdtConfig(env);
+  const textileKey = env.TEXTILE_LIVE_API?.trim();
+  const nairaFee = nairaFeeConfig(env);
+  const nairaOn = network === "mainnet" && !!evmUsdt && !!textileKey && env.BITDRUM_NAIRA_PAYOUTS?.trim() === "on";
+  const paycrest = network === "mainnet" ? paycrestConfig(env, nairaOn, evmUsdt?.chains ?? []) : undefined;
   return {
     network,
     walletBackend,
@@ -124,7 +141,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     approvalTtlSecs: positiveInt("BITDRUM_APPROVAL_TTL_SECS", env.BITDRUM_APPROVAL_TTL_SECS, 600),
     partnerFeePct: percent("BITDRUM_PARTNER_FEE_PCT", env.BITDRUM_PARTNER_FEE_PCT, 0.5),
     tronUsdt: tronUsdtConfig(env, network),
-    evmUsdt: evmUsdtConfig(env),
+    evmUsdt,
+    ...(network === "mainnet" && evmUsdt && textileKey ? { textile: { apiKey: textileKey } } : {}),
+    ...(nairaOn ? { nairaPayouts: true, ...(nairaFee ? { nairaFee } : {}), ...(paycrest ? { paycrest } : {}) } : {}),
   };
 }
 
@@ -153,6 +172,63 @@ function percent(name: string, value: string | undefined, fallback: number): num
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error(`${name} must be a percentage from 0 to 10 (got "${value}")`);
   return n;
+}
+
+/** A Naira amount in a setting, in kobo. */
+function koboSetting(name: string, value: string | undefined, fallback: number): number {
+  if (!value) return fallback;
+  if (!/^\d{1,6}(\.\d{1,2})?$/.test(value)) throw new Error(`${name} must be a Naira amount with at most two decimals (got "${value}")`);
+  return Math.round(Number(value) * 100);
+}
+
+/**
+ * 0.25% of each payout, at least ₦10 and at most ₦500, once an address is set
+ * to collect it. BITDRUM_NAIRA_FEE_PCT is an older setting and is ignored, so a
+ * leftover value can't change what people are charged.
+ */
+function nairaFeeConfig(env: NodeJS.ProcessEnv): AppConfig["nairaFee"] {
+  const raw = env.BITDRUM_NAIRA_FEE_ADDRESS?.trim();
+  const rate = env.BITDRUM_NAIRA_FEE_RATE?.trim();
+  const min = env.BITDRUM_NAIRA_FEE_NGN?.trim();
+  const max = env.BITDRUM_NAIRA_FEE_MAX_NGN?.trim();
+  if (!raw) {
+    if (rate || min || max) throw new Error("Set BITDRUM_NAIRA_FEE_ADDRESS to charge a fee on Naira payouts, or remove the other BITDRUM_NAIRA_FEE settings.");
+    return undefined;
+  }
+  const value = percent("BITDRUM_NAIRA_FEE_RATE", rate, 0.25);
+  const bps = Math.round(value * 100);
+  if (Math.abs(bps - value * 100) > 1e-9) throw new Error(`BITDRUM_NAIRA_FEE_RATE can have at most two decimal places (got "${rate}")`);
+  const minKobo = koboSetting("BITDRUM_NAIRA_FEE_NGN", min, 1_000);
+  const maxKobo = koboSetting("BITDRUM_NAIRA_FEE_MAX_NGN", max, 50_000);
+  if (minKobo > maxKobo) throw new Error("BITDRUM_NAIRA_FEE_NGN, the minimum fee, can't be above BITDRUM_NAIRA_FEE_MAX_NGN.");
+  let address: string;
+  try {
+    address = getAddress(raw);
+  } catch {
+    throw new Error("BITDRUM_NAIRA_FEE_ADDRESS must be a valid wallet address (0x followed by 40 hex characters).");
+  }
+  if (/^0x0{40}$/.test(address)) throw new Error("BITDRUM_NAIRA_FEE_ADDRESS can't be the zero address.");
+  return maxKobo === 0 || (bps === 0 && minKobo === 0) ? undefined : { bps, minKobo, maxKobo, address };
+}
+
+/** `BITDRUM_PAYCREST` is `on` for every wallet, or a comma list of the wallets allowed to use it. */
+function paycrestConfig(env: NodeJS.ProcessEnv, nairaOn: boolean, chains: readonly string[]): AppConfig["paycrest"] {
+  const raw = env.BITDRUM_PAYCREST?.trim();
+  if (!raw) return undefined;
+  const apiKey = env.PAYCREST_API_KEY?.trim();
+  if (!apiKey) throw new Error("BITDRUM_PAYCREST needs PAYCREST_API_KEY.");
+  if (!nairaOn) throw new Error("BITDRUM_PAYCREST needs BITDRUM_NAIRA_PAYOUTS=on.");
+  if (!chains.includes("celo") && !chains.includes("bsc")) throw new Error("BITDRUM_PAYCREST needs celo or bsc in BITDRUM_EVM_CHAINS.");
+  let wallets: "all" | string[] = "all";
+  if (raw.toLowerCase() !== "on") {
+    try {
+      wallets = [...new Set(raw.split(",").map((a) => getAddress(a.trim())))];
+    } catch {
+      throw new Error('BITDRUM_PAYCREST must be "on" or a comma list of wallet addresses.');
+    }
+  }
+  const apiSecret = env.PAYCREST_API_SECRET?.trim();
+  return { apiKey, ...(apiSecret ? { apiSecret } : {}), wallets };
 }
 
 function tronUsdtConfig(env: NodeJS.ProcessEnv, network: Network): AppConfig["tronUsdt"] {

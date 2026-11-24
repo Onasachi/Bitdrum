@@ -9,6 +9,9 @@ import { validateMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
 import { PasskeyBridge } from "../src/passkey/bridge.js";
 import { createRuntime } from "../src/runtime.js";
+import { senderChallenge, type NairaSender } from "../src/naira-sender.js";
+import { PassphraseKeys } from "../src/wallet/passphrase.js";
+import { createSeed } from "../src/wallet/seed.js";
 
 const APPROVAL_SALT = "lightpay/payment-approval/v1";
 const CREDENTIAL = new Uint8Array([7, 7, 7]);
@@ -419,5 +422,504 @@ describe("native passkey derivation (no wallet SDK)", () => {
     await register({ legacy: true });
     const meta = JSON.parse(fs.readFileSync(path.join(dir, "passkey.json"), "utf8"));
     expect(meta.publicKeys).toContain(spkiOf("human"));
+  });
+});
+
+describe("opening the link when an older tab holds the prompt", () => {
+  let dir: string;
+  let wallet: PasskeyKeys;
+
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-takeover-"));
+    wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+    await wallet.bridge.start();
+    const registering = wallet.register();
+    await answer(wallet.bridge, "owner");
+    await answer(wallet.bridge, "owner");
+    await registering;
+  });
+  afterEach(async () => {
+    await wallet.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const approval = () => { const p = wallet.approve({ title: "Approve payment", action: "Approve" }); p.catch(() => {}); return p; };
+  const quiet = async (page: ReturnType<typeof client>) => {
+    const ctl = new AbortController();
+    const poll = page.next(ctl.signal).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 40));
+    ctl.abort();
+    return poll;
+  };
+
+  it("shows the prompt in the tab just opened, and the old tab can no longer answer", async () => {
+    const approving = approval();
+    const oldTab = client(wallet.bridge, "old-tab");
+    const held = await oldTab.next();
+    const newTab = client(wallet.bridge, "new-tab");
+    const moved = await newTab.next();
+    expect(moved.id).toBe(held.id);
+    expect(moved.claim).not.toBe(held.claim);
+    expect(await oldTab.post({ id: held.id, claim: held.claim, ok: true, value: assertion(wallet.bridge, "owner", unb64(held.args[0]), APPROVAL_SALT) })).toBe(404);
+    expect(await newTab.post({ id: moved.id, claim: moved.claim, ok: true, value: assertion(wallet.bridge, "owner", unb64(moved.args[0]), APPROVAL_SALT) })).toBe(200);
+    await approving;
+  });
+
+  it("still needs the passkey after moving", async () => {
+    const approving = approval();
+    await client(wallet.bridge, "human-tab").next();
+    const intruder = client(wallet.bridge, "agent-page");
+    const job = await intruder.next();
+    await intruder.post({ id: job.id, claim: job.claim, ok: true, value: assertion(wallet.bridge, "stranger", unb64(job.args[0]), APPROVAL_SALT) });
+    await expect(approving).rejects.toThrow(/didn't come from this wallet's passkey/);
+  });
+
+  it("doesn't move a prompt just because an idle tab polled again", async () => {
+    const idle = client(wallet.bridge, "idle-tab");
+    await quiet(idle);
+    const approving = approval();
+    const holder = client(wallet.bridge, "holder-tab");
+    const held = await holder.next();
+    expect(await quiet(idle)).toBeUndefined();
+    expect(await holder.post({ id: held.id, claim: held.claim, ok: true, value: assertion(wallet.bridge, "owner", unb64(held.args[0]), APPROVAL_SALT) })).toBe(200);
+    await approving;
+  });
+
+  it("never moves a ceremony that has already had an answer", async () => {
+    const group = crypto.randomUUID();
+    const first = wallet.bridge.call("show", [], { title: "One", action: "" }, { group });
+    const human = client(wallet.bridge, "human");
+    const a = await human.next();
+    await human.post({ id: a.id, claim: a.claim, ok: true, value: null });
+    await first;
+    const second = wallet.bridge.call("approve", [b64(new Uint8Array(32)), [], APPROVAL_SALT], { title: "Two", action: "Go" }, { group });
+    second.catch(() => {});
+    const held = await human.next();
+    expect(held.method).toBe("approve");
+    expect(await quiet(client(wallet.bridge, "fresh-page"))).toBeUndefined();
+    await human.post({ id: held.id, claim: held.claim, ok: false, error: { name: "PasskeyUserCancelledError", message: "no" } });
+    wallet.bridge.release(group);
+  });
+
+  it("never moves a passkey being created", async () => {
+    const creating = wallet.bridge.call("createNative", [[]], { title: "Create", action: "Create" });
+    creating.catch(() => {});
+    const holder = client(wallet.bridge, "creator");
+    const job = await holder.next();
+    expect(await quiet(client(wallet.bridge, "fresh-page"))).toBeUndefined();
+    await holder.post({ id: job.id, claim: job.claim, ok: false, error: { name: "PasskeyUserCancelledError", message: "no" } });
+  });
+
+  it("asks to unlock when the link is opened on a locked wallet", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-locked-"));
+    fs.mkdirSync(path.join(home, "regtest"), { recursive: true });
+    fs.copyFileSync(path.join(dir, "passkey.json"), path.join(home, "regtest", "passkey.json"));
+    const rt = await createRuntime(loadConfig({ BITDRUM_HOME: home, BITDRUM_NETWORK: "regtest", BITDRUM_DESKTOP_NOTIFY: "0" }), { origin: "http://localhost:4999", openBrowser: false });
+    try {
+      expect(rt.session.status().unlocking).toBe(false);
+      const url = new URL(rt.passkeys!.bridge.url);
+      const res = { headers: { "x-bitdrum-token": url.searchParams.get("t")!, "x-bitdrum-page": "fresh" } };
+      const reply = await new Promise<{ id: string | null; method?: string }>((resolve, reject) => {
+        const out = {
+          headersSent: false, destroyed: false, writableEnded: false, socket: { destroyed: false },
+          once() { return out; }, off() { return out; },
+          writeHead() { return out; },
+          end(body: string) { resolve(JSON.parse(body)); return out; },
+        };
+        rt.passkeys!.bridge.handle({ url: "/api/next", method: "GET", headers: res.headers } as never, out as never).catch(reject);
+      });
+      expect(reply.id).toEqual(expect.any(String));
+      expect(["deriveSeeds", "approve"]).toContain(reply.method);
+      expect(rt.session.status().unlocking).toBe(true);
+    } finally {
+      await rt.close();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the sender form on the passkey page", () => {
+  const PERSON: NairaSender = { firstName: "Adaeze", lastName: "Obi", email: "adaeze@example.com", phone: "+2348012345678", birthDate: "14-02-1990", line1: "12 Marina Road", line2: "", city: "Lagos", state: "Lagos", postalCode: "101233", acceptedTerms: true };
+  const PROMPT = { title: "Who is sending this payout?", detail: ["Bitdrum's words"], action: "Save with passkey" };
+  let dir: string;
+  let wallet: PasskeyKeys;
+  /** What reached the step that hands details to Textile. */
+  let accepted: NairaSender[];
+  let reply: string | undefined;
+
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-sender-"));
+    wallet = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+    await wallet.bridge.start();
+    const registering = wallet.register();
+    await answer(wallet.bridge, "owner");
+    await answer(wallet.bridge, "owner");
+    await registering;
+    accepted = [];
+    reply = undefined;
+  });
+  afterEach(async () => {
+    await wallet.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** Marked handled at once: some tests only look at how the form ended after their next request. */
+  const watched = <T>(p: Promise<T>) => { p.catch(() => {}); return p; };
+  const open = () => watched(wallet.collectSender(PROMPT, async (d) => { accepted.push(d); return reply; }));
+  const signed = (secret: string, job: Job, shown: NairaSender, opts: Options = {}) =>
+    assertion(wallet.bridge, secret, senderChallenge(unb64(job.args[0]), shown), job.args[2] as string, opts);
+  /** Like the page: posts the answer and reads the verdict only this page gets. */
+  async function submit(job: Job, value: unknown, page = "human") {
+    const url = new URL(wallet.bridge.url);
+    const res = await fetch(`${url.origin}/api/result`, {
+      method: "POST",
+      headers: { "x-bitdrum-token": url.searchParams.get("t")!, "x-bitdrum-page": page, "Content-Type": "application/json" },
+      body: JSON.stringify({ id: job.id, claim: job.claim, ok: true, value }),
+    });
+    return { status: res.status, body: (await res.json()) as { ok: boolean; retry?: boolean; message?: string; error?: string } };
+  }
+
+  it("takes the details signed by this wallet's passkey, with none of them in the job", async () => {
+    const form = open();
+    const job = await client(wallet.bridge).next();
+    expect(job.method).toBe("senderDetails");
+    expect(JSON.stringify(job)).not.toContain(PERSON.email);
+    expect((await submit(job, { details: PERSON, proof: signed("owner", job, PERSON) })).body.ok).toBe(true);
+    await form;
+    expect(accepted).toEqual([PERSON]);
+  });
+
+  it("refuses an answer with no passkey behind it, which is all an agent holding the link can send", async () => {
+    const form = open();
+    const job = await client(wallet.bridge, "agent").next();
+    const out = await submit(job, { details: PERSON }, "agent");
+    expect(out.body.ok).toBe(false);
+    expect(out.body.retry).toBeUndefined();
+    await expect(form).rejects.toThrow(/malformed/);
+    expect(accepted).toEqual([]);
+  });
+
+  it("refuses another passkey", async () => {
+    const form = open();
+    const job = await client(wallet.bridge).next();
+    await submit(job, { details: PERSON, proof: signed("stranger", job, PERSON) });
+    await expect(form).rejects.toThrow(/didn't come from this wallet's passkey/);
+    expect(accepted).toEqual([]);
+  });
+
+  it("refuses details that differ from what the passkey signed", async () => {
+    const form = open();
+    const job = await client(wallet.bridge).next();
+    const changed = { ...PERSON, email: "attacker@example.com" };
+    await submit(job, { details: changed, proof: signed("owner", job, PERSON) });
+    await expect(form).rejects.toThrow(/different challenge/);
+    expect(accepted).toEqual([]);
+  });
+
+  it("refuses a signature from an earlier form", async () => {
+    const first = open();
+    const old = await client(wallet.bridge).next();
+    const proof = signed("owner", old, PERSON);
+    await submit(old, { details: PERSON, proof });
+    await first;
+    const second = open();
+    const job = await client(wallet.bridge).next();
+    await submit(job, { details: PERSON, proof });
+    await expect(second).rejects.toThrow(/different challenge/);
+    expect(accepted).toHaveLength(1);
+  });
+
+  it("refuses a signature from an ordinary approval", async () => {
+    const form = open();
+    const job = await client(wallet.bridge).next();
+    const proof = assertion(wallet.bridge, "owner", new Uint8Array(32).fill(1), job.args[2] as string);
+    await submit(job, { details: PERSON, proof });
+    await expect(form).rejects.toThrow(/different challenge/);
+  });
+
+  it("keeps the form open with a message when a field or Busha says no, for that page alone", async () => {
+    const form = open();
+    const job = await client(wallet.bridge).next();
+    const typo = await submit(job, { details: { ...PERSON, birthDate: "31-02-1990" }, proof: signed("owner", job, PERSON) });
+    expect(typo.body).toEqual({ ok: false, retry: true, message: "Check your date of birth." });
+    expect(accepted).toEqual([]);
+
+    reply = "Busha wants a different postal code.";
+    const refused = await submit(job, { details: PERSON, proof: signed("owner", job, PERSON) });
+    expect(refused.body).toEqual({ ok: false, retry: true, message: reply });
+    expect(wallet.bridge.busy).toBe(true);
+
+    reply = undefined;
+    const fixed = { ...PERSON, postalCode: "100001" };
+    expect((await submit(job, { details: fixed, proof: signed("owner", job, fixed) })).body.ok).toBe(true);
+    await form;
+    expect(accepted.at(-1)).toEqual(fixed);
+  });
+
+  it("takes one answer at a time", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    const form = wallet.collectSender(PROMPT, async (d) => { accepted.push(d); await held; return undefined; });
+    const job = await client(wallet.bridge).next();
+    const value = { details: PERSON, proof: signed("owner", job, PERSON) };
+    const first = submit(job, value);
+    await new Promise((r) => setTimeout(r, 30));
+    expect((await submit(job, value)).status).toBe(409);
+    release();
+    expect((await first).body.ok).toBe(true);
+    await form;
+    expect(accepted).toHaveLength(1);
+  });
+
+  it("only the page that claimed the form can answer it", async () => {
+    const form = open();
+    const job = await client(wallet.bridge).next();
+    expect((await submit({ ...job, claim: "guess" }, { details: PERSON, proof: signed("owner", job, PERSON) })).status).toBe(404);
+    expect(accepted).toEqual([]);
+    await submit(job, { details: PERSON, proof: signed("owner", job, PERSON) });
+    await form;
+  });
+
+  it("hands an unfinished form to the next page when its page goes away", async () => {
+    const form = open();
+    const first = client(wallet.bridge, "before-reload");
+    const job = await first.next();
+    expect(await first.post({ id: job.id, claim: "guess", release: true })).toBe(404);
+    expect(await first.post({ id: job.id, claim: job.claim, release: true })).toBe(200);
+    expect(await first.post({ id: job.id, claim: job.claim, ok: true, value: {} })).toBe(404);
+    const again = await client(wallet.bridge, "after-reload").next();
+    expect(again.id).toBe(job.id);
+    expect(again.claim).not.toBe(job.claim);
+    expect((await submit(again, { details: PERSON, proof: signed("owner", again, PERSON) }, "after-reload")).body.ok).toBe(true);
+    await form;
+    expect(accepted).toEqual([PERSON]);
+  });
+
+  it("doesn't treat a release of an ordinary approval as an answer", async () => {
+    const approving = watched(wallet.approve({ title: "Approve payment", action: "Approve" }));
+    const page = client(wallet.bridge);
+    const job = await page.next();
+    expect(await page.post({ id: job.id, claim: job.claim, release: true })).toBe(400);
+    expect(wallet.bridge.busy).toBe(true);
+    await page.post({ id: job.id, claim: job.claim, ok: false, error: { name: "PasskeyUserCancelledError", message: "no" } });
+    await expect(approving).rejects.toThrow(/declined/);
+  });
+
+  it("says so when the human closes it", async () => {
+    const form = open();
+    const page = client(wallet.bridge);
+    const job = await page.next();
+    await page.post({ id: job.id, claim: job.claim, ok: false, error: { name: "PasskeyUserCancelledError", message: "Declined by the user" } });
+    await expect(form).rejects.toThrow(/closed the form/);
+    expect(accepted).toEqual([]);
+  });
+
+  it("needs an unlocked wallet", async () => {
+    const locked = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+    await expect(locked.collectSender(PROMPT, async () => undefined)).rejects.toThrow(/locked/);
+    await locked.close();
+  });
+
+  describe("the way to Busha's ID check", () => {
+    const LINK = { open: "https://in.sumsub.com/websdk/p/secret-session-token", notes: ["Busha's reason"] };
+    const IDENTITY = { title: "Verify your identity with Busha", detail: ["Bitdrum's words"], action: "Continue with passkey" };
+    let asked: number;
+    beforeEach(() => { asked = 0; });
+    const check = (answer: string | typeof LINK = LINK) => watched(wallet.openIdentityCheck(IDENTITY, async () => { asked++; return answer; }));
+    const proofFor = (job: Job, secret = "owner") => assertion(wallet.bridge, secret, unb64(job.args[0]), job.args[2] as string);
+    async function send(job: Job, value: unknown, page = "human") {
+      const url = new URL(wallet.bridge.url);
+      const res = await fetch(`${url.origin}/api/result`, {
+        method: "POST",
+        headers: { "x-bitdrum-token": url.searchParams.get("t")!, "x-bitdrum-page": page, "Content-Type": "application/json" },
+        body: JSON.stringify({ id: job.id, claim: job.claim, ok: true, value }),
+      });
+      return { status: res.status, text: await res.text() };
+    }
+
+    it("puts no link in the job, and gives it only to the page that signed", async () => {
+      const opening = check();
+      const job = await client(wallet.bridge).next();
+      expect(job.method).toBe("identityCheck");
+      expect(JSON.stringify(job)).not.toContain("secret-session-token");
+      expect(asked).toBe(0);
+      const out = await send(job, { proof: proofFor(job) });
+      expect(JSON.parse(out.text)).toEqual({ ok: true, ...LINK });
+      await opening;
+      expect(asked).toBe(1);
+    });
+
+    it("gives an agent holding the page link nothing", async () => {
+      const opening = check();
+      const job = await client(wallet.bridge, "agent").next();
+      const out = await send(job, {}, "agent");
+      expect(out.text).not.toContain("secret-session-token");
+      expect(JSON.parse(out.text).ok).toBe(false);
+      await expect(opening).rejects.toThrow(/malformed/);
+      expect(asked).toBe(0);
+    });
+
+    it("refuses another passkey", async () => {
+      const opening = check();
+      const job = await client(wallet.bridge).next();
+      const out = await send(job, { proof: proofFor(job, "stranger") });
+      expect(out.text).not.toContain("secret-session-token");
+      await expect(opening).rejects.toThrow(/didn't come from this wallet's passkey/);
+      expect(asked).toBe(0);
+    });
+
+    it("refuses a signature from an earlier prompt", async () => {
+      const first = check();
+      const old = await client(wallet.bridge).next();
+      const proof = proofFor(old);
+      await send(old, { proof });
+      await first;
+      const second = check();
+      const job = await client(wallet.bridge).next();
+      const out = await send(job, { proof });
+      expect(out.text).not.toContain("secret-session-token");
+      await expect(second).rejects.toThrow(/different challenge/);
+      expect(asked).toBe(1);
+    });
+
+    it("lets the human try again when Textile can't answer", async () => {
+      const opening = check("Textile is busy right now. Try again in a minute.");
+      const job = await client(wallet.bridge).next();
+      expect(JSON.parse((await send(job, { proof: proofFor(job) })).text)).toEqual({ ok: false, retry: true, message: "Textile is busy right now. Try again in a minute." });
+      await wallet.bridge.stop();
+      await expect(opening).rejects.toThrow();
+    });
+
+    it("hands the prompt to the next page when its page goes away", async () => {
+      const opening = check();
+      const first = client(wallet.bridge, "before-reload");
+      const job = await first.next();
+      expect(await first.post({ id: job.id, claim: job.claim, release: true })).toBe(200);
+      const again = await client(wallet.bridge, "after-reload").next();
+      expect(again.id).toBe(job.id);
+      expect(JSON.parse((await send(again, { proof: proofFor(again) }, "after-reload")).text).open).toBe(LINK.open);
+      await opening;
+    });
+
+    it("needs an unlocked wallet", async () => {
+      const locked = new PasskeyKeys({ dataDir: dir, openBrowser: false });
+      await expect(locked.openIdentityCheck(IDENTITY, async () => LINK)).rejects.toThrow(/locked/);
+      await locked.close();
+    });
+
+    it("reaches the page through the real server's wiring", async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-identity-"));
+      fs.mkdirSync(path.join(home, "regtest"), { recursive: true });
+      fs.copyFileSync(path.join(dir, "passkey.json"), path.join(home, "regtest", "passkey.json"));
+      const rt = await createRuntime(loadConfig({ BITDRUM_HOME: home, BITDRUM_NETWORK: "regtest", BITDRUM_DESKTOP_NOTIFY: "0" }), { openBrowser: false });
+      try {
+        rt.session.get = (async () => ({ nairaPayouts: { senderRegistered: async () => true, identityState: async () => "unverified", identityPage: async () => LINK } })) as never;
+        const bridge = rt.passkeys!.bridge;
+        const unlocking = rt.passkeys!.unlock();
+        await answer(bridge, "owner");
+        await answer(bridge, "owner");
+        await unlocking;
+        const opening = rt.service.nairaVerifyIdentity();
+        const page = client(bridge);
+        const job = await page.next();
+        expect(job.method).toBe("identityCheck");
+        expect(await page.post({ id: job.id, claim: job.claim, ok: true, value: { proof: assertion(bridge, "owner", unb64(job.args[0]), job.args[2] as string) } })).toBe(200);
+        expect(await opening).toMatchObject({ verified: false, status: "opened" });
+      } finally {
+        await rt.close();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("on a passphrase wallet", () => {
+    const PHRASE = "correct horse battery staple";
+    let phraseDir: string;
+    let keys: PassphraseKeys;
+
+    beforeEach(async () => {
+      phraseDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-sender-phrase-"));
+      createSeed(phraseDir, PHRASE);
+      keys = new PassphraseKeys({ dataDir: phraseDir, openBrowser: false });
+      await keys.bridge.start();
+      const unlocking = keys.unlock();
+      const page = client(keys.bridge);
+      const job = await page.next();
+      await page.post({ id: job.id, claim: job.claim, ok: true, value: PHRASE });
+      await unlocking;
+    });
+    afterEach(async () => {
+      await keys.close();
+      fs.rmSync(phraseDir, { recursive: true, force: true });
+    });
+
+    const post = async (job: Job, value: unknown) => {
+      const url = new URL(keys.bridge.url);
+      const res = await fetch(`${url.origin}/api/result`, {
+        method: "POST",
+        headers: { "x-bitdrum-token": url.searchParams.get("t")!, "x-bitdrum-page": "human", "Content-Type": "application/json" },
+        body: JSON.stringify({ id: job.id, claim: job.claim, ok: true, value }),
+      });
+      return (await res.json()) as { ok: boolean; retry?: boolean };
+    };
+
+    it("takes the details with the right passphrase", async () => {
+      const form = watched(keys.collectSender(PROMPT, async (d) => { accepted.push(d); return undefined; }));
+      const job = await client(keys.bridge).next();
+      expect((await post(job, { details: PERSON, passphrase: PHRASE })).ok).toBe(true);
+      await form;
+      expect(accepted).toEqual([PERSON]);
+    });
+
+    it("gives the ID check's link only for the right passphrase", async () => {
+      const link = { open: "https://in.sumsub.com/websdk/p/secret-session-token", notes: [] };
+      const prompt = { title: "Verify your identity with Busha", action: "Continue" };
+      const opening = watched(keys.openIdentityCheck(prompt, async () => link));
+      const job = await client(keys.bridge).next();
+      expect(job.method).toBe("identityCheck");
+      expect(await post(job, { passphrase: PHRASE })).toEqual({ ok: true, ...link });
+      await opening;
+
+      const guessing = watched(keys.openIdentityCheck(prompt, async () => link));
+      const next = await client(keys.bridge).next();
+      const out = await post(next, { passphrase: "a guess" });
+      expect(out.ok).toBe(false);
+      expect(JSON.stringify(out)).not.toContain("secret-session-token");
+      await expect(guessing).rejects.toThrow(/Wrong passphrase/);
+    });
+
+    it("reaches the page through the real server's wiring", async () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-identity-phrase-"));
+      const config = loadConfig({ BITDRUM_HOME: home, BITDRUM_KEYS: "mnemonic", BITDRUM_NETWORK: "regtest", BITDRUM_DESKTOP_NOTIFY: "0" });
+      createSeed(config.dataDir, PHRASE);
+      const rt = await createRuntime(config, { openBrowser: false });
+      try {
+        const link = { open: "https://in.sumsub.com/websdk/p/secret-session-token", notes: [] };
+        rt.session.get = (async () => ({ nairaPayouts: { senderRegistered: async () => true, identityState: async () => "unverified", identityPage: async () => link } })) as never;
+        const page = client(rt.passphrases!.bridge);
+        const unlocking = rt.passphrases!.unlock();
+        const first = await page.next();
+        await page.post({ id: first.id, claim: first.claim, ok: true, value: PHRASE });
+        await unlocking;
+        const opening = rt.service.nairaVerifyIdentity();
+        const job = await page.next();
+        expect(job.method).toBe("identityCheck");
+        expect(await page.post({ id: job.id, claim: job.claim, ok: true, value: { passphrase: PHRASE } })).toBe(200);
+        expect(await opening).toMatchObject({ verified: false, status: "opened" });
+      } finally {
+        await rt.close();
+        fs.rmSync(home, { recursive: true, force: true });
+      }
+    });
+
+    it("ends the form on a wrong passphrase, so its link can't be used to keep guessing", async () => {
+      const form = watched(keys.collectSender(PROMPT, async (d) => { accepted.push(d); return undefined; }));
+      const job = await client(keys.bridge).next();
+      const out = await post(job, { details: PERSON, passphrase: "a guess" });
+      expect(out.ok).toBe(false);
+      expect(out.retry).toBeUndefined();
+      await expect(form).rejects.toThrow(/Wrong passphrase/);
+      expect((await post(job, { details: PERSON, passphrase: PHRASE })).ok).toBe(false);
+      expect(accepted).toEqual([]);
+    });
   });
 });

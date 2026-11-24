@@ -16,8 +16,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { loadConfig } from "../src/config.ts";
 import { PasskeyBridge } from "../src/passkey/bridge.ts";
 import { PasskeyKeys } from "../src/passkey/index.ts";
+import type { NairaSender } from "../src/naira-sender.ts";
+import { createRuntime } from "../src/runtime.ts";
 import { PassphraseKeys } from "../src/wallet/passphrase.ts";
 import { createSeed } from "../src/wallet/seed.ts";
 
@@ -266,6 +269,150 @@ try {
     await until(`[...document.querySelectorAll("#view button")].some((b) => b.textContent === "Show my recovery phrase") && ticket !== null`, "the recovery page");
   };
 
+  // An older tab holds the prompt: the page the human just opened shows it, and the old one can't answer.
+  const tabsWallet = await freshWallet();
+  pressing = true;
+  await page("Page.navigate", { url: tabsWallet.keys.bridge.url });
+  await tabsWallet.keys.unlock();
+  pressing = false;
+  await new Promise((r) => setTimeout(r, 300));
+  const prompted = tabsWallet.keys.approve({ title: "Send Naira to this bank account?", rows: [{ label: "You send", value: "200 cNGN" }], action: "Approve with passkey", tone: "pay" });
+  prompted.catch(() => {});
+  await until(`document.querySelector("#view h1").textContent === "Send Naira to this bank account?"`, "the prompt in the first tab");
+  const second = await cdp.send("Target.createTarget", { url: tabsWallet.keys.bridge.url });
+  const secondSession = (await cdp.send("Target.attachToTarget", { targetId: second.targetId, flatten: true })).sessionId;
+  await cdp.send("Runtime.enable", {}, secondSession);
+  const inSecond = async (expression: string) => (await cdp.send("Runtime.evaluate", { expression, returnByValue: true, userGesture: true }, secondSession)).result.value;
+  for (let i = 0; i < 200 && (await inSecond(`document.querySelector("#view h1")?.textContent`)) !== "Send Naira to this bank account?"; i++) await new Promise((r) => setTimeout(r, 50));
+  check((await inSecond(`document.querySelector("#view h1").textContent`)) === "Send Naira to this bank account?", "a newly opened tab shows a prompt an older tab was holding, instead of Ready");
+  await tapButton("Approve with passkey");
+  await until(`document.querySelector("#view h1").textContent === "This prompt has ended"`, "the old tab's notice");
+  check(true, "the older tab says the prompt moved instead of claiming it was approved");
+  // Virtual authenticators belong to one tab, so the new tab answers this one by declining.
+  await inSecond(`[...document.querySelectorAll("#view button")].find((b) => b.textContent === "Decline").click()`);
+  check(await prompted.then(() => false, (e: Error) => /declined/.test(e.message)), "the new tab's answer is the one that counts");
+  await page("Page.navigate", { url: "about:blank" });
+  await new Promise((r) => setTimeout(r, 400));
+  const movedApproval = tabsWallet.keys.approve({ title: "Second prompt", action: "Approve with passkey", tone: "pay" });
+  for (let i = 0; i < 200 && (await inSecond(`document.querySelector("#view h1")?.textContent`)) !== "Second prompt"; i++) await new Promise((r) => setTimeout(r, 50));
+  await page("Page.navigate", { url: tabsWallet.keys.bridge.url });
+  await until(`document.querySelector("#view h1")?.textContent === "Second prompt"`, "the prompt in the reopened tab");
+  await tapButton("Approve with passkey");
+  await movedApproval;
+  check(true, "a prompt that moved tabs is approved with the real passkey");
+  await cdp.send("Target.closeTarget", { targetId: second.targetId });
+  await page("Page.bringToFront");
+  await tabsWallet.keys.close();
+
+  // The sender's details for a Naira payout: typed and signed on the real page, and never part of a job.
+  const senderWallet = await freshWallet();
+  pressing = true;
+  await page("Page.navigate", { url: senderWallet.keys.bridge.url });
+  await senderWallet.keys.unlock();
+  pressing = false;
+  await new Promise((r) => setTimeout(r, 300));
+  const accepted: NairaSender[] = [];
+  const beforeForm = cdp.events.length;
+  const senderForm = senderWallet.keys.collectSender(
+    { title: "Who is sending this payout?", detail: ["Busha needs this once."], action: "Save with passkey", tone: "pay" },
+    async (d) => {
+      accepted.push(d);
+      return accepted.length === 1 ? "Busha wants a different postal code." : undefined;
+    },
+  );
+  const fill = (values: Record<string, string>) =>
+    evaluate(`(() => { for (const [k, v] of Object.entries(${JSON.stringify(values)})) document.querySelector('form.sender input[name="' + k + '"]').value = v; })()`);
+  const onCheckScreen = `document.querySelector("#view h1").textContent === "Check your details"`;
+  await until(`!!document.querySelector("form.sender")`, "the sender form");
+  await page("Page.reload");
+  await until(`!!document.querySelector("form.sender")`, "the sender form after a reload");
+  check(senderWallet.keys.bridge.busy, "reloading the page brings the unfinished form back");
+  await tapButton("Continue");
+  check((await heading()) === "Who is sending this payout?", "the form won't continue while it's empty");
+  await fill({ firstName: "  Adaeze ", lastName: "O'Neill-Obi", email: "adaeze@example.com", phone: "0801 234 5678", birthDate: "1990-02-14", line1: "12  Marina Road", line2: "", city: "Lagos", state: "Lagos", postalCode: "101233" });
+  await tapButton("Continue");
+  check((await heading()) === "Who is sending this payout?", "or without accepting Busha's terms");
+  await evaluate(`document.querySelector('form.sender input[type="checkbox"]').click()`);
+  await tapButton("Continue");
+  await until(onCheckScreen, "the check screen");
+  const checkText = (await evaluate(`document.querySelector("#view").innerText`)) as string;
+  check(["Adaeze O'Neill-Obi", "+2348012345678", "14-02-1990", "12 Marina Road, Lagos, Lagos, 101233"].every((v) => checkText.includes(v)), "the check screen shows the cleaned-up values to confirm");
+
+  // How a browser reports Face ID being cancelled. Chrome's virtual authenticator can't recover from a real failed check.
+  await evaluate(`(() => { const c = navigator.credentials; c.get = () => { delete c.get; return Promise.reject(new DOMException("cancelled", "NotAllowedError")); }; })()`);
+  await tapButton("Save with passkey");
+  await until(`(document.querySelector("#view .status.err")?.textContent ?? "").includes("cancelled")`, "the cancelled passkey message");
+  check(accepted.length === 0 && (await evaluate(onCheckScreen)), "a cancelled passkey prompt sends nothing and loses nothing");
+
+  await tapButton("Save with passkey");
+  await until(`(document.querySelector("#view .status.err")?.textContent ?? "").includes("different postal code")`, "Busha's message on the form");
+  check((await evaluate(`document.querySelector('form.sender input[name="email"]').value`)) === "adaeze@example.com", "Busha's refusal comes back to the form with everything still filled in");
+  await fill({ postalCode: "100001" });
+  await tapButton("Continue");
+  await until(onCheckScreen, "the check screen again");
+  await tapButton("Save with passkey");
+  await until(`document.querySelector("#view h1").textContent === "Details saved"`, "the saved screen");
+  await senderForm;
+  check(
+    JSON.stringify(accepted.at(-1)) ===
+      JSON.stringify({ firstName: "Adaeze", lastName: "O'Neill-Obi", email: "adaeze@example.com", phone: "+2348012345678", birthDate: "14-02-1990", line1: "12 Marina Road", line2: "", city: "Lagos", state: "Lagos", postalCode: "100001", acceptedTerms: true }),
+    "the server verified the page's passkey signature over exactly what was typed",
+  );
+  const formRequests = cdp.events.slice(beforeForm).filter((e) => e.sessionId === sessionId && e.method === "Network.requestWillBeSent").map((e) => e.params.request);
+  const carrying = formRequests.filter((r) => (r.url + (r.postData ?? "")).includes("adaeze@example.com"));
+  check(carrying.length === 2 && carrying.every((r) => r.url === `${senderWallet.keys.bridge.origin}/api/result` && r.method === "POST"), "the details left the page only in its two signed answers to Bitdrum");
+  await senderWallet.keys.close();
+
+  // The way to Busha's ID check, through the real server's wiring: the link reaches the page only in reply to the passkey, as a real link to tap.
+  const idWallet = await freshWallet();
+  await idWallet.keys.close();
+  const idHome = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-e2e-identity-"));
+  dirs.push(idHome);
+  fs.mkdirSync(path.join(idHome, "regtest"), { recursive: true });
+  fs.copyFileSync(idWallet.file, path.join(idHome, "regtest", "passkey.json"));
+  const idRuntime = await createRuntime(loadConfig({ BITDRUM_HOME: idHome, BITDRUM_NETWORK: "regtest", BITDRUM_DESKTOP_NOTIFY: "0" }), { openBrowser: false });
+  const KYC_LINK = "https://in.sumsub.com/websdk/p/e2e-session-token";
+  let linkAsks = 0;
+  // Only the wallet is a stand-in: the tool's service, the runtime's wiring, the page and the passkey are real.
+  idRuntime.session.get = (async () => ({
+    nairaPayouts: {
+      senderRegistered: async () => true,
+      identityState: async () => "unverified",
+      identityPage: async () => (++linkAsks === 1 ? "Textile is busy right now. Try again in a minute." : { open: KYC_LINK, notes: ["The photo was blurry."] }),
+    },
+  })) as never;
+  pressing = true;
+  await page("Page.navigate", { url: idRuntime.passkeys!.bridge.url });
+  await idRuntime.passkeys!.unlock();
+  pressing = false;
+  await new Promise((r) => setTimeout(r, 300));
+  const beforeIdCheck = cdp.events.length;
+  const idCheck = idRuntime.service.nairaVerifyIdentity();
+  const onIdPrompt = `document.querySelector("#view h1")?.textContent === "Verify your identity with Busha"`;
+  await until(onIdPrompt, "the ID check prompt");
+  await page("Page.reload");
+  await until(onIdPrompt, "the ID check prompt after a reload");
+  check(idRuntime.passkeys!.bridge.busy, "reloading the page brings the ID check back");
+  check(!String(await evaluate(`document.documentElement.outerHTML`)).includes("e2e-session-token"), "the page has no link before the passkey");
+  await evaluate(`(() => { const c = navigator.credentials; c.get = () => { delete c.get; return Promise.reject(new DOMException("cancelled", "NotAllowedError")); }; })()`);
+  await tapButton("Continue with passkey");
+  await until(`(document.querySelector("#view .status.err")?.textContent ?? "").includes("cancelled")`, "the cancelled passkey message");
+  check(linkAsks === 0, "a cancelled passkey prompt asks Textile for nothing");
+  await tapButton("Continue with passkey");
+  await until(`(document.querySelector("#view .status.err")?.textContent ?? "").includes("busy")`, "Textile's busy message");
+  await tapButton("Continue with passkey");
+  await until(`!!document.querySelector("#view a.btn-primary")`, "the link to Busha's page");
+  const idAnswer = (await idCheck) as { status?: string };
+  check(idAnswer.status === "opened" && !JSON.stringify(idAnswer).includes("e2e-session-token"), "the agent learns the prompt was answered and never sees the link");
+  const shownLink = (await evaluate(`(() => { const a = document.querySelector("#view a.btn-primary"); return { href: a.href, rel: a.rel, target: a.target, text: document.querySelector("#view").innerText }; })()`)) as { href: string; rel: string; target: string; text: string };
+  check(shownLink.href === KYC_LINK && shownLink.target === "_blank" && /noopener/.test(shownLink.rel) && /noreferrer/.test(shownLink.rel), "the signed answer gets a real link that opens apart from this page");
+  check(shownLink.text.includes("in.sumsub.com") && shownLink.text.includes("The photo was blurry."), "the page names the site and Busha's last answer");
+  const idRequests = cdp.events.slice(beforeIdCheck).filter((e) => e.sessionId === sessionId && e.method === "Network.requestWillBeSent").map((e) => e.params.request);
+  check(!idRequests.some((r) => r.url.includes("sumsub")), "nothing goes to Busha's page until the human taps the link");
+  await new Promise((r) => setTimeout(r, 21_000)); // past one idle poll
+  check(!!(await evaluate(`!!document.querySelector("#view a.btn-primary")`)), "the link stays on screen instead of going back to Ready");
+  await idRuntime.close();
+
   const plain = await freshWallet();
   await openRecovery(plain.keys);
   const before = cdp.events.length;
@@ -292,6 +439,10 @@ try {
   await tapButton("Confirm");
   check((await heading()) === "You're backed up", "the right copy finishes the backup");
   check(!(await evaluate(`document.body.innerText`) as string).includes(plain.phrase), "and the words are off the page");
+  const finishing = (await evaluate(`[...document.querySelectorAll("#view button")].map((b) => b.textContent).join("|")`)) as string;
+  check(finishing === "Back to Bitdrum|Show the words again", "finishing offers the way back, and the words again only on request, never a fresh backup");
+  const savedNote = JSON.parse((await evaluate(`sessionStorage.getItem("bd_recovery_saved")`)) as string);
+  check(savedNote.credentialId === plain.record().credentialId && savedNote.checked === true && Object.keys(savedNote).length === 2, "and leaves the page that sent it only the passkey's id and that the copy was checked");
   await plain.keys.close();
 
   // The first wallets were labelled "LightPay": the default label would derive a different, empty wallet.
@@ -392,6 +543,63 @@ try {
   await new Promise((r) => setTimeout(r, 21_000)); // past one idle poll
   check((await heading()) === "Connect again", "an expired code isn't followed, and the instruction stays on screen");
   await late.stop();
+
+  // The backup step after sign-up, when the recovery page opens in place of it (in-app browsers have no tabs):
+  // finishing there goes back, and the sign-up page carries on to the app instead of asking again.
+  const signup = await freshWallet();
+  const signupId = signup.record().credentialId as string;
+  // Any page that loads will do as the app: a real file, so the browser shows it rather than an error page.
+  const landed = `${signup.keys.bridge.origin}/assets/favicon.png?back-in-the-app`;
+  const finishPrompt = () => ({ title: "Connected", detail: ["Returning you…"], action: "", walletReady: true, backup: { credentialId: signupId, detail: ["Save it."], action: "Continue to Claude", validUntil: Date.now() + 9 * 60_000 } });
+  await page("Page.navigate", { url: "about:blank" });
+  await page("Page.navigate", { url: signup.keys.bridge.url });
+  await signup.keys.bridge.call("redirect", [landed], finishPrompt());
+  await until(`document.querySelector("#view h1").textContent === "Save your recovery phrase"`, "the sign-up backup step");
+  await evaluate(`(() => { const a = document.querySelector("#view a.btn-primary"); a.target = "_self"; a.click(); return true; })()`);
+  await until(`location.pathname === "/recovery" && [...document.querySelectorAll("#view button")].some((b) => b.textContent === "Show my recovery phrase") && ticket !== null`, "the recovery page in the same tab");
+  await tapButton("Show my recovery phrase");
+  await until(`!!document.querySelector("ol.words")`, "the new wallet's words");
+  const signupWords = (await shownWords()).split(" ");
+  check(signupWords.join(" ") === signup.phrase, "the recovery page shows the new wallet's own words");
+  await tapButton("I've written them down");
+  await until(`document.querySelectorAll("input.field").length === 2`, "the copy check");
+  await evaluate(`(() => { const words = ${JSON.stringify(signupWords)}; for (const f of document.querySelectorAll("input.field")) f.value = words[Number(/\\d+/.exec(f.placeholder)[0]) - 1]; })()`);
+  await tapButton("Confirm");
+  await until(`document.querySelector("#view h1").textContent === "You're backed up"`, "the finished backup");
+  await tapButton("Back to Bitdrum");
+  await until(`location.pathname === "/" && document.querySelector("#view h1")?.textContent === "Recovery phrase saved"`, "the sign-up page again");
+  check((await evaluate(`[...document.querySelectorAll("#view button")].map((b) => b.textContent).join("|")`)) === "Continue to Claude", "back on the sign-up page, the words show as saved and Continue leads");
+  await tapButton("Continue to Claude");
+  await until(`location.href === ${JSON.stringify(landed)}`, "the app's redirect");
+  check(await evaluate(`sessionStorage.getItem("bd_resume") === null && sessionStorage.getItem("bd_recovery_saved") === null`), "and it carries on to the app, leaving nothing in the tab");
+
+  // With tabs, the recovery tab tells the sign-up tab, and its Done closes it rather than starting over.
+  await page("Page.navigate", { url: "about:blank" });
+  await page("Page.navigate", { url: signup.keys.bridge.url });
+  await signup.keys.bridge.call("redirect", [landed], finishPrompt());
+  await until(`document.querySelector("#view h1").textContent === "Save your recovery phrase"`, "the backup step in the sign-up tab");
+  const recoveryTab = await cdp.send("Target.createTarget", { url: `${signup.keys.bridge.origin}/recovery#c=${signupId}` });
+  const recoverySession = (await cdp.send("Target.attachToTarget", { targetId: recoveryTab.targetId, flatten: true })).sessionId;
+  await cdp.send("Runtime.enable", {}, recoverySession);
+  const inRecovery = async (expression: string) => (await cdp.send("Runtime.evaluate", { expression, returnByValue: true, userGesture: true }, recoverySession)).result.value;
+  for (let i = 0; i < 200 && !(await inRecovery(`typeof done === "function" && !!document.querySelector("#view h1")`)); i++) await new Promise((r) => setTimeout(r, 50));
+  // Virtual authenticators belong to one tab, so this tab goes straight to the end of a backup.
+  await inRecovery(`(() => { shownFor = ${JSON.stringify(signupId)}; done(true); return true; })()`);
+  await until(`document.querySelector("#view h1")?.textContent === "Recovery phrase saved"`, "the sign-up tab hearing the backup finished");
+  check(true, "a finished backup in another tab shows on the sign-up tab, which then leads with Continue");
+  const tabButtons = (await inRecovery(`[...document.querySelectorAll("#view button")].map((b) => b.textContent).join("|")`)) as string;
+  check(tabButtons === "Done|Show the words again" || tabButtons === "Back to Bitdrum|Show the words again", `the recovery tab ends with a way out, not another backup (${tabButtons})`);
+  if (tabButtons.startsWith("Done")) {
+    await inRecovery(`[...document.querySelectorAll("#view button")].find((b) => b.textContent === "Done").click()`);
+    await new Promise((r) => setTimeout(r, 700));
+    const open = ((await cdp.send("Target.getTargets")).targetInfos as Array<{ targetId: string }>).some((t) => t.targetId === recoveryTab.targetId);
+    check(!open || (await inRecovery(`document.querySelector("#view h1").textContent`)) === "All set", `Done closes the tab, or says where to go (${open ? "said where to go" : "closed"})`);
+    if (open) await cdp.send("Target.closeTarget", { targetId: recoveryTab.targetId });
+  } else {
+    await cdp.send("Target.closeTarget", { targetId: recoveryTab.targetId });
+  }
+  await page("Page.bringToFront");
+  await signup.keys.close();
 
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
   pressing = true;

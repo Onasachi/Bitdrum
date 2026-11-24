@@ -1,3 +1,5 @@
+import type { NairaSender } from "../naira-sender.js";
+import type { PageReply } from "../passkey/bridge.js";
 /**
  * Wallet key material, from a passkey or the encrypted mnemonic. Same shape
  * as the Breez SDK's `Seed`, defined here so no backend's types leak into the
@@ -110,6 +112,225 @@ export interface EvmUsdtChainBalance {
   gasOrUsdt?: boolean;
   /** A second USDT contract: the chain whose network and gas coin it shares. */
   variantOf?: string;
+  /** Other tokens this wallet can swap on the chain. Null amount: it didn't answer. */
+  tokens?: Array<{ symbol: string; amount: number | null }>;
+}
+
+export interface SwapQuoteInput {
+  chain: string;
+  sell: string;
+  buy: string;
+  /** In units of the sold token. */
+  amount: number;
+}
+
+/** Where a swap trades: Textile's market makers, or Uniswap when Textile has no usable price. */
+export type SwapVenueName = "textile" | "uniswap";
+
+/** What a swap needs before it can run, with the price it would get right now. */
+export interface SwapShortfall {
+  chain: string;
+  chainName: string;
+  sell: string;
+  buy: string;
+  sellUnits: bigint;
+  sellDecimals: number;
+  buyUnits: bigint;
+  buyDecimals: number;
+  venue: SwapVenueName;
+  /** The sold token this wallet holds now. */
+  heldUnits: bigint;
+  /** Set when the wallet can't pay the network fee: the most it could cost, in 18-decimal units of each asset that can pay it. */
+  fee?: { gasCoin: string; inGasCoin: bigint; inUsdt?: bigint };
+  /** Where to send what's missing. */
+  address: string;
+}
+
+/** What a human approves: the swap can spend at most `sellUnits`, must pay at least `minBuyUnits`, and costs at most `maxFee` in network fees. */
+export interface SwapPlan {
+  chain: string;
+  sell: string;
+  buy: string;
+  sellUnits: bigint;
+  minBuyUnits: bigint;
+  /** 18-decimal units of the fee asset. */
+  maxFee: bigint;
+  feeIn: FeeChoice;
+  /** Textile when absent. */
+  venue?: SwapVenueName;
+  /** Uniswap only: the packed route that was priced and approved. */
+  route?: string;
+}
+
+export interface SwapQuoteResult extends SwapPlan {
+  chainName: string;
+  buyUnits: bigint;
+  /** Textile's fee, in the sold token, already inside the price. Zero on Uniswap, whose pool fees are inside the route's price. */
+  textileFeeUnits: bigint;
+  feeAsset: string;
+  venue: SwapVenueName;
+}
+
+/** Fields of a swap's record as it moves along. */
+export interface SwapProgress {
+  status?: "approving" | "swapping" | "completed" | "failed";
+  rfq_id?: string;
+  approve_tx?: string;
+  swap_tx?: string;
+  sold_units?: string;
+  bought_units?: string;
+  fee_paid?: string;
+  error?: string;
+}
+
+/** What an independent market rate says this swap should pay. */
+export interface SwapMarket {
+  marketBuyUnits: bigint;
+  sources: string[];
+}
+
+/** Swaps between tokens this wallet holds, when enabled. */
+export interface SwapApi {
+  /** Prices first, so it works before the tokens arrive. Throws SwapNotReady, with the price, when the wallet lacks the token or the fee. */
+  quote(input: SwapQuoteInput): Promise<SwapQuoteResult>;
+  /** Textile's live price for a swap, in units of the bought token. Needs no balance and creates nothing. */
+  previewBuy(input: SwapQuoteInput): Promise<bigint>;
+  /** Refuses a floor too far below the independent market rate. */
+  marketCheck(plan: SwapPlan): Promise<SwapMarket>;
+  execute(id: string, plan: SwapPlan, note: (p: SwapProgress) => void): Promise<SwapProgress>;
+  settle(id: string, plan: SwapPlan): Promise<SwapProgress | undefined>;
+}
+
+/** A Nigerian bank Busha can pay out to. */
+export interface NairaBank {
+  code: string;
+  name: string;
+}
+
+export interface NairaPayoutInput {
+  /** cNGN to send, to two decimals. */
+  amount: number;
+  bankCode: string;
+  accountNumber: string;
+  /** The least the bank account may receive, in Naira. By default, 97% of the amount. */
+  minNaira?: number;
+}
+
+/** Where a payout goes. Held in memory for that one payout: never stored or logged. */
+export interface NairaRecipient {
+  bankCode: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+}
+
+/** What the human approves. */
+export interface NairaPayoutPlan {
+  sendUnits: bigint;
+  minKobo: bigint;
+  /** The most one transaction may cost in gas. */
+  maxFee: bigint;
+  /** Bitdrum's fee in base units of the asset sent, taken only once the bank is paid. */
+  feeUnits: bigint;
+  /** Paycrest: the chain the order runs on. */
+  chain?: string;
+  /** Paycrest: the most that may leave the wallet for the order, its fees included. */
+  totalUnits?: bigint;
+  /** Paycrest: what pays the deposit's gas. */
+  feeIn?: FeeChoice;
+}
+
+export interface NairaPayoutQuote extends NairaPayoutPlan {
+  chain: string;
+  feeAsset: string;
+  /** For spending limits, from the independent market price. */
+  amountUsd: number;
+  recipient: NairaRecipient;
+  /** Set for a route other than cNGN through Busha. */
+  route?: { provider: "paycrest"; asset: "USDT"; decimals: number; totalUnits: bigint; estimateKobo: bigint };
+}
+
+export type NairaPayoutProgressStatus = "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed";
+
+/** Fields of a payout's record as it advances. */
+export interface NairaPayoutProgress {
+  status?: NairaPayoutProgressStatus;
+  textile_id?: string;
+  target_kobo?: string;
+  deposit_tx?: string;
+  fee_paid?: string;
+  error?: string;
+  bitdrum_fee?: string;
+  bitdrum_fee_status?: "due" | "sending" | "paid" | "waived" | "unpaid";
+  bitdrum_fee_tx?: string;
+  total_units?: string;
+}
+
+/** Where Busha's check of the sender's identity stands. */
+export type NairaIdentityState = "unverified" | "pending" | "verified" | "rejected" | "expired";
+
+/** Bitdrum's fee on a Naira payout: a percentage of it, held between a minimum and a cap, and the wallet that collects it. */
+export interface NairaFeePolicy {
+  bps: number;
+  minKobo: number;
+  maxKobo: number;
+  address: string;
+}
+
+/** What one route would pay a bank for a given spend, before anything is booked. */
+export interface NairaRoutePrice {
+  /** The token amount that converts once the fees are set aside. */
+  sendUnits: bigint;
+  sendAmount: number;
+  /** What the bank should receive, in kobo. */
+  bankKobo: bigint;
+  /** The provider's own charge, in words for the human. */
+  providerFee: string;
+  /** Bitdrum's fee, in kobo. */
+  bitdrumKobo: bigint;
+}
+
+/** What running and following an approved payout takes, whichever provider pays the bank. */
+export interface NairaSettlementApi {
+  execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;
+  settle(id: string, plan: NairaPayoutPlan, externalId: string | null): Promise<NairaPayoutProgress | undefined>;
+  /** Takes Bitdrum's fee, at most once, for a payout the bank has received. */
+  collectFee(id: string, plan: NairaPayoutPlan): Promise<NairaPayoutProgress>;
+}
+
+export interface UsdtNairaInput {
+  amount: number;
+  /** A Bitdrum chain id: celo or bsc. */
+  chain: string;
+  bankCode: string;
+  accountNumber: string;
+  minNaira?: number;
+}
+
+/** USDT to a Nigerian bank account through Paycrest, when enabled. */
+export interface UsdtNairaApi extends NairaSettlementApi {
+  banks(search?: string): Promise<NairaBank[]>;
+  /** The one bank a name means, or a refusal asking for a clearer one. */
+  findBank(name: string): Promise<NairaBank>;
+  /** What this route would pay for `amount` USDT leaving the wallet, fees included. */
+  price(input: { chain: string; amount: number }): Promise<NairaRoutePrice>;
+  quote(input: UsdtNairaInput): Promise<NairaPayoutQuote>;
+}
+
+/** cNGN to a Nigerian bank account, when enabled. */
+export interface NairaPayoutApi extends NairaSettlementApi {
+  banks(search?: string): Promise<NairaBank[]>;
+  /** Whether Busha has this wallet's sender on file. */
+  senderRegistered(): Promise<boolean>;
+  /** Hands the sender to Textile and Busha. Returns what to tell the human if they weren't accepted. */
+  registerSender(details: NairaSender): Promise<string | undefined>;
+  /** What Busha would pay a bank for this much cNGN, Bitdrum's fee set aside. */
+  priceFromCngn(cngnUnits: bigint): Promise<NairaRoutePrice>;
+  /** Where Busha's ID check stands. Null: Textile has no sender for this wallet. */
+  identityState(): Promise<NairaIdentityState | null>;
+  /** Busha's verification page, for the human's page only, or what to tell them if it can't be opened. */
+  identityPage(): Promise<PageReply | string>;
+  quote(input: NairaPayoutInput): Promise<NairaPayoutQuote>;
 }
 
 export interface PreparedSend {
@@ -195,6 +416,11 @@ export interface FundingRequest {
  */
 export interface WalletProvider {
   readonly name: string;
+  /** Swaps inside this wallet, when a swap venue is configured. */
+  readonly swaps?: SwapApi;
+  /** Payouts from cNGN to a Nigerian bank account, when enabled. */
+  readonly nairaPayouts?: NairaPayoutApi;
+  readonly usdtNairaPayouts?: UsdtNairaApi;
   /** `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls. */
   getBalance(opts?: { ownBalances?: boolean }): Promise<Balance>;
   /** USD per BTC. */

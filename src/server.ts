@@ -5,8 +5,11 @@ import { UserError, errorMessage } from "./errors.js";
 import { PROMPTS, buildGuide } from "./guide.js";
 import type { ElicitResult, RequestContext } from "./payments.js";
 import { log, type Runtime } from "./runtime.js";
+import { SWAP_NOTES, SWAP_SYMBOLS, swapCatalog } from "./wallet/swap-pairs.js";
 
-const REDACT = new Set(["confirmation_code", "code"]);
+const REDACT = new Set(["confirmation_code", "code", "account_number", "bank_code", "search"]);
+/** Their answers name a person's bank, which Bitdrum doesn't keep, so the audit log records only that they ran. */
+const WITHHOLD_RESULT = new Set(["find_naira_bank", "quote_naira_payout"]);
 /** Passkey page tokens (`?t=`) stay out of the audit log. */
 const redactTokens = (text: string) => text.replace(/([?&]t=)[\w-]+/g, "$1<redacted>");
 
@@ -16,7 +19,8 @@ const SAFETY = "Only the human can approve payments; never invent, guess or rela
 
 /** Tools that reach the network, create invoices or prompt the human: limited per wallet (audit M9). */
 const COSTLY = new Set(["quote_payment", "pay", "fund_wallet", "set_limits", "add_payee", "list_payout_routes", "claim_deposit", "set_bitcoin_usd", "wallet_status", "get_started",
-  "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits"]);
+  "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits", "quote_swap", "swap", "swap_status",
+  "find_naira_bank", "naira_sender_details", "naira_verify_identity", "find_usdt_naira_bank", "compare_naira_routes", "quote_usdt_naira_payout", "quote_naira_payout", "naira_payout", "naira_payout_status"]);
 const CALLS_PER_MINUTE = 120;
 const COSTLY_PER_MINUTE = 30;
 
@@ -89,7 +93,7 @@ export function createServer(rt: Runtime): McpServer {
             try {
               const result = await handler(args);
               const text = JSON.stringify(result, null, 2);
-              rt.store.audit(name, safeArgs, true, redactTokens(text));
+              rt.store.audit(name, safeArgs, true, WITHHOLD_RESULT.has(name) ? "(withheld)" : redactTokens(text));
               return { content: [{ type: "text", text }] };
             } catch (err) {
               // File paths say nothing useful to the agent and something to an attacker (audit M14).
@@ -115,7 +119,7 @@ export function createServer(rt: Runtime): McpServer {
     "get_started",
     "Tutorial and menu: the user's wallet summary, the best next step, and what they can ask (check balance, Lightning invoice, pay someone, Bitcoin USD, receipts, limits). Call it when the user is new or asks for help, a menu or what Bitdrum can do.",
     {},
-    () => buildGuide(s, recoveryUrl()),
+    () => buildGuide(s, recoveryUrl(), Boolean(rt.config.textile), Boolean(rt.config.nairaPayouts)),
     { readOnlyHint: true },
   );
 
@@ -209,6 +213,141 @@ export function createServer(rt: Runtime): McpServer {
 
   const chain = z.string().optional().describe("Stablecoin addresses only: destination chain, e.g. base, ethereum, arbitrum, polygon, plasma, solana, tron");
   const asset = z.string().optional().describe("Stablecoin addresses only: USDC or USDT");
+
+  if (rt.config.textile) {
+    tool(
+      "quote_swap",
+      "Price a swap inside this wallet through Textile FX. Moves nothing. Returns a swap_id to start with `swap`. " +
+        "On Celo (celo): between USDT and any of cNGN (Nigerian naira), USDC, USAT (Tether's US dollar), CELO, WETH, G$ (GoodDollar), wARS (Argentine peso), wBRL (Brazilian real), " +
+        "wCOP or COPM (Colombian peso), wMXN (Mexican peso), IDRX (Indonesian rupiah), VGBP (British pound) or VCHF (Swiss franc); and between cNGN and G$. " +
+        "On BNB Smart Chain (bsc): between USDT and cNGN. Other pairs take two swaps through USDT. Textile's market makers decide what they'll quote, so a pair can have no price in one direction for a while; " +
+        "on Celo Bitdrum then prices it on Uniswap instead, held to the same 2% market check. " +
+        "It prices before the wallet holds anything: call it before the human sends a token to swap, to check there's a price now. " +
+        "If the wallet isn't ready it returns can_swap_now false, the price now, and what to send, network fee included.",
+      {
+        chain: z.enum(["bsc", "celo"]).describe("Network the tokens are on"),
+        sell: z.enum(SWAP_SYMBOLS as [string, ...string[]]).describe("Token to swap from"),
+        buy: z.enum(SWAP_SYMBOLS as [string, ...string[]]).describe("Token to get"),
+        amount: z.number().positive().describe("How much of the `sell` token to swap"),
+      },
+      (a) => s.quoteSwap(a),
+      { readOnlyHint: true },
+    );
+    tool(
+      "list_swaps",
+      "List every swap Bitdrum supports, by chain: each token, what it is, what it swaps with directly, and its contract address. Use this when the user asks what they can swap, or before suggesting a swap. Moves nothing.",
+      {},
+      () => ({
+        chains: swapCatalog().map((c) => ({
+          chain: c.chain,
+          name: c.name,
+          pairs: c.pairs,
+          tokens: c.tokens.map((t) => ({ symbol: t.symbol, name: t.name, swaps_with: t.swapsWith, contract: t.contract })),
+        })),
+        good_to_know: SWAP_NOTES,
+        // Only the hosted service serves the page.
+        ...(rt.config.hostedUser && rt.passkeys ? { page: `${rt.passkeys.bridge.origin}/swaps` } : {}),
+        next: "To swap, call quote_swap with the chain, the token to sell, the token to buy and the amount.",
+      }),
+      { readOnlyHint: true },
+    );
+    tool(
+      "swap",
+      `Start a quoted swap. The human always approves it, seeing the amount, the minimum they get and the fees. ${SAFETY}`,
+      { swap_id: z.string().describe("From quote_swap") },
+      (a) => s.swap(a.swap_id, ctx()),
+      { destructiveHint: true },
+    );
+    tool(
+      "swap_status",
+      "Where a swap stands, with what was received and its transaction. Without swap_id, lists recent swaps.",
+      { swap_id: z.string().optional() },
+      (a) => s.swapStatus(a.swap_id),
+      { readOnlyHint: true },
+    );
+  }
+
+  if (rt.config.nairaPayouts) {
+    tool(
+      "find_naira_bank",
+      "Find a Nigerian bank's code for a Naira payout, by name (e.g. GTBank, Access, OPay, Moniepoint).",
+      { search: z.string().max(60).optional().describe("Part of the bank's name") },
+      (a) => s.findNairaBank(a.search),
+      { readOnlyHint: true },
+    );
+    tool(
+      "naira_sender_details",
+      "Busha must know who is sending before it pays a bank, once per wallet. This opens a short form on the human's Bitdrum page for their name, email, phone, date of birth and home address. Never ask for these in chat: they go from the human's browser to Textile and Busha, and you never see them. Returns only whether this wallet is registered.",
+      { update: z.boolean().default(false).describe("True only if the human wants to change details already on file") },
+      (a) => s.nairaSenderDetails(a.update, ctx()),
+    );
+    tool(
+      "naira_verify_identity",
+      "Busha must verify the sender's identity before it pays a bank. Returns where that check stands. If it's needed, this opens a prompt on the human's Bitdrum page that leads to Busha's verification page for their ID and a selfie. Never ask for ID details or photos in chat: they go from the human's browser to Busha, and you never see them or the link.",
+      {},
+      () => s.nairaVerifyIdentity(ctx()),
+    );
+    tool(
+      "quote_naira_payout",
+      "Prepare a payout from this wallet's cNGN on BNB Smart Chain to a Nigerian bank account. Checks the account and the balance. Books nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
+      {
+        amount_cngn: z.number().positive().describe("cNGN to send, to two decimals"),
+        bank_code: z.string().regex(/^\d{3,6}$/, "a bank code from find_naira_bank").describe("From find_naira_bank"),
+        account_number: z.string().regex(/^\d{6,12}$/, "6 to 12 digits").describe("The recipient's account number"),
+        min_naira: z.number().positive().optional().describe("The least the bank account may receive. Defaults to 97% of the amount. Only lower it if the human agreed to a specific amount"),
+      },
+      (a) => s.quoteNairaPayout({ amount: a.amount_cngn, bankCode: a.bank_code, accountNumber: a.account_number, ...(a.min_naira === undefined ? {} : { minNaira: a.min_naira }) }),
+      { readOnlyHint: true },
+    );
+    if (rt.config.paycrest) {
+      tool(
+        "find_usdt_naira_bank",
+        "Find a Nigerian bank's code for a payout from USDT (e.g. GTBank, Access, OPay). These codes only work with quote_usdt_naira_payout.",
+        { search: z.string().max(60).optional().describe("Part of the bank's name") },
+        (a) => s.findUsdtNairaBank(a.search),
+        { readOnlyHint: true },
+      );
+      tool(
+        "compare_naira_routes",
+        "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what each route would pay for the same USDT, with every fee, so the human can choose: Busha, which needs a one-time ID check, or Paycrest, which doesn't and is limited to 1,000 USDT per wallet in any 24 hours. Books nothing and moves nothing. Show them both options and let them pick.",
+        {
+          amount_usdt: z.number().positive().describe("USDT leaving the wallet in total, to two decimals. Every fee comes out of this"),
+          chain: z.enum(["celo", "bsc"]).describe("The network holding the USDT"),
+          bank: z.string().min(2).max(60).describe("The bank's name, e.g. GTBank, Access, OPay"),
+          account_number: z.string().regex(/^\d{6,12}$/, "6 to 12 digits").describe("The recipient's account number"),
+        },
+        (a) => s.compareNairaRoutes({ amount: a.amount_usdt, chain: a.chain, bank: a.bank, accountNumber: a.account_number }),
+        { readOnlyHint: true },
+      );
+      tool(
+        "quote_usdt_naira_payout",
+        "Prepare a payout from this wallet's USDT on Celo or BNB Smart Chain to a Nigerian bank account, through Paycrest. Checks the account and the balance. Needs no ID check, so a wallet can send at most 1,000 USDT this way in any 24 hours, fees included. Creates nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
+        {
+          amount_usdt: z.number().positive().describe("USDT to convert, to two decimals. Paycrest's fee and any Bitdrum fee are added on top"),
+          chain: z.enum(["celo", "bsc"]).describe("The network holding the USDT"),
+          bank_code: z.string().regex(/^[A-Z0-9]{4,12}$/, "a bank code from find_usdt_naira_bank").describe("From find_usdt_naira_bank"),
+          account_number: z.string().regex(/^\d{6,12}$/, "6 to 12 digits").describe("The recipient's account number"),
+          min_naira: z.number().positive().optional().describe("The least the bank account may receive. Defaults to 99% of the quote. Only lower it if the human agreed to a specific amount"),
+        },
+        (a) => s.quoteUsdtNairaPayout({ amount: a.amount_usdt, chain: a.chain, bankCode: a.bank_code, accountNumber: a.account_number, ...(a.min_naira === undefined ? {} : { minNaira: a.min_naira }) }),
+        { readOnlyHint: true },
+      );
+    }
+    tool(
+      "naira_payout",
+      `Start a quoted Naira payout. The human always approves it, seeing the account holder's name, the amount, any Bitdrum fee and the least the bank receives. On a cNGN payout they also accept Busha's terms. ${SAFETY}`,
+      { payout_id: z.string().describe("From quote_naira_payout") },
+      (a) => s.nairaPayout(a.payout_id, ctx()),
+      { destructiveHint: true },
+    );
+    tool(
+      "naira_payout_status",
+      "Where a Naira payout stands, with what the bank receives and the transaction hash. Without payout_id, lists recent payouts.",
+      { payout_id: z.string().optional() },
+      (a) => s.nairaPayoutStatus(a.payout_id),
+      { readOnlyHint: true },
+    );
+  }
 
   tool(
     "list_deposits",

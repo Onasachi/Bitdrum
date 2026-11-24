@@ -36,6 +36,35 @@ describe("hosted HTTP server hardening (audit M14, L3, L5, L13)", () => {
     fs.rmSync(home, { recursive: true, force: true });
   });
 
+  it("serves a privacy policy that says what the law requires, with no scripts", async () => {
+    const res = await fetch(`${base}/privacy`);
+    const html = await res.text();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-security-policy")).toContain("script-src 'none'");
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    expect(html).not.toContain("<script");
+    // Section 27 of the Nigeria Data Protection Act: who, why and on what basis, recipients, rights, retention, complaints, automated decisions.
+    for (const required of ["Cracked Studios", "Kaduna, Nigeria", "supports@crackedstudios.xyz", "Legal basis", "Who receives your data", "Your rights", "How long we keep it", "Nigeria Data Protection Commission", "Automated decisions"]) {
+      expect(html).toContain(required);
+    }
+    expect((await fetch(`${base}/privacy`, { method: "HEAD" })).status).toBe(200);
+  });
+
+  it("names every cookie Bitdrum sets", async () => {
+    const html = await (await fetch(`${base}/privacy`)).text();
+    const page = fs.readFileSync("src/passkey/page.html", "utf8");
+    const named = [/const CSRF_COOKIE = "(\w+)"/.exec(fs.readFileSync("src/oauth.ts", "utf8"))![1]!, /"(__Host-\w+)"/.exec(fs.readFileSync("src/passkey/bridge.ts", "utf8"))![1]!, /document\.cookie = `(\w+)=/.exec(page)![1]!];
+    expect(named).toEqual(["bd_csrf", "__Host-bd_browser", "bd_wallet"]);
+    for (const cookie of named) expect(html).toContain(`<code>${cookie}</code>`);
+  });
+
+  it("shows the cookie and privacy notice at the top of the home page", async () => {
+    const html = await (await fetch(`${base}/`)).text();
+    expect(html.indexOf('class="cookie-note"')).toBeLessThan(html.indexOf('class="site-header"'));
+    expect(html).toContain('href="/privacy#cookies"');
+    expect(html).toContain('<a href="/privacy">Privacy policy</a>');
+  });
+
   it("serves the landing page with a CSP that allows exactly its own script", async () => {
     const res = await fetch(`${base}/`);
     const html = await res.text();

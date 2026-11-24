@@ -3,6 +3,7 @@ import "./stdio-guard.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { adminKeySetting } from "./admin.js";
 import { checkEnvNames, loadConfig, loadEnvFiles, positiveInt, type AppConfig } from "./config.js";
 import { PasskeyKeys } from "./passkey/index.js";
 import { serveHttp, trustedProxyIps } from "./http.js";
@@ -43,6 +44,8 @@ Environment:
                       (Tether WDK), one 0x address on all of them. Mainnet only. Fees are paid
                       in each chain's gas coin (USDT0 on Stable, CELO or USDT on Celo). Chains: ${EVM_CHAIN_IDS.join(", ")}
   EVM_RPC_<CHAIN>     Optional RPC URL for one chain, e.g. EVM_RPC_ARBITRUM (default: a public one)
+  TEXTILE_LIVE_API    Textile API key: swaps between USDT and cNGN on bsc and celo (needs BITDRUM_EVM_CHAINS)
+  BITDRUM_NAIRA_PAYOUTS  on: payouts from cNGN to Nigerian banks through Busha (needs TEXTILE_LIVE_API and bsc)
 
 Hosted mode (serve --http): anyone can create a wallet at the public URL.
   BITDRUM_SECRET      Optional. Connector secret for the single pre-existing owner wallet
@@ -84,6 +87,7 @@ async function serveRemote(config: AppConfig): Promise<void> {
     // An explicit public URL (a custom domain) is canonical; send the platform address there.
     canonicalRedirect: Boolean(process.env.BITDRUM_PUBLIC_URL),
     trustedProxyIps: trustedProxyIps(process.env.BITDRUM_TRUSTED_PROXY_IPS),
+    adminKey: adminKeySetting(process.env.BITDRUM_ADMIN_KEY, log),
   });
   log(`hosted mode ready (${config.network}, passkey domain: ${new URL(origin).hostname}, ${hub.stats.users} users)`);
   const shutdown = async () => {

@@ -6,8 +6,9 @@ import { entropyToMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
 import type { CreatePasskeyOutput, DeriveSeedOptions, DeriveSeedsResult, PrfProvider } from "breez-types";
 import { UserError, errorMessage } from "../errors.js";
+import { SENDER_FORM_MS, checkNairaSender, senderChallenge, type NairaSender } from "../naira-sender.js";
 import type { WalletSeed } from "../wallet/types.js";
-import { PasskeyBridge, type Prompt } from "./bridge.js";
+import { PasskeyBridge, type PageReply, type Prompt } from "./bridge.js";
 import type { RecoveryParams, StoredRecovery } from "./recovery.js";
 import { ES256, acceptablePublicKey, approvalChallenge, checkCeremony, recoverP256Keys, verifySignature, type Assertion, type Expected } from "./webauthn.js";
 
@@ -556,6 +557,72 @@ export class PasskeyKeys {
       throw new UserError(`Passkey approval didn't complete: ${errorMessage(err)}`);
     }
     const update = checkApproval(meta, proof.answer, proof.expected);
+    if (update) {
+      this.authority = { ...meta, ...update };
+      this.writeMeta(this.authority);
+    }
+  }
+
+  /**
+   * Shows the form for a Naira payout's sender. The job holds no personal
+   * data, because anyone with the page link can read jobs. The answer must be
+   * signed by this wallet's passkey over exactly the values entered, and only
+   * then does `accept` see them. A message from `accept` goes to that page.
+   */
+  async collectSender(prompt: Prompt, accept: (details: NairaSender) => Promise<string | undefined>): Promise<void> {
+    if (!this.authority) throw new UserError("The wallet is locked. Unlock it first.");
+    const nonce = new Uint8Array(crypto.randomBytes(16));
+    const review = async (raw: unknown) => {
+      const { details, proof } = (decode(raw) ?? {}) as { details?: unknown; proof?: Partial<Assertion> };
+      let clean: NairaSender;
+      try {
+        clean = checkNairaSender(details);
+      } catch (err) {
+        if (err instanceof UserError) return err.message;
+        throw err;
+      }
+      this.checkFormProof(proof, senderChallenge(nonce, clean));
+      return accept(clean);
+    };
+    try {
+      await this.bridge.call("senderDetails", [encode(nonce), encode([credentialBytes(this.authority)]), APPROVAL_SALT], prompt, { timeoutMs: SENDER_FORM_MS, review });
+    } catch (err) {
+      if (err instanceof UserError) throw err;
+      if (err instanceof Error && err.name === "PasskeyUserCancelledError") throw new UserError("The human closed the form. Nothing was saved.");
+      throw new UserError(`The details form didn't complete: ${errorMessage(err)}`);
+    }
+  }
+
+  /**
+   * Leads the human to Busha's ID check. Its link can act for this person and
+   * anyone with the page link can read jobs, so it's in none: the page gets it
+   * only in reply to a signature from this wallet's passkey.
+   */
+  async openIdentityCheck(prompt: Prompt, page: () => Promise<PageReply | string>): Promise<void> {
+    if (!this.authority) throw new UserError("The wallet is locked. Unlock it first.");
+    const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
+    const review = async (raw: unknown) => {
+      this.checkFormProof(((decode(raw) ?? {}) as { proof?: Partial<Assertion> }).proof, challenge);
+      return page();
+    };
+    try {
+      await this.bridge.call("identityCheck", [encode(challenge), encode([credentialBytes(this.authority)]), APPROVAL_SALT], prompt, { timeoutMs: SENDER_FORM_MS, review });
+    } catch (err) {
+      if (err instanceof UserError) throw err;
+      if (err instanceof Error && err.name === "PasskeyUserCancelledError") throw new UserError("The human closed the ID check prompt. Nothing was sent.");
+      throw new UserError(`The ID check prompt didn't complete: ${errorMessage(err)}`);
+    }
+  }
+
+  /** Throws unless this wallet's passkey signed `challenge`. */
+  private checkFormProof(proof: Partial<Assertion> | undefined, challenge: Uint8Array): void {
+    const bytes = (v: unknown) => v instanceof Uint8Array && v.length > 0;
+    if (!bytes(proof?.prf) || proof!.prf!.length !== 32 || ![proof!.credentialId, proof!.authenticatorData, proof!.clientDataJSON, proof!.signature].every(bytes)) {
+      throw new UserError("The passkey page sent back a malformed answer. Nothing was saved.");
+    }
+    const meta = this.authority;
+    if (!meta) throw new UserError("The wallet is locked. Nothing was saved.");
+    const update = checkApproval(meta, proof as Assertion, { challenge, origin: this.bridge.origin, rpId: this.bridge.rpId });
     if (update) {
       this.authority = { ...meta, ...update };
       this.writeMeta(this.authority);

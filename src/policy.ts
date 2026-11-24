@@ -1,6 +1,12 @@
 import { LIMIT_CAPS, type LimitsRow } from "./db/index.js";
 import { fmtSats } from "./units.js";
 
+/**
+ * What one wallet can send through the route that asks for no ID, in any 24
+ * hours, fees included, in millionths of a USDT. No approval can raise it.
+ */
+export const NO_ID_DAILY_CAP = 1_000_000_000n;
+
 export interface PolicyInput {
   amountSats: number;
   feeSats: number;

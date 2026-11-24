@@ -137,6 +137,8 @@
 
   .rails { display: grid; gap: 16px; grid-template-columns: repeat(3, 1fr); }
   @media (max-width: 820px) { .rails { grid-template-columns: 1fr; } }
+  .rails-more { margin-top: 20px; color: var(--body); }
+  .rails-more a { font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
   .rail { padding: 26px; display: grid; gap: 8px; align-content: start; }
   .rail h3 { font-size: 19px; font-stretch: 110%; }
   .rail p { font-size: 15px; color: var(--body); }
@@ -170,6 +172,11 @@
   .note b { color: var(--ink); }
 
   /* --- Footer --- */
+  /* Nigeria's data protection directive wants this seen without scrolling. Every cookie here is a necessary one, so there's nothing to accept. */
+  .cookie-note { padding: 8px 0; background: var(--ink); color: var(--bg); font-size: 13px; line-height: 1.4; text-align: center; }
+  .cookie-note a { color: var(--gold); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+  .cookie-note a:hover { color: var(--bg); }
+
   .site-footer { border-top: 1px solid var(--line); padding: 40px 0; }
   .site-footer .wrap { display: flex; flex-wrap: wrap; gap: 16px 32px; align-items: center; }
   .site-footer .lockup { font-size: 18px; margin-right: auto; }
@@ -180,6 +187,10 @@
 </style>
 </head>
 <body>
+
+<aside class="cookie-note" aria-label="Cookies and privacy">
+  <div class="wrap">Bitdrum only uses the cookies needed for safe sign-in. No ads or tracking. <a href="/privacy#cookies">Privacy policy</a></div>
+</aside>
 
 <header class="site-header">
   <div class="wrap">
@@ -348,6 +359,7 @@
           <p>Deposit over Lightning or on-chain, and claim stuck deposits straight from the chat.</p>
         </div>
       </div>
+      <!--swaps--><p class="rails-more">Stablecoins too: swap USDT with cNGN, USDC, CELO and local-currency tokens on Celo and BNB Smart Chain. <a href="/swaps">See every supported swap</a></p><!--/swaps-->
     </div>
   </section>
 
@@ -410,7 +422,9 @@
       <span class="wordmark">bitdrum</span>
     </span>
     <p>Built on Breez SDK and Spark for the Bitcoin Build-a-thon 2026.</p>
+    <!--swaps--><a href="/swaps">Supported swaps</a><!--/swaps-->
     <a href="/recovery">Recovery phrase</a>
+    <a href="/privacy">Privacy policy</a>
     <a href="https://bitbucket.org/crackedstudios/bitdrum">Source</a>
     <p>MIT licensed.</p>
   </div>

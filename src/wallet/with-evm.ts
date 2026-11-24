@@ -7,12 +7,15 @@ import type {
   Balance,
   FundingMethod,
   FundingRequest,
+  NairaPayoutApi,
+  UsdtNairaApi,
   ParsedDestination,
   PaymentRef,
   PayoutRoute,
   PayoutTarget,
   PreparedSend,
   SentPayment,
+  SwapApi,
   WalletPaymentUpdate,
   WalletProvider,
 } from "./types.js";
@@ -40,6 +43,9 @@ export class WithEvmUsdt implements WalletProvider {
     private readonly base: WalletProvider,
     readonly evm: EvmUsdt,
     private readonly prices?: GasUsdPrices,
+    readonly swaps?: SwapApi,
+    readonly nairaPayouts?: NairaPayoutApi,
+    readonly usdtNairaPayouts?: UsdtNairaApi,
   ) {
     this.name = `${base.name}+evm-usdt`;
   }

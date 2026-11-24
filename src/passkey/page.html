@@ -35,6 +35,16 @@
   .status.ok { color: var(--settled); }
   .status.err { color: var(--danger); }
 
+  /* The sender's details for a Naira payout. */
+  .sender { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 0 0 14px; }
+  .sender label { display: grid; gap: 5px; min-width: 0; font-size: 13px; color: var(--muted); }
+  .sender label.wide { grid-column: 1 / -1; }
+  .sender input:not([type="checkbox"]) { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 10px 12px; font: inherit; font-size: 16px;
+    color: var(--ink); background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius); }
+  .sender label.consent { grid-column: 1 / -1; display: flex; gap: 10px; align-items: flex-start; margin-top: 4px; font-size: 14px; color: var(--ink); }
+  .sender .consent input { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--ink); }
+  @media (max-width: 380px) { .sender { grid-template-columns: 1fr; } .sender label { grid-column: 1 / -1; } }
+
   .foot { margin: 24px 0 0; padding-top: 18px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
 </style>
 </head>
@@ -46,7 +56,7 @@
   </div>
   <div id="view"><h1>Connecting…</h1><p class="status">Waiting for the Bitdrum server.</p></div>
   <p class="foot">Approvals happen only here, with your passkey. Your AI agent can't approve on your behalf. Keep this tab open while the agent works.
-    <a id="backup-link" href="/recovery" target="_blank" rel="noopener">Save your recovery phrase</a></p>
+    <a id="backup-link" href="/recovery" target="_blank" rel="noopener">Save your recovery phrase</a> · <a href="https://bitdrum.xyz/privacy" target="_blank" rel="noopener">Privacy policy</a></p>
 </main>
 <script type="module">
   const CONFIG = __CONFIG__;
@@ -132,7 +142,7 @@
 
   // Each answer carries the claim the server handed this page with the job.
   async function post(job, body) {
-    await fetch("/api/result", {
+    return fetch("/api/result", {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify({ id: job.id, claim: job.claim, ...body }),
@@ -244,15 +254,285 @@
     throw new Error(`unknown method ${job.method}`);
   }
 
+  // Where to carry on if the recovery page opens in place of this one: some in-app browsers have no tabs.
+  // Only a redirect back to the app is kept, never a connector URL, and only in this tab's session.
+  const RESUME = "bd_resume";
+  // What the recovery page leaves in this tab when it opened in place of this one: a passkey id and whether the copy was checked.
+  const SAVED = "bd_recovery_saved";
+  function keepResume(resume) {
+    if (!resume) return;
+    try { sessionStorage.setItem(RESUME, JSON.stringify(resume)); } catch {}
+  }
+  function forgetResume() {
+    try { sessionStorage.removeItem(RESUME); sessionStorage.removeItem(SAVED); } catch {}
+  }
+  function readResume() {
+    try {
+      const r = JSON.parse(sessionStorage.getItem(RESUME) ?? "null");
+      return r && r.token === CONFIG.token && typeof r.url === "string" && /^https?:\/\//.test(r.url) && r.backup ? r : null;
+    } catch { return null; }
+  }
+  function savedHere(credentialId) {
+    try {
+      const s = JSON.parse(sessionStorage.getItem(SAVED) ?? "null");
+      return credentialId && s && s.credentialId === credentialId ? s : null;
+    } catch { return null; }
+  }
+
+  // Follows the connection's redirect back to the app, unless its code has run out.
+  function leaveFor(r) {
+    holdScreen = true;
+    if (typeof r.deadline === "number" && Date.now() > r.deadline) {
+      return render({ title: "Connect again", detail: ["Your wallet is ready, but that took long enough for the connection link to expire. Go back to your app, connect Bitdrum again, and choose Sign in."], tone: "ok" });
+    }
+    render({ title: r.title, detail: r.detail, tone: "ok" });
+    window.location.assign(r.url);
+    return new Promise(() => {}); // stop polling; the page is navigating away
+  }
+
   // Asks the human to save their recovery phrase, on its own page. Nothing secret passes through this one.
-  function backupStep({ detail, action, credentialId }) {
+  // That page says when the words are saved, so this one can show it and lead with the way on.
+  function backupStep({ detail, action, credentialId }, resume) {
     return new Promise((resolve) => {
       const href = credentialId ? `/recovery#c=${credentialId}` : "/recovery";
-      const open = el("a", { className: "btn btn-block btn-primary", href, target: "_blank", rel: "noopener" }, "Show my recovery phrase");
-      const next = el("button", { className: "btn btn-block btn-secondary" }, action);
-      next.onclick = () => resolve();
-      render({ title: "Save your recovery phrase", detail, button: open, secondary: next });
-      document.title = "• Save your recovery phrase";
+      let channel = null;
+      const link = (label, kind) => {
+        const a = el("a", { className: `btn btn-block ${kind}`, href, target: "_blank", rel: "noopener" }, label);
+        a.onclick = () => keepResume(resume);
+        return a;
+      };
+      const onward = (kind) => {
+        const b = el("button", { className: `btn btn-block ${kind}` }, action);
+        b.onclick = () => {
+          if (channel) channel.close();
+          forgetResume();
+          resolve();
+        };
+        return b;
+      };
+      const ask = () => {
+        render({ title: "Save your recovery phrase", detail, button: link("Show my recovery phrase", "btn-primary"), secondary: onward("btn-secondary") });
+        document.title = "• Save your recovery phrase";
+      };
+      const saved = (checked) => {
+        render({
+          title: checked ? "Recovery phrase saved" : "Copy saved, not confirmed",
+          detail: [checked ? "You wrote down your recovery phrase and checked your copy. Keep the paper safe." : "Restore those words in a wallet and check the balance before relying on them."],
+          button: onward("btn-primary"),
+          secondary: link("Show the words again", "btn-quiet"),
+        });
+        document.title = "Bitdrum Passkey";
+      };
+      try {
+        channel = new BroadcastChannel("bitdrum-recovery");
+        channel.onmessage = (e) => {
+          if (credentialId && e.data && e.data.credentialId === credentialId) saved(e.data.checked === true);
+        };
+      } catch {}
+      const earlier = savedHere(credentialId);
+      if (earlier) saved(earlier.checked === true);
+      else ask();
+    });
+  }
+
+  // The sender's details for a Naira payout. Same order as FIELDS in naira-sender.ts: the passkey signs them in it.
+  const SENDER_FIELDS = [
+    { key: "firstName", label: "First name", autocomplete: "given-name", half: true },
+    { key: "lastName", label: "Last name", autocomplete: "family-name", half: true },
+    { key: "email", label: "Email", type: "email", autocomplete: "email" },
+    { key: "phone", label: "Phone number", type: "tel", autocomplete: "tel", placeholder: "0801 234 5678" },
+    { key: "birthDate", label: "Date of birth", type: "date", autocomplete: "bday" },
+    { key: "line1", label: "Home address", autocomplete: "address-line1" },
+    { key: "line2", label: "Flat or unit (optional)", autocomplete: "address-line2", optional: true },
+    { key: "city", label: "City", autocomplete: "address-level2", half: true },
+    { key: "state", label: "State", autocomplete: "address-level1", half: true },
+    { key: "postalCode", label: "Postal code", autocomplete: "postal-code" },
+  ];
+  const tidy = (s) => s.normalize("NFC").trim().replace(/\s+/g, " ");
+  const tidyPhone = (s) => {
+    const d = s.replace(/[\s().-]/g, "");
+    return /^0\d{10}$/.test(d) ? `+234${d.slice(1)}` : /^234\d{10}$/.test(d) ? `+${d}` : d;
+  };
+  async function senderChallenge(nonce, details) {
+    const hex = [...nonce].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const signed = JSON.stringify([...SENDER_FIELDS.map((f) => details[f.key]), details.acceptedTerms]);
+    const text = `bitdrum/naira-sender/v1\n${hex}\n${signed}`;
+    return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  }
+
+  // Two screens: the form, then the values to check and sign. The challenge is worked out between them,
+  // because a browser only opens the passkey prompt straight from a tap.
+  function senderDetails(job) {
+    return new Promise((resolve) => {
+      const [nonce, allow, salt] = dec(job.args);
+      const form = el("form", { className: "sender" });
+      form.onsubmit = (e) => e.preventDefault();
+      const inputs = {};
+      for (const f of SENDER_FIELDS) {
+        const input = el("input", { type: f.type ?? "text", name: f.key, autocomplete: f.autocomplete, required: !f.optional, placeholder: f.placeholder ?? "" });
+        if (f.type === "date") { input.min = "1900-01-01"; input.max = new Date().toISOString().slice(0, 10); }
+        const label = el("label", { className: f.half ? "" : "wide" });
+        label.append(el("span", {}, f.label), input);
+        form.append(label);
+        inputs[f.key] = input;
+      }
+      const accepted = el("input", { type: "checkbox", required: true });
+      const consent = el("label", { className: "consent" });
+      const wording = el("span", {}, "I've read the ");
+      wording.append(
+        el("a", { href: "https://bitdrum.xyz/privacy", target: "_blank", rel: "noopener" }, "privacy policy"),
+        ". I agree to share these details with Textile and Busha, and I accept ",
+        el("a", { href: "https://busha.io/terms-of-use", target: "_blank", rel: "noopener" }, "Busha's terms"),
+        ".",
+      );
+      consent.append(accepted, wording);
+      form.append(consent);
+
+      const entered = () => ({
+        ...Object.fromEntries(SENDER_FIELDS.map((f) => [f.key, tidy(inputs[f.key].value)])),
+        phone: tidyPhone(inputs.phone.value),
+        birthDate: inputs.birthDate.value.split("-").reverse().join("-"),
+        acceptedTerms: accepted.checked,
+      });
+      // A reload or a closed tab hands the form back, so the next page can show it.
+      const leaving = () => navigator.sendBeacon(`/api/result?t=${encodeURIComponent(CONFIG.token)}`, new Blob([JSON.stringify({ id: job.id, claim: job.claim, release: true })], { type: "application/json" }));
+      addEventListener("pagehide", leaving);
+      const finish = (title, status, tone) => { removeEventListener("pagehide", leaving); render({ title, status, tone }); resolve(); };
+
+      const showForm = (problem) => {
+        const next = el("button", { className: "btn btn-block btn-primary", type: "button" }, "Continue");
+        const notNow = el("button", { className: "btn btn-block btn-quiet", type: "button" }, "Not now");
+        next.onclick = async () => {
+          inputs.phone.setCustomValidity(/^\+[1-9]\d{7,14}$/.test(tidyPhone(inputs.phone.value)) ? "" : "Enter a number like 0801 234 5678 or +234 801 234 5678.");
+          if (!form.reportValidity()) return;
+          const details = entered();
+          showCheck(details, nonce ? await senderChallenge(nonce, details) : null);
+        };
+        notNow.onclick = async () => {
+          await post(job, { ok: false, error: { name: "PasskeyUserCancelledError", message: "Declined by the user" } });
+          finish("Not saved", "Your details weren't sent anywhere.", "err");
+        };
+        render({ title: job.prompt.title, detail: job.prompt.detail, field: form, button: next, secondary: notNow, ...(problem ? { status: problem, tone: "err" } : {}) });
+        if (problem) view.querySelector(".status").scrollIntoView({ block: "center" });
+      };
+
+      const showCheck = (details, challenge, problem) => {
+        const save = el("button", { className: "btn btn-block btn-primary", type: "button" }, job.prompt.action);
+        const edit = el("button", { className: "btn btn-block btn-quiet", type: "button" }, "Edit");
+        const secret = nonce ? null : el("input", { type: "password", className: "secret", autocomplete: "current-password", placeholder: "Wallet passphrase", ariaLabel: "Wallet passphrase" });
+        edit.onclick = () => showForm();
+        save.onclick = async () => {
+          if (secret && !secret.value) { secret.focus(); return; }
+          save.disabled = edit.disabled = true;
+          if (secret) secret.disabled = true;
+          save.textContent = nonce ? "Waiting for your passkey…" : "Checking…";
+          let value;
+          try {
+            value = nonce ? { details, proof: await approve(challenge, allow ?? [], salt) } : { details, passphrase: secret.value };
+          } catch (e) {
+            // A cancelled passkey prompt loses nothing: what they typed is still here.
+            return showCheck(details, challenge, e && e.name === "PasskeyUserCancelledError" ? "The passkey prompt was cancelled. Try again when you're ready." : `${e.name}: ${e.message}`);
+          }
+          save.textContent = "Sending to Busha…";
+          let res, out;
+          try {
+            res = await fetch("/api/result", {
+              method: "POST",
+              headers: { ...headers, "Content-Type": "application/json" },
+              body: JSON.stringify({ id: job.id, claim: job.claim, ok: true, value: enc(value) }),
+            });
+            out = await res.json();
+          } catch {
+            return showCheck(details, challenge, "Couldn't reach Bitdrum. Try again.");
+          }
+          if (out && out.ok) return finish("Details saved", "You can return to your agent.", "ok");
+          if (out && out.retry) return showForm(String(out.message));
+          finish("Not saved", res.status === 404 ? "This form has expired. Ask your agent to open it again." : String((out && out.error) || "Something went wrong."), "err");
+        };
+        render({
+          title: "Check your details",
+          rows: [
+            { label: "Name", value: `${details.firstName} ${details.lastName}` },
+            { label: "Email", value: details.email },
+            { label: "Phone", value: details.phone },
+            { label: "Born", value: details.birthDate },
+            { label: "Address", value: [details.line1, details.line2, details.city, details.state, details.postalCode].filter(Boolean).join(", ") },
+          ],
+          field: secret,
+          button: save,
+          secondary: edit,
+          ...(problem ? { status: problem, tone: "err" } : {}),
+        });
+      };
+
+      showForm();
+      document.title = `• ${job.prompt.title}`;
+      window.focus();
+    });
+  }
+
+  // The way to Busha's ID check. The link arrives only in reply to this wallet's passkey or passphrase,
+  // and is a real link for the human to tap, because a browser blocks a new tab opened after a wait.
+  function identityCheck(job) {
+    return new Promise((resolve) => {
+      const [challenge, allow, salt] = dec(job.args);
+      const leaving = () => navigator.sendBeacon(`/api/result?t=${encodeURIComponent(CONFIG.token)}`, new Blob([JSON.stringify({ id: job.id, claim: job.claim, release: true })], { type: "application/json" }));
+      addEventListener("pagehide", leaving);
+      const finish = (screen) => { removeEventListener("pagehide", leaving); render(screen); resolve(); };
+
+      const showLink = (open, notes) => {
+        holdScreen = true;
+        const link = el("a", { className: "btn btn-block btn-primary", href: open, target: "_blank", rel: "noopener noreferrer" }, "Open Busha's ID check");
+        finish({
+          title: "Your ID check is ready",
+          detail: [
+            ...notes.map((n) => `Busha's last answer: ${n}`),
+            `This opens ${new URL(open).hostname}, the service Busha uses for ID checks.`,
+            "Have your ID ready. It will also ask for a selfie.",
+            "When you've finished, go back to your agent and ask it to check your verification.",
+          ],
+          button: link,
+        });
+      };
+
+      const show = (problem) => {
+        const go = el("button", { className: "btn btn-block btn-primary", type: "button" }, job.prompt.action);
+        const notNow = el("button", { className: "btn btn-block btn-quiet", type: "button" }, "Not now");
+        const secret = challenge ? null : el("input", { type: "password", className: "secret", autocomplete: "current-password", placeholder: "Wallet passphrase", ariaLabel: "Wallet passphrase" });
+        if (secret) secret.addEventListener("keydown", (e) => { if (e.key === "Enter") go.click(); });
+        go.onclick = async () => {
+          if (secret && !secret.value) { secret.focus(); return; }
+          go.disabled = notNow.disabled = true;
+          if (secret) secret.disabled = true;
+          go.textContent = challenge ? "Waiting for your passkey…" : "Checking…";
+          let value;
+          try {
+            value = challenge ? { proof: await approve(challenge, allow ?? [], salt) } : { passphrase: secret.value };
+          } catch (e) {
+            return show(e && e.name === "PasskeyUserCancelledError" ? "The passkey prompt was cancelled. Try again when you're ready." : `${e.name}: ${e.message}`);
+          }
+          go.textContent = "Opening Busha…";
+          let res, out;
+          try {
+            res = await post(job, { ok: true, value: enc(value) });
+            out = await res.json();
+          } catch {
+            return show("Couldn't reach Bitdrum. Try again.");
+          }
+          if (out && out.ok && typeof out.open === "string") return showLink(out.open, Array.isArray(out.notes) ? out.notes.map(String) : []);
+          if (out && out.retry) return show(String(out.message));
+          finish({ title: "Not opened", status: res.status === 404 ? "This prompt has expired. Ask your agent to open it again." : String((out && out.error) || "Something went wrong."), tone: "err" });
+        };
+        notNow.onclick = async () => {
+          await post(job, { ok: false, error: { name: "PasskeyUserCancelledError", message: "Declined by the user" } });
+          finish({ title: "Not started", status: "Nothing was sent to Busha.", tone: "err" });
+        };
+        render({ title: job.prompt.title, detail: job.prompt.detail, field: secret, button: go, secondary: notNow, ...(problem ? { status: problem, tone: "err" } : {}) });
+      };
+
+      show();
+      document.title = `• ${job.prompt.title}`;
+      window.focus();
     });
   }
 
@@ -265,16 +545,12 @@
       await post(job, { ok: true, value: null });
       const { validUntil } = job.prompt.backup;
       // Counted on the server's clock: the code's time started when it was made, not when this page got it.
-      const deadline = validUntil ? Date.now() + (validUntil - job.now) : Infinity;
-      await backupStep(job.prompt.backup);
+      const deadline = validUntil ? Date.now() + (validUntil - job.now) : null;
+      const resume = job.method === "redirect" ? { token: CONFIG.token, url: job.args[0], deadline, backup: job.prompt.backup, title: job.prompt.title, detail: job.prompt.detail } : null;
+      await backupStep(job.prompt.backup, resume);
       holdScreen = true;
       if (job.method !== "redirect") return render({ title: job.prompt.title, detail: job.prompt.detail, copy: job.prompt.copy, tone: "ok" });
-      if (Date.now() > deadline) {
-        return render({ title: "Connect again", detail: ["Your wallet is ready, but that took long enough for the connection link to expire. Go back to your app, connect Bitdrum again, and choose Sign in."], tone: "ok" });
-      }
-      render({ title: job.prompt.title, detail: job.prompt.detail, tone: "ok" });
-      window.location.assign(job.args[0]);
-      return new Promise(() => {}); // stop polling; the page is navigating away
+      return leaveFor(resume);
     }
     if (job.method === "redirect") {
       render({ title: job.prompt.title, detail: job.prompt.detail, tone: "ok" });
@@ -287,6 +563,8 @@
       render({ title: job.prompt.title, detail: job.prompt.detail, copy: job.prompt.copy, tone: "ok" });
       return post(job, { ok: true, value: null });
     }
+    if (job.method === "senderDetails") return senderDetails(job);
+    if (job.method === "identityCheck") return identityCheck(job);
     // isSupported needs no user gesture.
     if (job.method === "isSupported") {
       return run(job).then((value) => post(job, { ok: true, value }), (e) => post(job, { ok: false, error: { name: e.name, message: e.message } }));
@@ -306,8 +584,14 @@
         button.textContent = field ? "Checking…" : "Waiting for your passkey…";
         try {
           const value = field ? field.value : await run(job);
-          await post(job, { ok: true, value: enc(value) });
-          render({ title: "Done", status: "You can return to your agent.", tone: "ok" });
+          const res = await post(job, { ok: true, value: enc(value) });
+          if (res.status === 404) {
+            const again = el("button", { className: "btn btn-block btn-ink" }, "Reload");
+            again.onclick = () => location.reload();
+            render({ title: "This prompt has ended", detail: ["It expired or moved to another tab, so nothing was approved here. Reload this page. If nothing appears, ask your agent to try again."], button: again });
+          } else {
+            render({ title: "Done", status: "You can return to your agent.", tone: "ok" });
+          }
         } catch (e) {
           await post(job, { ok: false, error: { name: e.name, message: e.message } });
           render({ title: "Not completed", status: `${e.name}: ${e.message}`, tone: "err" });
@@ -326,7 +610,19 @@
     });
   }
 
+  // Back from the recovery page after it opened in place of this one: carry on from the backup step.
+  const resumed = readResume();
+  if (resumed) {
+    holdScreen = true;
+    await backupStep(resumed.backup, resumed);
+    await leaveFor(resumed);
+  }
+
   let idleShown = false;
+  // Coming back to this tab means looking for a prompt, which a tab they've lost track of may be holding.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && idleShown) location.reload();
+  });
   for (;;) {
     try {
       const res = await fetch("/api/next", { headers });
@@ -339,7 +635,7 @@
       const job = await res.json();
       if (job.id) { await handle(job); idleShown = false; document.title = "Bitdrum Passkey"; continue; }
       if (!idleShown && !holdScreen && !view.querySelector("button") && !view.querySelector(".code-box")) {
-        render({ title: "Ready", status: "Nothing to approve right now. Prompts appear here as your agent works." });
+        render({ title: "Ready", status: "Nothing to approve right now. If you were expecting a prompt, it may have expired, so ask your agent to try again." });
         idleShown = true;
       }
     } catch {

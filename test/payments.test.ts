@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import { beforeEach, describe, expect, it } from "vitest";
 import { ApprovalCodes, type CodeChannel } from "../src/approvals.js";
 import { applyLegacyEnv, checkEnvNames, loadConfig, type ApprovalMode } from "../src/config.js";
-import { Store } from "../src/db/index.js";
+import { DEFAULT_LIMITS, Store } from "../src/db/index.js";
 import { classifyDestination, bolt11AmountSats } from "../src/destinations.js";
 import { UserError } from "../src/errors.js";
 import { PaymentService, type PasskeyApprover, type RequestContext } from "../src/payments.js";
@@ -116,11 +116,11 @@ describe("payments with confirmation codes", () => {
   });
 
   it("blocks payments over the per-payment limit at quote time", async () => {
-    await expect(t.service.quote({ destination: AMAKA, amount: 500_000, currency: "sats" })).rejects.toThrow(/per-payment limit/);
+    await expect(t.service.quote({ destination: AMAKA, amount: DEFAULT_LIMITS.per_tx_sats + 1, currency: "sats" })).rejects.toThrow(/per-payment limit/);
   });
 
   it("enforces the rolling daily limit", async () => {
-    await t.service.setLimits({ daily: 60_000, currency: "sats" });
+    await t.service.setLimits({ per_tx: 60_000, daily: 60_000, currency: "sats" });
     for (const amount of [40_000, 15_000]) {
       const q = await t.service.quote({ destination: AMAKA, amount, currency: "sats" });
       const p = await t.service.pay(q.quote_id);
@@ -252,9 +252,9 @@ describe("policy and limits", () => {
     await expect(t.service.setLimits({ per_tx: JSON.parse("1e999"), currency: "sats" })).rejects.toThrow(/zero or more/);
     await expect(t.service.setLimits({ daily: 1e308, currency: "sats" })).rejects.toThrow(/at most 10,000,000 sats/);
     await expect(t.service.setLimits({ daily: 1e308, currency: "usd" })).rejects.toThrow(/at most 10,000,000 sats/);
-    await expect(t.service.setLimits({ require_confirm_above: 60_000, currency: "sats" })).rejects.toThrow(/can't exceed the per-payment limit/);
+    await expect(t.service.setLimits({ per_tx: 40_000, require_confirm_above: 60_000, currency: "sats" })).rejects.toThrow(/can't exceed the per-payment limit/);
     await expect(t.service.setLimits({ per_tx: 200_000, require_confirm_above: 150_000, currency: "sats" })).rejects.toThrow(/at most 100,000 sats/);
-    expect(t.service.getLimits()).toMatchObject({ per_tx_sats: 50_000, daily_sats: 200_000, require_confirm_above_sats: 0 });
+    expect(t.service.getLimits()).toMatchObject(DEFAULT_LIMITS);
 
     // A database that already holds absurd values is clamped, not trusted.
     t.store.db.prepare("UPDATE limits SET per_tx_sats = ?, daily_sats = ?, require_confirm_above_sats = ?").run(1e308, 1e308, 1e308);
@@ -263,9 +263,30 @@ describe("policy and limits", () => {
 
   it("shows dollar values when raising limits in dollars", async () => {
     const t = setup();
+    await t.service.setLimits({ per_tx: 50_000, daily: 200_000, currency: "sats" });
     const change = await t.service.setLimits({ per_tx: 80, daily: 300, currency: "usd" });
     expect(change).toMatchObject({ status: "awaiting_confirmation" });
     expect(t.channel.body).toContain("Per payment: 50,000 sats → 80,000 sats (≈ $80.00)");
+  });
+
+  it("starts a new wallet at about $1,000 per payment and per day, still asking every time", () => {
+    expect(new Store(":memory:").getLimits()).toEqual({ per_tx_sats: 1_700_000, daily_sats: 1_700_000, require_confirm_above_sats: 0 });
+  });
+
+  it("never raises the limits of a wallet that already exists", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-limits-"));
+    const file = path.join(dir, "lightpay.db");
+    const earlier = { per_tx_sats: 50_000, daily_sats: 200_000, require_confirm_above_sats: 0 };
+    try {
+      const before = new Store(file);
+      before.setLimits(earlier);
+      before.close();
+      const after = new Store(file);
+      expect(after.getLimits()).toEqual(earlier);
+      after.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("refuses dollar amounts under a cent and zero-sat invoices (audit L6)", async () => {

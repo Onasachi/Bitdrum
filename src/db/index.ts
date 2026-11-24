@@ -76,13 +76,96 @@ export interface PaymentRow {
   sent_at: number | null;
 }
 
+export type SwapStatus = "quoted" | "awaiting_approval" | "approving" | "swapping" | "completed" | "failed" | "expired";
+
+export type NairaPayoutStatus = "quoted" | "awaiting_approval" | "booking" | "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed" | "expired";
+
+/** A payout from cNGN to a bank. It records amounts and references, and deliberately has no bank fields. */
+/** `due` until the bank is paid. `waived`: it was paid less than approved. `unpaid`: the wallet couldn't cover it. */
+export type NairaFeeStatus = "due" | "sending" | "paid" | "waived" | "unpaid";
+
+export interface NairaPayoutRow {
+  id: string;
+  chain: string;
+  /** cNGN base units. */
+  send_units: string;
+  min_kobo: string;
+  /** Its value when quoted, counted against the spending limits. */
+  amount_sats: number;
+  /** 18-decimal units of the chain's gas coin. */
+  max_fee: string;
+  status: NairaPayoutStatus;
+  approval: string | null;
+  textile_id: string | null;
+  target_kobo: string | null;
+  deposit_tx: string | null;
+  fee_paid: string | null;
+  /** Bitdrum's own fee in cNGN base units, taken only after the bank is paid. "0" when there's none. */
+  bitdrum_fee: string;
+  bitdrum_fee_status: NairaFeeStatus | null;
+  bitdrum_fee_tx: string | null;
+  /** Who pays the bank. */
+  provider: "busha" | "paycrest";
+  /** What leaves the wallet, and its decimals. */
+  asset: string;
+  asset_decimals: number;
+  /** Paycrest: what the wallet pays for the order, its fees included. */
+  total_units: string | null;
+  /** What pays the gas. Null: the chain's own coin. */
+  gas_asset: string | null;
+  /** Its dollar value when quoted, fees included. Null on payouts quoted before 24 November 2026. */
+  amount_usd: number | null;
+  error: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+}
+
+/** A swap inside this wallet. Token amounts are base units as decimal strings: they don't fit a double. */
+export interface SwapRow {
+  id: string;
+  chain: string;
+  sell_symbol: string;
+  buy_symbol: string;
+  sell_units: string;
+  quoted_buy_units: string;
+  min_buy_units: string;
+  textile_fee_units: string;
+  /** 18-decimal units of `fee_asset`. */
+  max_fee: string;
+  fee_asset: string;
+  fee_in: string;
+  status: SwapStatus;
+  approval: string | null;
+  rfq_id: string | null;
+  approve_tx: string | null;
+  swap_tx: string | null;
+  sold_units: string | null;
+  bought_units: string | null;
+  fee_paid: string | null;
+  error: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+  /** "textile" or "uniswap". Older rows are Textile's. */
+  venue?: string;
+  /** Uniswap only: the packed route the human approved. */
+  route?: string | null;
+}
+
 export interface LimitsRow {
   per_tx_sats: number;
   daily_sats: number;
   require_confirm_above_sats: number;
 }
 
-export const DEFAULT_LIMITS: LimitsRow = { per_tx_sats: 50_000, daily_sats: 200_000, require_confirm_above_sats: 0 };
+/**
+ * Where a new wallet starts: about $1,000 per payment and per 24 hours at
+ * November 2026's Bitcoin price, with room for a small dip. Every payment still
+ * asks the human. A wallet that already exists keeps its limits, because
+ * raising them takes its owner's passkey.
+ */
+export const DEFAULT_LIMITS: LimitsRow = { per_tx_sats: 1_700_000, daily_sats: 1_700_000, require_confirm_above_sats: 0 };
 
 /**
  * Hard ceilings no approval can lift: 0.1 BTC per payment and per day, and
@@ -90,6 +173,12 @@ export const DEFAULT_LIMITS: LimitsRow = { per_tx_sats: 50_000, daily_sats: 200_
  * of absurd numbers must not remove every limit.
  */
 export const LIMIT_CAPS: LimitsRow = { per_tx_sats: 10_000_000, daily_sats: 10_000_000, require_confirm_above_sats: 100_000 };
+
+/** A USDT amount in millionths, rounded up, so dust on an 18-decimal chain can't slip under a cap. */
+export function microUsdt(units: bigint, decimals: number): bigint {
+  const scale = 10n ** BigInt(Math.max(decimals - 6, 0));
+  return (units + scale - 1n) / scale;
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS payees (
@@ -162,6 +251,64 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   costly        INTEGER NOT NULL CHECK (costly IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS tool_calls_created_at ON tool_calls(created_at_ms);
+CREATE TABLE IF NOT EXISTS swaps (
+  id                TEXT PRIMARY KEY,
+  chain             TEXT NOT NULL,
+  sell_symbol       TEXT NOT NULL,
+  buy_symbol        TEXT NOT NULL,
+  sell_units        TEXT NOT NULL,
+  quoted_buy_units  TEXT NOT NULL,
+  min_buy_units     TEXT NOT NULL,
+  textile_fee_units TEXT NOT NULL,
+  max_fee           TEXT NOT NULL,
+  fee_asset         TEXT NOT NULL,
+  fee_in            TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  approval          TEXT,
+  rfq_id            TEXT,
+  approve_tx        TEXT,
+  swap_tx           TEXT,
+  sold_units        TEXT,
+  bought_units      TEXT,
+  fee_paid          TEXT,
+  error             TEXT,
+  created_at        INTEGER NOT NULL,
+  expires_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  venue             TEXT NOT NULL DEFAULT 'textile',
+  route             TEXT
+);
+CREATE INDEX IF NOT EXISTS swaps_status ON swaps(status);
+
+-- Amounts, status and references only. Bank details are never written here.
+CREATE TABLE IF NOT EXISTS naira_payouts (
+  id           TEXT PRIMARY KEY,
+  chain        TEXT NOT NULL,
+  send_units   TEXT NOT NULL,
+  min_kobo     TEXT NOT NULL,
+  amount_sats  INTEGER NOT NULL,
+  max_fee      TEXT NOT NULL,
+  status       TEXT NOT NULL,
+  approval     TEXT,
+  textile_id   TEXT,
+  target_kobo  TEXT,
+  deposit_tx   TEXT,
+  fee_paid     TEXT,
+  bitdrum_fee  TEXT NOT NULL DEFAULT '0',
+  bitdrum_fee_status TEXT,
+  bitdrum_fee_tx TEXT,
+  provider     TEXT NOT NULL DEFAULT 'busha',
+  asset        TEXT NOT NULL DEFAULT 'cNGN',
+  asset_decimals INTEGER NOT NULL DEFAULT 6,
+  total_units  TEXT,
+  gas_asset    TEXT,
+  amount_usd   REAL,
+  error        TEXT,
+  created_at   INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS naira_payouts_status ON naira_payouts(status);
 `;
 
 export const now = (): number => Math.floor(Date.now() / 1000);
@@ -179,6 +326,20 @@ export class Store {
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SCHEMA);
     // Payees saved before approvals existed start unapproved.
+    const nairaColumns = this.db.prepare("PRAGMA table_info(naira_payouts)").all() as Array<{ name: string }>;
+    for (const [name, type] of [
+      ["bitdrum_fee", "TEXT NOT NULL DEFAULT '0'"],
+      ["bitdrum_fee_status", "TEXT"],
+      ["bitdrum_fee_tx", "TEXT"],
+      ["provider", "TEXT NOT NULL DEFAULT 'busha'"],
+      ["asset", "TEXT NOT NULL DEFAULT 'cNGN'"],
+      ["asset_decimals", "INTEGER NOT NULL DEFAULT 6"],
+      ["total_units", "TEXT"],
+      ["gas_asset", "TEXT"],
+      ["amount_usd", "REAL"],
+    ] as const) {
+      if (!nairaColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE naira_payouts ADD COLUMN ${name} ${type}`);
+    }
     const payeeColumns = this.db.prepare("PRAGMA table_info(payees)").all() as Array<{ name: string }>;
     if (!payeeColumns.some((c) => c.name === "approved_at")) this.db.exec("ALTER TABLE payees ADD COLUMN approved_at INTEGER");
     const paymentColumns = this.db.prepare("PRAGMA table_info(payments)").all() as Array<{ name: string }>;
@@ -211,6 +372,10 @@ export class Store {
     }
     const limitColumns = this.db.prepare("PRAGMA table_info(limits)").all() as Array<{ name: string }>;
     if (!limitColumns.some((c) => c.name === "revision")) this.db.exec("ALTER TABLE limits ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    // Swaps made before the Uniswap fallback all went through Textile.
+    const swapColumns = this.db.prepare("PRAGMA table_info(swaps)").all() as Array<{ name: string }>;
+    if (!swapColumns.some((c) => c.name === "venue")) this.db.exec("ALTER TABLE swaps ADD COLUMN venue TEXT NOT NULL DEFAULT 'textile'");
+    if (!swapColumns.some((c) => c.name === "route")) this.db.exec("ALTER TABLE swaps ADD COLUMN route TEXT");
     this.db
       .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
       .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);
@@ -224,6 +389,7 @@ export class Store {
   prune(): void {
     this.db.prepare("DELETE FROM quotes WHERE status != 'used' AND created_at < ? AND id NOT IN (SELECT quote_id FROM payments)").run(now() - 7 * 86_400);
     this.db.prepare("DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?").run(AUDIT_ROWS);
+    this.db.prepare("DELETE FROM swaps WHERE status IN ('quoted', 'expired') AND created_at < ?").run(now() - 7 * 86_400);
   }
 
   close(): void {
@@ -264,6 +430,100 @@ export class Store {
   deletePayee(id: string): boolean {
     this.db.prepare("UPDATE quotes SET payee_id = NULL WHERE payee_id = ?").run(id);
     return this.db.prepare("DELETE FROM payees WHERE id = ?").run(id).changes > 0;
+  }
+
+  // swaps
+
+  insertSwap(s: SwapRow): void {
+    const keys = Object.keys(s);
+    this.db.prepare(`INSERT INTO swaps (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(s);
+  }
+
+  getSwap(id: string): SwapRow | undefined {
+    return this.db.prepare("SELECT * FROM swaps WHERE id = ?").get(id) as SwapRow | undefined;
+  }
+
+  /** Atomically moves a swap between statuses. False if it wasn't in `from`, so two calls can't both run it. */
+  transitionSwap(id: string, from: SwapStatus, to: SwapStatus): boolean {
+    return this.db.prepare("UPDATE swaps SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+  }
+
+  updateSwap(id: string, fields: Partial<Omit<SwapRow, "id" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at"].join(", ");
+    this.db.prepare(`UPDATE swaps SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  listSwaps(limit: number): SwapRow[] {
+    return this.db.prepare("SELECT * FROM swaps WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as SwapRow[];
+  }
+
+  /** Swaps that were running when their outcome was last recorded. */
+  unsettledSwaps(): SwapRow[] {
+    return this.db.prepare("SELECT * FROM swaps WHERE status IN ('awaiting_approval', 'approving', 'swapping')").all() as SwapRow[];
+  }
+
+  // Naira payouts
+
+  insertNairaPayout(r: NairaPayoutRow): void {
+    const keys = Object.keys(r);
+    this.db.prepare(`INSERT INTO naira_payouts (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(r);
+  }
+
+  getNairaPayout(id: string): NairaPayoutRow | undefined {
+    return this.db.prepare("SELECT * FROM naira_payouts WHERE id = ?").get(id) as NairaPayoutRow | undefined;
+  }
+
+  /** Atomically moves a payout between statuses. False if it wasn't in `from`, so two calls can't both run it. */
+  transitionNairaPayout(id: string, from: NairaPayoutStatus, to: NairaPayoutStatus): boolean {
+    return this.db.prepare("UPDATE naira_payouts SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+  }
+
+  /** USDT sent through Paycrest since `since`, in millionths, fees included. A failed, expired or refunded payout doesn't count. */
+  noIdSentSince(since: number, excludeId = ""): bigint {
+    const rows = this.db
+      .prepare(
+        `SELECT total_units, send_units, asset_decimals FROM naira_payouts
+         WHERE provider = 'paycrest' AND status IN ('booking', 'sending', 'processing', 'refund_pending', 'completed') AND created_at >= ? AND id != ?`,
+      )
+      .all(since, excludeId) as Array<Pick<NairaPayoutRow, "total_units" | "send_units" | "asset_decimals">>;
+    return rows.reduce((sum, r) => sum + microUsdt(BigInt(r.total_units ?? r.send_units), r.asset_decimals), 0n);
+  }
+
+  /** Starts an approved Paycrest payout if it fits the cap. One write transaction, so two approvals can't both take the last of it. */
+  startNoIdPayout(id: string, cap: bigint, since: number): "started" | "over_cap" | "not_waiting" {
+    return this.db
+      .transaction((): "started" | "over_cap" | "not_waiting" => {
+        const r = this.getNairaPayout(id);
+        if (r?.status !== "awaiting_approval") return "not_waiting";
+        if (this.noIdSentSince(since, id) + microUsdt(BigInt(r.total_units ?? r.send_units), r.asset_decimals) > cap) return "over_cap";
+        return this.transitionNairaPayout(id, "awaiting_approval", "booking") ? "started" : "not_waiting";
+      })
+      .immediate();
+  }
+
+  /** Atomically takes a payout's due fee, so two runs can't both send it. */
+  claimNairaFee(id: string): boolean {
+    return this.db.prepare("UPDATE naira_payouts SET bitdrum_fee_status = 'sending', updated_at = ? WHERE id = ? AND bitdrum_fee_status = 'due'").run(now(), id).changes === 1;
+  }
+
+  updateNairaPayout(id: string, fields: Partial<Omit<NairaPayoutRow, "id" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at"].join(", ");
+    this.db.prepare(`UPDATE naira_payouts SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  listNairaPayouts(limit: number): NairaPayoutRow[] {
+    return this.db.prepare("SELECT * FROM naira_payouts WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as NairaPayoutRow[];
+  }
+
+  /** Payouts that haven't reached a final state, or were delivered with Bitdrum's fee still to take. */
+  unsettledNairaPayouts(): NairaPayoutRow[] {
+    return this.db
+      .prepare("SELECT * FROM naira_payouts WHERE status IN ('awaiting_approval', 'booking', 'sending', 'processing', 'refund_pending') OR (status = 'completed' AND bitdrum_fee_status IN ('due', 'sending'))")
+      .all() as NairaPayoutRow[];
   }
 
   // quotes
@@ -354,7 +614,14 @@ export class Store {
            AND COALESCE(p.sent_at, p.created_at) >= ? AND p.id != ?`,
       )
       .get(since, excludePaymentId) as { total: number };
-    return row.total;
+    // A Naira payout leaves the wallet too, so it counts against the same limits until it's refunded.
+    const payouts = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(amount_sats), 0) AS total FROM naira_payouts
+         WHERE status IN ('booking', 'sending', 'processing', 'refund_pending', 'completed') AND created_at >= ? AND id != ?`,
+      )
+      .get(since, excludePaymentId) as { total: number };
+    return row.total + payouts.total;
   }
 
   // limits

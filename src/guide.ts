@@ -55,6 +55,16 @@ const MENU: Record<string, MenuOption> = {
     say: "What are my spending limits?",
     what_happens: "Per-payment and daily caps. Lowering applies at once; raising needs Face ID.",
   },
+  swap: {
+    option: "Swap tokens",
+    say: "What can I swap?",
+    what_happens: "Lists every token you can swap, on Celo and BNB Smart Chain: USDT with cNGN, USDC, CELO and local-currency tokens like the Argentine peso. Then say, for example, \"Swap 10 USDT to cNGN on Celo\", and approve the amount and the least you'll get with Face ID. Ask for a price before sending a token to swap: Bitdrum says what to send, network fee included.",
+  },
+  naira: {
+    option: "Send Naira to a bank",
+    say: "Send 5,000 cNGN to my GTBank account",
+    what_happens: "The first time, you give Busha your details on your Bitdrum page and verify your ID on Busha's own page, where your agent can't see them. Then it checks the account, you see the account holder's name and any Bitdrum fee, and approve with Face ID. Bitdrum keeps the amounts and transaction hash, not your personal or bank details.",
+  },
   backup: {
     option: "Back up my wallet",
     say: "How do I back up my wallet?",
@@ -66,7 +76,7 @@ const MENU: Record<string, MenuOption> = {
  * A personalized getting-started menu: the user's wallet state, the most
  * useful next step, and things they can ask, with exact phrases to say.
  */
-export async function buildGuide(service: PaymentService, recoveryUrl?: string) {
+export async function buildGuide(service: PaymentService, recoveryUrl?: string, swaps = false, naira = false) {
   let state: Record<string, unknown> | null = null;
   let next: MenuOption;
   let notice: string | undefined;
@@ -90,7 +100,7 @@ export async function buildGuide(service: PaymentService, recoveryUrl?: string) 
     next = MENU.balance!;
   }
 
-  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
+  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", ...(swaps ? ["swap"] : []), ...(naira ? ["naira"] : []), "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
   return {
     welcome:
       "Bitdrum is your Bitcoin wallet inside Claude. Pay people in sats or Bitcoin USD over Lightning, following your approved limits and trusted-payee settings.",

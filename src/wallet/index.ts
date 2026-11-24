@@ -50,8 +50,22 @@ async function withEvmUsdt(base: WalletProvider, config: AppConfig, seed: Wallet
   try {
     const { EvmUsdt, coingeckoPrices } = await import("./evm.js");
     const { WithEvmUsdt } = await import("./with-evm.js");
-    const evm = await EvmUsdt.connect({ seed, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log });
-    return new WithEvmUsdt(base, evm, coingeckoPrices());
+    if (!config.textile) {
+      const evm = await EvmUsdt.connect({ seed, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log });
+      return new WithEvmUsdt(base, evm, coingeckoPrices());
+    }
+    const [{ SWAP_VENUES }, { SwapEngine }, { TextileClient }, { marketPrices }] = await Promise.all([import("./swap-pairs.js"), import("./swap.js"), import("./textile.js"), import("./market.js")]);
+    const tokens = Object.fromEntries(Object.values(SWAP_VENUES).map((v) => [v.chain, v.tokens]));
+    const evm = await EvmUsdt.connect({ seed, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log, tokens });
+    const swaps = new SwapEngine(evm, new TextileClient(config.textile.apiKey), marketPrices, { log });
+    if (!config.nairaPayouts) return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps);
+    const { NairaPayouts, sharedRamp } = await import("./ramp.js");
+    const fee = config.nairaFee ? { fee: config.nairaFee } : {};
+    const payouts = new NairaPayouts(evm, sharedRamp(config.textile.apiKey), marketPrices, { log, ...fee });
+    if (!config.paycrest) return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps, payouts);
+    const { PaycrestPayouts, sharedPaycrest } = await import("./paycrest.js");
+    const usdtPayouts = new PaycrestPayouts(evm, sharedPaycrest(config.paycrest.apiKey), { wallets: config.paycrest.wallets, log, ...fee, ...(config.hostedUser ? { owner: config.hostedUser } : {}) });
+    return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps, payouts, usdtPayouts);
   } catch (err) {
     // The sats wallet must still open without it.
     log?.(`EVM USDT balance unavailable: ${err instanceof Error ? err.message : String(err)}`);
