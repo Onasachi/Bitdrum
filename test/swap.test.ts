@@ -17,7 +17,7 @@ import { EVM_CHAINS } from "../src/wallet/evm-chains.js";
 import { EvmUsdt, RpcError, wdkSigner, type EvmReceipt, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
 import { FakeWallet } from "../src/wallet/fake.js";
 import { MarketPrices } from "../src/wallet/market.js";
-import { SWAP_VENUES, swapToken, type SwapToken, type SwapVenue } from "../src/wallet/swap-pairs.js";
+import { SWAP_SYMBOLS, SWAP_VENUES, swapPair, swapToken, type SwapToken, type SwapVenue } from "../src/wallet/swap-pairs.js";
 import { SwapEngine, checkSwapTx, type SwapCheck } from "../src/wallet/swap.js";
 import { TextileClient, type RfqFirm } from "../src/wallet/textile.js";
 import type { Prompt } from "../src/passkey/bridge.js";
@@ -558,6 +558,84 @@ describe("swapping through the engine", () => {
   });
 });
 
+describe("every Textile pair on Celo", () => {
+  const celo = SWAP_VENUES.celo!;
+  const t = (symbol: string) => swapToken(celo, symbol)!;
+  const funded = async (symbol: string, amount: bigint, o: Parameters<typeof setup>[1] = {}) => {
+    const s = await setup("celo", o);
+    s.chain.fund(t(symbol).address, ME, amount);
+    return s;
+  };
+
+  it("pins exactly the corridors in Textile's address book, each token once", () => {
+    const corridors = [
+      "cNGN-USDT", "wARS-USDT", "wBRL-USDT", "wMXN-USDT", "wCOP-USDT", "COPM-USDT", "IDRX-USDT", "VGBP-USDT", "VCHF-USDT",
+      "G$-USDT", "cNGN-G$", "USAT-USDT", "USDC-USDT", "CELO-USDT", "WETH-USDT",
+    ];
+    expect(celo.pairs.map((p) => p.join("-")).sort()).toEqual([...corridors].sort());
+    expect(new Set(celo.tokens.map((x) => x.address)).size).toBe(celo.tokens.length);
+    expect(new Set(celo.tokens.map((x) => x.symbol.toLowerCase())).size).toBe(celo.tokens.length);
+    for (const [a, b] of celo.pairs) expect(t(a) && t(b)).toBeTruthy();
+    expect(SWAP_VENUES.bsc!.pairs).toEqual([["cNGN", "USDT"]]);
+    expect(swapPair(celo, t("G$"), t("cNGN"))).toBe(true);
+    expect(swapPair(celo, t("USDC"), t("cNGN"))).toBe(false);
+  });
+
+  it("swaps a new token both ways through the same checks", async () => {
+    const s = await funded("wBRL", 50n * 10n ** 18n, { marketRate: 5, rate: 5n });
+    const out = await s.engine.quote({ chain: "celo", sell: "wBRL", buy: "USDT", amount: 27 });
+    expect(out).toMatchObject({ sell: "wBRL", buy: "USDT", sellUnits: 27n * 10n ** 18n });
+    expect(await s.engine.execute("sw_wbrl", plain(out), () => {})).toMatchObject({ status: "completed" });
+    expect(s.chain.sent.at(-1)!.to).toBe(celo.reactor);
+    const back = await s.engine.quote({ chain: "celo", sell: "USDT", buy: "wBRL", amount: 2 });
+    expect(back).toMatchObject({ sell: "USDT", buy: "wBRL" });
+    await expect(s.engine.quote({ chain: "celo", sell: "cNGN", buy: "G$", amount: 0.5 })).rejects.toThrow(/Not enough cNGN/);
+  });
+
+  it("explains a pair Textile doesn't trade, and the way round it", async () => {
+    const s = await funded("USDC", 10n * 10n ** 6n);
+    await expect(s.engine.quote({ chain: "celo", sell: "USDC", buy: "cNGN", amount: 1 })).rejects.toThrow(/doesn't trade USDC for cNGN on Celo\. Swap USDC to USDT first, then USDT to cNGN/);
+    await expect(s.engine.quote({ chain: "celo", sell: "wBRL", buy: "wARS", amount: 1 })).rejects.toThrow(/Swap wBRL to USDT first, then USDT to wARS/);
+    await expect(s.engine.quote({ chain: "celo", sell: "DOGE", buy: "USDT", amount: 1 })).rejects.toThrow(/between USDT and any of cNGN, USDC, .* or VCHF, and between cNGN and G\$/);
+    expect(s.textile.calls).toHaveLength(0);
+  });
+
+  it("reads amounts in each token's own decimals", async () => {
+    const s = await funded("IDRX", 10_000_000n, { marketRate: 16_500, rate: 16_500n });
+    const q = await s.engine.quote({ chain: "celo", sell: "IDRX", buy: "USDT", amount: 1500.75 });
+    expect(q.sellUnits).toBe(150_075n);
+    await expect(s.engine.quote({ chain: "celo", sell: "IDRX", buy: "USDT", amount: 0.001 })).rejects.toThrow(/smallest amount of IDRX, 0\.01/);
+  });
+
+  it("selling CELO keeps back enough CELO for the network fee", async () => {
+    const one = 10n ** 18n;
+    const celoToken = t("CELO");
+    // CELO's token contract reads the same balance as the gas coin.
+    const both = async (coin: bigint, usdt: bigint) => {
+      const s = await setup("celo", { coin, usdt });
+      s.chain.fund(celoToken.address, ME, coin);
+      return s;
+    };
+    const roomy = await both(2n * one, 0n);
+    expect((await roomy.engine.quote({ chain: "celo", sell: "CELO", buy: "USDT", amount: 1, })).feeIn).toBe("native");
+    const tight = await both(one, 0n);
+    await expect(tight.engine.quote({ chain: "celo", sell: "CELO", buy: "USDT", amount: 1 })).rejects.toThrow(/would leave too little for the network fee.*Swap a little less, or hold a little USDT/);
+    const withUsdt = await both(one, USDT(10n, "celo"));
+    expect((await withUsdt.engine.quote({ chain: "celo", sell: "CELO", buy: "USDT", amount: 1 })).feeIn).toBe("usdt");
+  });
+
+  it("shows each new token's balance once, and CELO only as the gas coin", async () => {
+    const s = await funded("wARS", 9_000n * 10n ** 18n);
+    s.chain.fund(t("CELO").address, ME, 10n ** 18n);
+    const [row] = await s.evm.balances();
+    const symbols = (row!.tokens ?? []).map((x) => x.symbol);
+    expect(symbols).toContain("wARS");
+    expect(symbols).not.toContain("CELO");
+    expect(symbols).not.toContain("USDT");
+    expect(row!.tokens!.find((x) => x.symbol === "wARS")!.amount).toBe(9_000);
+  });
+});
+
 describe("the swap service", () => {
   async function service(o: Parameters<typeof setup>[1] & { decline?: boolean; hold?: Promise<void> } = {}) {
     const s = await setup("bsc", o);
@@ -740,6 +818,14 @@ describe("the independent market price", () => {
     expect(urls).toHaveLength(3); // DefiLlama once, CoinGecko once per token
   });
 
+  it("asks CoinGecko once a minute per token, whichever pair needs it", async () => {
+    const { market, urls } = prices(() => llama(1, 0.0007), () => gecko(1, 0.000695));
+    await market.rate(venue, usdt, cngn);
+    await market.rate(venue, cngn, usdt);
+    expect(urls.filter((u) => u.includes("coingecko"))).toHaveLength(2);
+    expect(urls.filter((u) => u.includes("llama"))).toHaveLength(2);
+  });
+
   it("refuses rather than guess", async () => {
     const down = () => json({}, 500);
     await expect(prices(down, down).market.rate(venue, usdt, cngn)).rejects.toThrow(/independent market price/);
@@ -796,8 +882,13 @@ describe("turning swaps on", () => {
       const [a, b] = InMemoryTransport.createLinkedPair();
       const client = new Client({ name: "test", version: "1" });
       await Promise.all([createServer(rt).connect(a), client.connect(b)]);
-      const names = (await client.listTools()).tools.map((t) => t.name);
+      const tools = (await client.listTools()).tools;
+      const names = tools.map((t) => t.name);
       expect(names.includes("quote_swap") && names.includes("swap") && names.includes("swap_status")).toBe(on);
+      if (on) {
+        const sell = (tools.find((t) => t.name === "quote_swap")!.inputSchema.properties as Record<string, { enum?: string[] }>).sell!;
+        expect(sell.enum).toEqual([...SWAP_SYMBOLS]);
+      }
       await client.close();
       await rt.close();
     });

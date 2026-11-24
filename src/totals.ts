@@ -253,13 +253,14 @@ function readPayout(r: PayoutRecord) {
   return { at, route: r.provider as Route, chain: r.chain, kobo, cents: value.cents, estimated: value.estimated, feesUsdt, feesCngn };
 }
 
-/** A finished swap's USDT side, which every pair Bitdrum offers has. */
+/** A finished swap and its USDT side. A pair without USDT, such as cNGN and G$, counts with none. */
 function readSwap(r: SwapRecord) {
   const at = timestamp(r.created_at);
   const venue = Object.hasOwn(SWAP_VENUES, r.chain) ? SWAP_VENUES[r.chain] : undefined;
   const usdt = venue && swapToken(venue, "USDT");
   if (at === undefined || !usdt) return undefined;
-  const units = r.sell_symbol === "USDT" ? r.sold_units ?? r.sell_units : r.buy_symbol === "USDT" ? r.bought_units ?? r.quoted_buy_units : undefined;
+  const units = r.sell_symbol === "USDT" ? r.sold_units ?? r.sell_units : r.buy_symbol === "USDT" ? r.bought_units ?? r.quoted_buy_units : null;
+  if (units === null) return { at, chain: r.chain, usdt: 0n };
   const value = eighteenDecimals(units, usdt.decimals);
   return value === undefined ? undefined : { at, chain: r.chain, usdt: value };
 }

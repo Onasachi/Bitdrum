@@ -5,6 +5,7 @@ import { UserError, errorMessage } from "./errors.js";
 import { PROMPTS, buildGuide } from "./guide.js";
 import type { ElicitResult, RequestContext } from "./payments.js";
 import { log, type Runtime } from "./runtime.js";
+import { SWAP_SYMBOLS } from "./wallet/swap-pairs.js";
 
 const REDACT = new Set(["confirmation_code", "code", "account_number", "bank_code", "search"]);
 /** Their answers name a person's bank, which Bitdrum doesn't keep, so the audit log records only that they ran. */
@@ -216,11 +217,14 @@ export function createServer(rt: Runtime): McpServer {
   if (rt.config.textile) {
     tool(
       "quote_swap",
-      "Price a swap between USDT and cNGN (a Naira stablecoin) inside this wallet, on BNB Smart Chain (bsc) or Celo. Moves nothing. Returns a swap_id to start with `swap`.",
+      "Price a swap inside this wallet through Textile FX. Moves nothing. Returns a swap_id to start with `swap`. " +
+        "On Celo (celo): between USDT and any of cNGN (Nigerian naira), USDC, USAT (Tether's US dollar), CELO, WETH, G$ (GoodDollar), wARS (Argentine peso), wBRL (Brazilian real), " +
+        "wCOP or COPM (Colombian peso), wMXN (Mexican peso), IDRX (Indonesian rupiah), VGBP (British pound) or VCHF (Swiss franc); and between cNGN and G$. " +
+        "On BNB Smart Chain (bsc): between USDT and cNGN. Other pairs take two swaps through USDT. Textile's market makers decide what they'll quote, so a pair can have no price in one direction for a while.",
       {
         chain: z.enum(["bsc", "celo"]).describe("Network the tokens are on"),
-        sell: z.enum(["USDT", "cNGN"]).describe("Token to swap from"),
-        buy: z.enum(["USDT", "cNGN"]).describe("Token to get"),
+        sell: z.enum(SWAP_SYMBOLS as [string, ...string[]]).describe("Token to swap from"),
+        buy: z.enum(SWAP_SYMBOLS as [string, ...string[]]).describe("Token to get"),
         amount: z.number().positive().describe("How much of the `sell` token to swap"),
       },
       (a) => s.quoteSwap(a),

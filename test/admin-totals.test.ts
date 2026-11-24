@@ -199,6 +199,14 @@ describe("adding up wallets", () => {
     expect(today).toMatchObject({ payments: 2, paymentCents: 1_234n, payoutCents: 2_162n });
   });
 
+  it("counts a swap between two tokens neither of which is USDT", async () => {
+    const dir = tempDir();
+    const t = await addUpWallets([wallet(dir, "a", { swaps: [swap({ chain: "celo", sell_symbol: "cNGN", buy_symbol: "G$", sold_units: "1500000000", bought_units: "13000000000000000000000" })] })], AT);
+    expect(t.periods.all).toMatchObject({ swaps: 1, swappedUsdt: 0n });
+    expect(t.networks.get("celo")).toMatchObject({ swaps: 1 });
+    expect(t.skippedRecords).toBe(0);
+  });
+
   it("falls back to the approved minimum when the provider never reported what the bank got", async () => {
     const dir = tempDir();
     const t = await addUpWallets([wallet(dir, "a", { payouts: [payout({ target_kobo: null, min_kobo: "142800" })] })], AT);

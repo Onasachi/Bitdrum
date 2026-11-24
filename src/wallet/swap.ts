@@ -1,9 +1,9 @@
-import { AbiCoder, Interface, getAddress, zeroPadValue } from "ethers";
+import { AbiCoder, Interface, getAddress, parseUnits, zeroPadValue } from "ethers";
 import { UserError, errorMessage } from "../errors.js";
 import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
-import { type EvmSendStatus, type EvmUsdt, gasText, usdtUnits } from "./evm.js";
+import { type EvmSendStatus, type EvmUsdt, gasText } from "./evm.js";
 import type { MarketPrices } from "./market.js";
-import { SWAP_VENUES, swapToken, type SwapToken, type SwapVenue } from "./swap-pairs.js";
+import { SWAP_VENUES, swapOffer, swapPair, swapToken, type SwapToken, type SwapVenue } from "./swap-pairs.js";
 import type { RfqFirm, TextileClient } from "./textile.js";
 import type { FeeChoice, SwapApi, SwapMarket, SwapPlan, SwapProgress, SwapQuoteInput, SwapQuoteResult } from "./types.js";
 
@@ -55,6 +55,15 @@ interface DecodedOrder {
   info: { reactor: string; swapper: string; nonce: bigint; deadline: bigint; additionalValidationContract: string; additionalValidationData: string };
   input: { token: string; amount: bigint; maxAmount: bigint };
   outputs: Array<{ token: string; amount: bigint; recipient: string }>;
+}
+
+/** An amount of `token` in its base units, to six decimals or the token's own, whichever is fewer. */
+function swapUnits(amount: number, token: SwapToken): bigint {
+  if (!Number.isFinite(amount) || amount <= 0) throw new UserError("A swap amount must be positive.");
+  const places = Math.min(token.decimals, 6);
+  const units = parseUnits(amount.toFixed(places), token.decimals);
+  if (units <= 0n) throw new UserError(`That's less than the smallest amount of ${token.symbol}, ${(1 / 10 ** places).toFixed(places)}.`);
+  return units;
 }
 
 const same = (a: string, b: string): boolean => {
@@ -191,7 +200,12 @@ export class SwapEngine implements SwapApi {
   private tokens(venue: SwapVenue, chain: EvmChain, sellSymbol: string, buySymbol: string): { sell: SwapToken; buy: SwapToken } {
     const sell = swapToken(venue, sellSymbol);
     const buy = swapToken(venue, buySymbol);
-    if (!sell || !buy || sell === buy) throw new UserError(`On ${chain.name} you can swap between ${venue.tokens.map((t) => t.symbol).join(" and ")}.`);
+    if (!sell || !buy || sell === buy) throw new UserError(`On ${chain.name} you can swap ${swapOffer(venue)}.`);
+    if (!swapPair(venue, sell, buy)) {
+      const usdt = swapToken(venue, "USDT");
+      const viaUsdt = usdt && swapPair(venue, sell, usdt) && swapPair(venue, usdt, buy);
+      throw new UserError(`Textile doesn't trade ${sell.symbol} for ${buy.symbol} on ${chain.name}.${viaUsdt ? ` Swap ${sell.symbol} to USDT first, then USDT to ${buy.symbol}.` : ` You can swap ${swapOffer(venue)}.`}`);
+    }
     return { sell, buy };
   }
 
@@ -206,7 +220,7 @@ export class SwapEngine implements SwapApi {
     const { venue, chain } = this.place(input.chain);
     const { sell, buy } = this.tokens(venue, chain, input.sell, input.buy);
     if (!Number.isFinite(input.amount) || input.amount <= 0) throw new UserError("A swap amount must be positive.");
-    const sellUnits = usdtUnits(input.amount, sell.decimals);
+    const sellUnits = swapUnits(input.amount, sell);
     const rpc = this.evm.rpcFor(chain);
     const me = this.evm.address;
     const [held, native, allowance] = await Promise.all([rpc.tokenBalance(sell.address, me), rpc.balance(me), rpc.allowance(sell.address, me, venue.reactor)]);
@@ -236,7 +250,7 @@ export class SwapEngine implements SwapApi {
   async previewBuy(input: SwapQuoteInput): Promise<bigint> {
     const { venue, chain } = this.place(input.chain);
     const { sell, buy } = this.tokens(venue, chain, input.sell, input.buy);
-    const sellUnits = usdtUnits(input.amount, sell.decimals);
+    const sellUnits = swapUnits(input.amount, sell);
     const preview = await this.textile.preview({ chainId: chain.chainId, sellToken: sell.address, buyToken: buy.address, sellAmount: sellUnits.toString() });
     if (preview.takerPays > sellUnits || preview.buyAmount === 0n) throw new UserError("Textile's price didn't match that amount.");
     return preview.buyAmount;
@@ -252,17 +266,24 @@ export class SwapEngine implements SwapApi {
     return market;
   }
 
-  /** The chain's gas coin when the wallet holds enough, else USDT where the chain takes it (Celo). */
+  /**
+   * The chain's gas coin when the wallet holds enough, else USDT where the chain
+   * takes it (Celo). Selling the gas coin itself leaves only what isn't sold for gas.
+   */
   private async chooseFee(c: EvmChain, gas: bigint, steps: bigint, native: bigint, sell: SwapToken, sellUnits: bigint): Promise<{ feeIn: FeeChoice; maxFee: bigint; feeAsset: string }> {
+    const spareGas = sell.gasCoin ? native - sellUnits : native;
     const inGasCoin = await this.evm.gasBudget(c.id, gas, "native");
-    if (native >= inGasCoin.maxFee) return { feeIn: "native", ...inGasCoin };
-    if (c.feeCurrency) {
-      const inUsdt = await this.evm.gasBudget(c.id, gas + steps * FEE_CURRENCY_GAS, "usdt");
+    if (spareGas >= inGasCoin.maxFee) return { feeIn: "native", ...inGasCoin };
+    const inUsdt = c.feeCurrency ? await this.evm.gasBudget(c.id, gas + steps * FEE_CURRENCY_GAS, "usdt") : undefined;
+    if (inUsdt) {
       const usdt = await this.evm.rpcFor(c).tokenBalance(c.usdt, this.evm.address);
       const spare = usdt - (same(sell.address, c.usdt) ? sellUnits : 0n);
       if (spare * 10n ** BigInt(18 - c.decimals) >= inUsdt.maxFee) return { feeIn: "usdt", ...inUsdt };
-      throw new UserError(`Not enough for the ${c.name} network fee: it needs up to ${gasText(inGasCoin.maxFee)} ${c.gas} or ${gasText(inUsdt.maxFee)} USDT. Send a little to ${this.evm.address}.`);
     }
+    if (sell.gasCoin && native >= inGasCoin.maxFee) {
+      throw new UserError(`Swapping that much ${c.gas} would leave too little for the network fee, up to ${gasText(inGasCoin.maxFee)} ${c.gas}. Swap a little less${inUsdt ? ", or hold a little USDT to pay the fee" : ""}.`);
+    }
+    if (inUsdt) throw new UserError(`Not enough for the ${c.name} network fee: it needs up to ${gasText(inGasCoin.maxFee)} ${c.gas} or ${gasText(inUsdt.maxFee)} USDT. Send a little to ${this.evm.address}.`);
     throw new UserError(`Not enough ${c.gas} on ${c.name} for the network fee: it needs up to ${gasText(inGasCoin.maxFee)} ${c.gas}. Send a little to ${this.evm.address}.`);
   }
 

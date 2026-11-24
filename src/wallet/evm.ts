@@ -370,7 +370,7 @@ export interface EvmUsdtOptions {
   dataDir: string;
   now?: () => number;
   /** Other tokens to read with the balance, by chain name. */
-  tokens?: Readonly<Record<string, ReadonlyArray<{ symbol: string; address: string; decimals: number }>>>;
+  tokens?: Readonly<Record<string, ReadonlyArray<{ symbol: string; address: string; decimals: number; gasCoin?: boolean }>>>;
   log?: (msg: string) => void;
 }
 
@@ -440,7 +440,8 @@ export class EvmUsdt {
       const rpc = this.rpcFor(c);
       const flag = { ...(c.gasIsUsdt ? { gasFromUsdt: true } : c.feeCurrency ? { gasOrUsdt: true } : {}), ...(c.variantOf ? { variantOf: c.variantOf } : {}) };
       const gasToo = readGas && !c.gasIsUsdt;
-      const others = (this.tokens[c.id] ?? []).filter((t) => t.address !== c.usdt);
+      // The gas coin's token contract reads the same balance the gas column already shows.
+      const others = (this.tokens[c.id] ?? []).filter((t) => t.address !== c.usdt && !t.gasCoin);
       try {
         if (expired) throw new Error("timeout");
         const [usdt, gas, held] = await Promise.race([

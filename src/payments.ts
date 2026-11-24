@@ -451,6 +451,7 @@ export class PaymentService {
             "Also send a little of that chain's gas coin (e.g. ETH on Arbitrum, POL on Polygon, XPL on Plasma) to the same address: it pays the network fee. " +
             (usdtGas.length ? `No gas coin needed on ${usdtGas.join(" and ")}: fees there can come out of the USDT. ` : "") +
             "Only send USDT on the listed chains. An exchange's older \"bridged\" USDT on those chains also shows up, and can be paid out. " +
+            (wallet.swaps ? "On Celo and BNB Smart Chain, the tokens quote_swap lists also show up here and can be swapped. " : "") +
             "Anything else sent here (another token, or a network not listed, like Base) isn't shown or spendable in Bitdrum, but isn't lost: this is a standard address, and the human can reach it by restoring their recovery phrase in a wallet like MetaMask.",
         };
       }

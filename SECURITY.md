@@ -23,6 +23,7 @@ Payouts have their own switch, `BITDRUM_NAIRA_PAYOUTS`, and are off by default. 
 
 Textile's API is treated as untrusted, because it supplies both the price and the transaction the wallet signs. Swaps stay off until `TEXTILE_LIVE_API` is set. A security review ran the real contracts on local forks of BNB Smart Chain and Celo and found nine issues. All nine are fixed, and the attacks were replayed against the fix.
 
+- **Tokens.** Every token and pair is pinned in the code from Textile's address book, and each contract's symbol and decimals were read on-chain (Celo's 14 added tokens on 24 November 2026). Two of Textile's printed Celo addresses had invalid checksums, so the pinned ones come from the chain. Selling CELO keeps back enough for the network fee, because its token contract and the gas coin are one balance.
 - **Price.** Textile's quote is compared with CoinGecko and DefiLlama. With no independent price there is no swap. A quote more than 2% below the market, or an approved minimum more than 3% below it, is refused, and the human sees the market rate on the approval screen.
 - **Transaction.** Before signing, Bitdrum decodes every order. It must use the pinned reactor and validator, be reserved for this wallet, come from a plain-wallet maker, and stay within the approved amounts once the on-chain fee, read from the pinned fee contract, is counted.
 - **Outside text.** Nothing written by Textile or by a contract reaches the agent. Revert reasons go to the server log only, and replies are capped at 256 KB.

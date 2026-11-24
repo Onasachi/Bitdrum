@@ -52,6 +52,8 @@ const usable = (price: unknown, at: unknown, nowSecs: number): price is number =
 
 export class MarketPrices {
   private readonly cache = new Map<string, { at: number; value: MarketRate }>();
+  /** CoinGecko's public API takes one token per request and limits requests, so each token's price is shared by every pair. */
+  private readonly geckoPrices = new Map<string, { at: number; usd: number }>();
   private readonly inFlight = new Map<string, Promise<MarketRate>>();
 
   constructor(
@@ -83,9 +85,14 @@ export class MarketPrices {
     // The public API takes one contract per request.
     const read = async (t: SwapToken) => {
       const address = t.address.toLowerCase();
+      const key = `${venue.market.coinGecko}:${address}`;
+      const hit = this.geckoPrices.get(key);
+      if (hit && this.now() - hit.at < CACHE_MS) return hit.usd;
       const body = (await this.json(`https://api.coingecko.com/api/v3/simple/token_price/${venue.market.coinGecko}?contract_addresses=${address}&vs_currencies=usd&include_last_updated_at=true`)) as Record<string, { usd?: unknown; last_updated_at?: unknown }> | undefined;
       const c = body?.[address];
-      return c && usable(c.usd, c.last_updated_at, nowSecs) ? c.usd : undefined;
+      if (!c || !usable(c.usd, c.last_updated_at, nowSecs)) return undefined;
+      this.geckoPrices.set(key, { at: this.now(), usd: c.usd });
+      return c.usd;
     };
     const [a, b] = await Promise.all([read(sell), read(buy)]);
     return a !== undefined && b !== undefined ? a / b : undefined;
