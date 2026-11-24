@@ -335,11 +335,10 @@ export class SwapEngine implements SwapApi {
    * else, where Uniswap is pinned, Uniswap's best route, held to the same 2%.
    */
   private async price(venue: SwapVenue, chain: EvmChain, sell: SwapToken, buy: SwapToken, sellUnits: bigint): Promise<Priced> {
-    let market: SwapMarket | undefined;
-    const fair = async (units: bigint) => {
-      market ??= await this.marketBuy(venue, sell, buy, sellUnits);
-      return units * 10_000n >= market.marketBuyUnits * (10_000n - MAX_QUOTE_GAP_BPS);
-    };
+    // Asked alongside Textile: whichever venue prices the swap is held to it.
+    const marketRead = this.marketBuy(venue, sell, buy, sellUnits);
+    marketRead.catch(() => {});
+    const fair = async (units: bigint) => units * 10_000n >= (await marketRead).marketBuyUnits * (10_000n - MAX_QUOTE_GAP_BPS);
 
     let preview: RfqPreview | undefined;
     let textileMiss: UserError | undefined;

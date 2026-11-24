@@ -301,11 +301,11 @@ export class UniswapV3 implements UniswapPricer {
     if (routes.length === 0) return undefined;
 
     const paths = routes.map((c) => encodePath(c.tokens, c.fees));
-    const quotes: Array<string | undefined> = [];
-    for (let i = 0; i < paths.length; i += QUOTES_PER_CALL) {
-      const chunk = paths.slice(i, i + QUOTES_PER_CALL);
-      quotes.push(...(await this.many(rpc, d, chunk.map((path) => ({ target: d.quoter, data: QUOTER.encodeFunctionData("quoteExactInput", [path, amountIn]) })))));
-    }
+    const chunks: string[][] = [];
+    for (let i = 0; i < paths.length; i += QUOTES_PER_CALL) chunks.push(paths.slice(i, i + QUOTES_PER_CALL));
+    // Side by side: each request is its own simulation, and one after another took up to 20 seconds on forno.
+    const answers = await Promise.all(chunks.map((chunk) => this.many(rpc, d, chunk.map((path) => ({ target: d.quoter, data: QUOTER.encodeFunctionData("quoteExactInput", [path, amountIn]) })))));
+    const quotes = answers.flat();
     let best: UniswapRoute | undefined;
     quotes.forEach((hex, i) => {
       if (!hex) return;
