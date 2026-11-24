@@ -8,3 +8,5 @@ coverage/
 !.env.example
 # local wallet data (never commit seeds)
 .bitdrum/
+# rendered marketing videos (large; re-render with node marketing/videos/render.mjs)
+marketing/videos/out/

@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Meet Bitdrum</title>
+<link rel="stylesheet" href="lib/stage.css">
+<style>
+  #s-open .center { gap: 44px; }
+  #s-line .display { font-size: 150px; line-height: 1.02; }
+  #s-three .center { gap: 22px; }
+</style>
+</head>
+<body>
+<div id="stage" data-duration="32" data-poster="7.4">
+
+  <!-- The pulse, then the lockup -->
+  <section class="scene" id="s-open" data-t="0-4.4">
+    <svg class="pulse-svg" viewBox="0 0 1920 1080">
+      <path class="pulse-path" d="M-20 540H700L745 540 770 488 800 600 838 396 878 704 912 470 940 572 964 528 985 540H1940" data-in="0.05" data-a="draw" data-d="1.5" data-head="10" data-out="1.55"/>
+    </svg>
+    <div class="center">
+      <div data-c="lockup" class="xl" data-in="1.45" data-a="scale" data-d="0.9" data-from="0.86"></div>
+      <p class="eyebrow" data-in="2.2" data-a="up">MCP server · Lightning · Your passkey</p>
+    </div>
+  </section>
+
+  <!-- The promise -->
+  <section class="scene" id="s-line" data-t="4.2-8.8">
+    <div class="center" style="gap: 6px">
+      <h1 class="display" data-in="0.2" data-a="words">Your agent</h1>
+      <h1 class="display" data-in="0.45" data-a="words">pays people.</h1>
+      <h1 class="display gold" data-in="1.35" data-a="words">You say when.</h1>
+    </div>
+  </section>
+
+  <!-- Ask, approve, settled -->
+  <section class="scene" id="s-demo" data-t="8.6-18.2" data-zoom="0.015">
+    <div class="split">
+      <div class="caption-stack">
+        <div class="caption" data-in="0.2" data-a="up" data-out="4.1">
+          <p class="eyebrow">01 · Ask</p>
+          <h2 class="display h-md">Ask Claude to pay someone.</h2>
+        </div>
+        <div class="caption" data-in="4.5" data-a="up" data-out="7.0">
+          <p class="eyebrow">02 · Approve</p>
+          <h2 class="display h-md">You approve with Face ID.</h2>
+        </div>
+        <div class="caption" data-in="7.4" data-a="up">
+          <p class="eyebrow">03 · Paid</p>
+          <h2 class="display h-md">Settled in seconds.</h2>
+        </div>
+      </div>
+      <div class="stack">
+        <div class="card chat" data-in="0.1" data-a="up">
+          <p class="turn">you</p>
+          <p class="said" data-in="0.5" data-a="type" data-d="1.6">Send Amaka 5,000 sats for the logo revisions.</p>
+          <div data-in="2.5" data-a="reveal">
+            <p class="rule">bitdrum · quote</p>
+            <dl class="rows">
+              <div class="row"><dt>to</dt><dd>Amaka · amaka@bitdrum.cash</dd></div>
+              <div class="row"><dt>amount</dt><dd>5,000 sats · $3.41</dd></div>
+              <div class="row"><dt>fee</dt><dd>3 sats</dd></div>
+            </dl>
+          </div>
+          <div class="approve" data-in="3.3" data-a="reveal" data-press="4.2">
+            <span class="lbl"><span data-in="0" data-d="0.01" data-a="fade" data-out="6.7">Approve with Face ID</span><span data-in="7.0" data-a="fade">Approved</span></span>
+            <span class="lbl"><span data-in="0" data-d="0.01" data-a="fade" data-out="6.7">→</span><span data-in="7.0" data-a="fade">✓</span></span>
+          </div>
+          <p class="settled" data-in="7.4" data-a="reveal">● Settled in 1.8s · preimage 9f3a…c21e</p>
+        </div>
+        <div data-c="passkey" data-in="4.5" data-hold="2.4" data-detail="5,000 sats to Amaka"></div>
+      </div>
+    </div>
+    <p class="footnote" data-in="0.3" data-a="fade">Example figures</p>
+  </section>
+
+  <!-- What it does -->
+  <section class="scene" id="s-three" data-t="18-25.6">
+    <div class="center">
+      <p class="eyebrow" data-in="0.1" data-a="up">One wallet in your chat</p>
+      <h2 class="display h-md" data-in="0.25" data-a="words">Three ways to move money.</h2>
+      <div class="tiles">
+        <div class="tile card" data-in="1.0" data-a="up">
+          <div data-c="icon" data-name="bolt" class="tile-icon"></div>
+          <h3>Pay over<br>Lightning</h3>
+          <p>Sats or Bitcoin USD, to any Lightning address, in seconds.</p>
+        </div>
+        <div class="tile card" data-in="1.25" data-a="up">
+          <div data-c="icon" data-name="swap" class="tile-icon"></div>
+          <h3>Swap<br>stablecoins</h3>
+          <p>USDT, cNGN, USDC and more on Celo and BNB Smart Chain, through Textile FX.</p>
+        </div>
+        <div class="tile card" data-in="1.5" data-a="up">
+          <div data-c="icon" data-name="bank" class="tile-icon"></div>
+          <h3>Cash out<br>to Naira</h3>
+          <p>From USDT in your wallet to a Nigerian bank account.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="scene" id="s-end" data-t="25.4-32" data-x="0" data-c="end" data-label="Add it to Claude" data-url="bitdrum.xyz"></section>
+
+</div>
+<script type="module">
+  import { boot } from "./lib/engine.js";
+  boot();
+</script>
+</body>
+</html>

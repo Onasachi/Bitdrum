@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Set up Bitdrum</title>
+<link rel="stylesheet" href="lib/stage.css">
+<style>
+  #s-title .center { gap: 26px; }
+  .tick .fill { transform-box: fill-box; transform-origin: center; }
+  .ready { justify-items: start; }
+  .ready-mark { width: 112px; height: 112px; }
+  .ready-mark svg { width: 100%; height: 100%; }
+  .phrase .words-grid { margin-top: 4px; }
+</style>
+</head>
+<body>
+<div id="stage" data-duration="41.5" data-poster="3.6">
+
+  <section class="scene" id="s-title" data-t="0-4.8">
+    <div class="center">
+      <p class="eyebrow" data-in="0.15" data-a="up">Setup</p>
+      <h1 class="display h-lg" data-in="0.3" data-a="words">Set up in about<br>two minutes.</h1>
+      <div class="steps">
+        <div class="step-pill" data-in="1.4" data-a="up"><b>1</b>Add the connector</div>
+        <div class="step-pill" data-in="1.6" data-a="up"><b>2</b>Create your wallet</div>
+        <div class="step-pill" data-in="1.8" data-a="up"><b>3</b>Ask Claude</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Step 1: the connector -->
+  <section class="scene" id="s-add" data-t="4.6-12.8" data-zoom="0.015">
+    <div class="split">
+      <div class="caption" data-in="0.15" data-a="up">
+        <p class="eyebrow">Step 1</p>
+        <h2 class="display h-md">Add Bitdrum to Claude.</h2>
+        <p class="lede">In Claude, open Settings → Connectors → Add custom connector.</p>
+      </div>
+      <div class="stack">
+        <div class="card dialog" data-in="0.3" data-a="up">
+          <div class="states">
+            <div class="state" data-in="0" data-d="0.01" data-a="fade" data-out="4.0">
+              <p class="dlg-title">Add custom connector</p>
+              <div class="field"><span class="field-label">Name</span><p class="input" data-in="0.9" data-a="type" data-d="0.6" data-hold="0.3">Bitdrum</p></div>
+              <div class="field"><span class="field-label">Remote MCP server URL</span><p class="input mono" data-in="1.8" data-a="type" data-d="1.3">https://bitdrum.xyz/mcp</p></div>
+              <div class="btn-row"><span class="btn ghost">Cancel</span><span class="btn gold" data-in="0" data-d="0.01" data-a="fade" data-press="3.6">Add</span></div>
+            </div>
+            <div class="state" data-in="4.25" data-a="up" data-dist="24" style="align-content:center">
+              <p class="dlg-title">Connectors</p>
+              <div class="conn-row">
+                <img class="conn-mark" src="/assets/bitdrum-mark.png" alt="">
+                <div class="conn-name"><b>Bitdrum</b><span>bitdrum.xyz/mcp</span></div>
+                <span class="btn gold" data-in="0" data-d="0.01" data-a="fade" data-press="5.5">Connect</span>
+              </div>
+              <p class="page-body" style="font-size:29px">Connect opens Bitdrum, where you create your wallet.</p>
+              <p class="thinking" data-in="6.0" data-a="fade"><span class="dots"><i></i><i></i><i></i></span>Opening Bitdrum…</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Step 2: the wallet -->
+  <section class="scene" id="s-wallet" data-t="12.6-20.8" data-zoom="0.015">
+    <div class="split">
+      <div class="caption" data-in="0.15" data-a="up">
+        <p class="eyebrow">Step 2</p>
+        <h2 class="display h-md">Create your wallet with Face ID.</h2>
+        <p class="lede">Your passkey is the wallet key. No password, and no seed phrase to type.</p>
+      </div>
+      <div class="stack">
+        <div class="card page" data-in="0.3" data-a="up">
+          <div class="page-head"><div data-c="lockup" class="sm"></div><span class="mono muted">bitdrum.xyz</span></div>
+          <div class="states">
+            <div class="state" data-in="0" data-d="0.01" data-a="fade" data-out="4.5">
+              <h3 class="page-title">Create your wallet</h3>
+              <p class="page-body">Bitdrum keeps your wallet key in a passkey: Face ID, a fingerprint or your phone.</p>
+              <div class="approve" data-in="0" data-d="0.01" data-a="fade" data-press="1.4"><span>Create with Face ID</span><span>→</span></div>
+            </div>
+            <div class="state ready" data-in="4.8" data-a="up" data-dist="24">
+              <div class="ready-mark" data-in="4.9" data-a="pop"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" fill="#f7931a"/><path d="m29 52 14 14 28-30" fill="none" stroke="#17140f" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+              <h3 class="page-title">Your wallet is ready</h3>
+              <p class="page-body mono">Balance · 0 sats</p>
+            </div>
+          </div>
+        </div>
+        <div data-c="passkey" data-in="1.7" data-hold="2.6" data-title="Create a passkey" data-detail="for bitdrum.xyz" data-ok="Passkey saved"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Step 2, part two: the recovery words -->
+  <section class="scene" id="s-phrase" data-t="20.6-28.8" data-zoom="0.015">
+    <div class="split">
+      <div class="caption" data-in="0.15" data-a="up">
+        <p class="eyebrow">Then, just in case</p>
+        <h2 class="display h-md">Save 12 recovery words.</h2>
+        <p class="lede">Worked out on your device and never sent anywhere. If you lose your passkey, they bring your wallet back.</p>
+      </div>
+      <div class="stack">
+        <div class="card page phrase" data-in="0.3" data-a="up">
+          <div class="page-head"><div data-c="lockup" class="sm"></div><span class="mono muted">Recovery phrase</span></div>
+          <div class="words-grid">
+            <div class="word" data-in="0.80" data-a="pop"><span class="n">1</span><span class="bar" style="width:120px"></span></div>
+            <div class="word" data-in="0.86" data-a="pop"><span class="n">2</span><span class="bar" style="width:96px"></span></div>
+            <div class="word" data-in="0.92" data-a="pop"><span class="n">3</span><span class="bar" style="width:140px"></span></div>
+            <div class="word" data-in="0.98" data-a="pop"><span class="n">4</span><span class="bar" style="width:84px"></span></div>
+            <div class="word" data-in="1.04" data-a="pop"><span class="n">5</span><span class="bar" style="width:128px"></span></div>
+            <div class="word" data-in="1.10" data-a="pop"><span class="n">6</span><span class="bar" style="width:104px"></span></div>
+            <div class="word" data-in="1.16" data-a="pop"><span class="n">7</span><span class="bar" style="width:146px"></span></div>
+            <div class="word" data-in="1.22" data-a="pop"><span class="n">8</span><span class="bar" style="width:90px"></span></div>
+            <div class="word" data-in="1.28" data-a="pop"><span class="n">9</span><span class="bar" style="width:118px"></span></div>
+            <div class="word" data-in="1.34" data-a="pop"><span class="n">10</span><span class="bar" style="width:132px"></span></div>
+            <div class="word" data-in="1.40" data-a="pop"><span class="n">11</span><span class="bar" style="width:100px"></span></div>
+            <div class="word" data-in="1.46" data-a="pop"><span class="n">12</span><span class="bar" style="width:124px"></span></div>
+          </div>
+          <div class="check-row" data-in="2.4" data-a="up">
+            <svg class="tick" viewBox="0 0 42 42"><rect class="box" x="1.5" y="1.5" width="39" height="39" rx="10"/><rect class="fill" x="1.5" y="1.5" width="39" height="39" rx="10" data-in="3.3" data-a="pop" data-d="0.35"/><path d="m11 22 7 7 14-15" data-in="3.4" data-a="draw" data-d="0.35"/></svg>
+            I've written them down somewhere safe.
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Step 3: ask -->
+  <section class="scene" id="s-ask" data-t="28.6-35.8" data-zoom="0.015">
+    <div class="split">
+      <div class="caption" data-in="0.15" data-a="up">
+        <p class="eyebrow">Step 3</p>
+        <h2 class="display h-md">Ask Claude.</h2>
+        <p class="lede">Claude lays out everything Bitdrum can do, starting from where your wallet is, with the words to say.</p>
+      </div>
+      <div class="stack">
+        <div class="card chat" data-in="0.3" data-a="up">
+          <p class="turn">you</p>
+          <p class="said" data-in="0.7" data-a="type" data-d="0.9">What can you do?</p>
+          <div data-in="1.9" data-a="reveal">
+            <p class="rule">bitdrum · menu</p>
+            <ul class="menu">
+              <li data-in="2.10" data-a="left" data-dist="26">Check my balance</li>
+              <li data-in="2.22" data-a="left" data-dist="26">Top up with Lightning</li>
+              <li data-in="2.34" data-a="left" data-dist="26">Pay someone</li>
+              <li data-in="2.46" data-a="left" data-dist="26">Swap tokens</li>
+              <li data-in="2.58" data-a="left" data-dist="26">Send Naira to a bank</li>
+              <li data-in="2.70" data-a="left" data-dist="26">Safety limits</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="scene" id="s-end" data-t="35.6-41.5" data-x="0" data-c="end" data-label="Connector URL" data-url="bitdrum.xyz/mcp"></section>
+
+</div>
+<script type="module">
+  import { boot } from "./lib/engine.js";
+  boot();
+</script>
+</body>
+</html>
