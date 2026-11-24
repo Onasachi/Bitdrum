@@ -404,6 +404,53 @@ function play(duration) {
   requestAnimationFrame(tick);
 }
 
+/**
+ * What the soundtrack should mark, read from the same timeline the picture
+ * uses, so the sound follows any change to the timing. `data-sfx="kind@time"`
+ * on an element adds a cue by hand, counted from its scene's start.
+ */
+function cues(scenes) {
+  const out = [];
+  scenes.forEach((s, i) => {
+    const endCard = s.el.dataset.c === "end";
+    if (endCard) {
+      out.push({ t: s.start + 0.1, k: "sting" });
+      return;
+    }
+    if (i > 0) out.push({ t: s.start + 0.12, k: "whoosh" });
+    for (const it of s.items) {
+      const t = s.start + it.in;
+      const el = it.el;
+      if (it.press !== null) out.push({ t: s.start + it.press, k: "click" });
+      if (el.matches(".lockup")) out.push({ t, k: "logo" });
+      else if (el.matches(".ready-mark")) out.push({ t, k: "approve" });
+      else if (el.matches("rect.fill, .lock")) out.push({ t, k: "click" });
+      else if (el.matches(".verdict, .verified")) out.push({ t, k: "ok" });
+      else if (el.matches(".tl-row") && !el.querySelector(".dot-settled")) out.push({ t, k: "pop" });
+      else if (it.a === "type") out.push({ t, k: "type", d: it.d, text: it.text });
+      else if (it.a === "pop") out.push({ t, k: "pop" });
+      else if (it.a === "count") out.push({ t, k: "count", d: it.d });
+      else if (it.a === "draw" && it.head) out.push({ t, k: "pulse", d: it.d });
+      else if (it.a === "grow") out.push({ t, k: "rise", d: it.d });
+      if (el.classList.contains("card") && i > 0 && it.in > 0.6) out.push({ t, k: "swish" });
+      if (el.matches(".settled, .tx") || (el.matches(".tl-row") && el.querySelector(".dot-settled"))) out.push({ t, k: "success" });
+      if (el.matches(".evil")) out.push({ t, k: "alert" });
+      if (el.matches(".chosen")) out.push({ t, k: "select" });
+    }
+    for (const n of s.el.querySelectorAll(".pk-wrap")) {
+      const T = s.start + Number(n.dataset.in);
+      out.push({ t: T, k: "sheet" }, { t: T + 0.55, k: "scan", d: 1.25 }, { t: T + 1.9, k: "approve" });
+    }
+    for (const n of s.el.querySelectorAll("[data-sfx]")) {
+      for (const cue of n.dataset.sfx.split(",")) {
+        const [k, at] = cue.trim().split("@");
+        out.push({ t: s.start + Number(at), k, d: 1.6 });
+      }
+    }
+  });
+  return out.sort((a, b) => a.t - b.t);
+}
+
 /** Starts the page. `hooks` maps a scene's id to extra drawing for that scene: (local, scene) => void. */
 export function boot(hooks = {}) {
   const stage = document.getElementById("stage");
@@ -423,6 +470,9 @@ export function boot(hooks = {}) {
     await Promise.all([...document.images].map((img) => img.decode().catch(() => {})));
     hooks.setup?.(stage);
     const scenes = prepare(stage);
+    const endCard = scenes.find((sc) => sc.el.dataset.c === "end");
+    // For the soundtrack: the beat drops on the first scene after the opening and stops for the end card.
+    window.__sound = () => ({ duration, drop: scenes[1]?.start ?? 0, end: endCard ? endCard.start : duration, cues: cues(scenes) });
     const glowA = stage.querySelector(".bg-glow.a");
     const glowB = stage.querySelector(".bg-glow.b");
     window.__seek = (t) => {

@@ -25,8 +25,33 @@ as a pure function of time, so a render is the same every time. Open a page
 through any local web server that also serves `src/web/assets/` at `/assets/`
 to watch it play in a browser; the render script does this for you.
 
-Output: `out/bitdrum-<name>.mp4` (H.264, BT.709) and a poster frame for each in
-`out/posters/`. The `out/` folder is not committed.
+Output, in `out/` (not committed):
+
+| Path | What |
+|---|---|
+| `bitdrum-<name>.mp4` | The finished video: H.264 1080p, BT.709, AAC 256 kbps at −14 LUFS |
+| `silent/bitdrum-<name>.mp4` | The same picture with no sound |
+| `audio/bitdrum-<name>.wav` | The soundtrack on its own, before levelling |
+| `posters/bitdrum-<name>.png` | A thumbnail frame |
+
+## Sound
+
+`lib/sound.js` synthesizes every sound with Web Audio: no samples, no stock
+music, nothing to license. The music bed is C major, I–V–vi–IV at 118 BPM. It
+builds under the opening, drops on the first scene after it, pumps with the
+kick, and stops for a logo sting on the end card. The effects come from the
+same timeline as the picture: typing, button clicks, pop-ins, the passkey scan,
+approval and "settled" chimes, scene whooshes. Retime a scene and its sounds
+move with it. `data-sfx="swap@1.4"` adds a cue by hand. The music dips under
+chimes and typing, and the mix is levelled to −14 LUFS with a −1.5 dB true-peak
+ceiling, which is where social platforms play.
+
+```sh
+node marketing/videos/render.mjs --audio-only    # new soundtracks over the existing silent videos
+node marketing/videos/render.mjs 03 --cues       # list what the soundtrack marks, and when
+node marketing/videos/render.mjs 03 --stems      # music and effects as separate WAVs, to check the balance
+node marketing/videos/render.mjs --no-audio      # picture only
+```
 
 ## Editing
 
