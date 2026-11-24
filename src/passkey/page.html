@@ -254,15 +254,84 @@
     throw new Error(`unknown method ${job.method}`);
   }
 
+  // Where to carry on if the recovery page opens in place of this one: some in-app browsers have no tabs.
+  // Only a redirect back to the app is kept, never a connector URL, and only in this tab's session.
+  const RESUME = "bd_resume";
+  // What the recovery page leaves in this tab when it opened in place of this one: a passkey id and whether the copy was checked.
+  const SAVED = "bd_recovery_saved";
+  function keepResume(resume) {
+    if (!resume) return;
+    try { sessionStorage.setItem(RESUME, JSON.stringify(resume)); } catch {}
+  }
+  function forgetResume() {
+    try { sessionStorage.removeItem(RESUME); sessionStorage.removeItem(SAVED); } catch {}
+  }
+  function readResume() {
+    try {
+      const r = JSON.parse(sessionStorage.getItem(RESUME) ?? "null");
+      return r && r.token === CONFIG.token && typeof r.url === "string" && /^https?:\/\//.test(r.url) && r.backup ? r : null;
+    } catch { return null; }
+  }
+  function savedHere(credentialId) {
+    try {
+      const s = JSON.parse(sessionStorage.getItem(SAVED) ?? "null");
+      return credentialId && s && s.credentialId === credentialId ? s : null;
+    } catch { return null; }
+  }
+
+  // Follows the connection's redirect back to the app, unless its code has run out.
+  function leaveFor(r) {
+    holdScreen = true;
+    if (typeof r.deadline === "number" && Date.now() > r.deadline) {
+      return render({ title: "Connect again", detail: ["Your wallet is ready, but that took long enough for the connection link to expire. Go back to your app, connect Bitdrum again, and choose Sign in."], tone: "ok" });
+    }
+    render({ title: r.title, detail: r.detail, tone: "ok" });
+    window.location.assign(r.url);
+    return new Promise(() => {}); // stop polling; the page is navigating away
+  }
+
   // Asks the human to save their recovery phrase, on its own page. Nothing secret passes through this one.
-  function backupStep({ detail, action, credentialId }) {
+  // That page says when the words are saved, so this one can show it and lead with the way on.
+  function backupStep({ detail, action, credentialId }, resume) {
     return new Promise((resolve) => {
       const href = credentialId ? `/recovery#c=${credentialId}` : "/recovery";
-      const open = el("a", { className: "btn btn-block btn-primary", href, target: "_blank", rel: "noopener" }, "Show my recovery phrase");
-      const next = el("button", { className: "btn btn-block btn-secondary" }, action);
-      next.onclick = () => resolve();
-      render({ title: "Save your recovery phrase", detail, button: open, secondary: next });
-      document.title = "• Save your recovery phrase";
+      let channel = null;
+      const link = (label, kind) => {
+        const a = el("a", { className: `btn btn-block ${kind}`, href, target: "_blank", rel: "noopener" }, label);
+        a.onclick = () => keepResume(resume);
+        return a;
+      };
+      const onward = (kind) => {
+        const b = el("button", { className: `btn btn-block ${kind}` }, action);
+        b.onclick = () => {
+          if (channel) channel.close();
+          forgetResume();
+          resolve();
+        };
+        return b;
+      };
+      const ask = () => {
+        render({ title: "Save your recovery phrase", detail, button: link("Show my recovery phrase", "btn-primary"), secondary: onward("btn-secondary") });
+        document.title = "• Save your recovery phrase";
+      };
+      const saved = (checked) => {
+        render({
+          title: checked ? "Recovery phrase saved" : "Copy saved, not confirmed",
+          detail: [checked ? "You wrote down your recovery phrase and checked your copy. Keep the paper safe." : "Restore those words in a wallet and check the balance before relying on them."],
+          button: onward("btn-primary"),
+          secondary: link("Show the words again", "btn-quiet"),
+        });
+        document.title = "Bitdrum Passkey";
+      };
+      try {
+        channel = new BroadcastChannel("bitdrum-recovery");
+        channel.onmessage = (e) => {
+          if (credentialId && e.data && e.data.credentialId === credentialId) saved(e.data.checked === true);
+        };
+      } catch {}
+      const earlier = savedHere(credentialId);
+      if (earlier) saved(earlier.checked === true);
+      else ask();
     });
   }
 
@@ -476,16 +545,12 @@
       await post(job, { ok: true, value: null });
       const { validUntil } = job.prompt.backup;
       // Counted on the server's clock: the code's time started when it was made, not when this page got it.
-      const deadline = validUntil ? Date.now() + (validUntil - job.now) : Infinity;
-      await backupStep(job.prompt.backup);
+      const deadline = validUntil ? Date.now() + (validUntil - job.now) : null;
+      const resume = job.method === "redirect" ? { token: CONFIG.token, url: job.args[0], deadline, backup: job.prompt.backup, title: job.prompt.title, detail: job.prompt.detail } : null;
+      await backupStep(job.prompt.backup, resume);
       holdScreen = true;
       if (job.method !== "redirect") return render({ title: job.prompt.title, detail: job.prompt.detail, copy: job.prompt.copy, tone: "ok" });
-      if (Date.now() > deadline) {
-        return render({ title: "Connect again", detail: ["Your wallet is ready, but that took long enough for the connection link to expire. Go back to your app, connect Bitdrum again, and choose Sign in."], tone: "ok" });
-      }
-      render({ title: job.prompt.title, detail: job.prompt.detail, tone: "ok" });
-      window.location.assign(job.args[0]);
-      return new Promise(() => {}); // stop polling; the page is navigating away
+      return leaveFor(resume);
     }
     if (job.method === "redirect") {
       render({ title: job.prompt.title, detail: job.prompt.detail, tone: "ok" });
@@ -543,6 +608,14 @@
       window.focus();
       if (field) field.focus();
     });
+  }
+
+  // Back from the recovery page after it opened in place of this one: carry on from the backup step.
+  const resumed = readResume();
+  if (resumed) {
+    holdScreen = true;
+    await backupStep(resumed.backup, resumed);
+    await leaveFor(resumed);
   }
 
   let idleShown = false;

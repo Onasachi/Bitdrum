@@ -56,6 +56,8 @@
   const wanted = /^#c=([\w-]{16,1364})$/.exec(location.hash)?.[1];
   let hideTimer;
   let ticket = null;
+  // The passkey whose words are on screen, so the Bitdrum page that sent the human here can be told they're saved.
+  let shownFor = null;
 
   function el(tag, props = {}, text) {
     const n = Object.assign(document.createElement(tag), props);
@@ -199,6 +201,7 @@
       screen(heading("Waiting for your passkey…"), para("Use the passkey of the wallet you want to back up."));
       const salts = [CONFIG.fallback.salt, ...CONFIG.older.map((o) => o.salt)].slice(0, 2);
       const first = await passkey(fromBase64url(challenge), salts, wanted ? fromBase64url(wanted) : undefined);
+      shownFor = first.proof.credentialId;
       const records = await recordsFor(challenge, first.proof);
       if (records.length === 0) return noRecord(first);
       let awaitingUnlock = false;
@@ -301,7 +304,24 @@
     inputs[0].focus();
   }
 
+  // Tells the Bitdrum page that sent the human here that the words are saved: over a channel if it's open in another
+  // tab, and in this tab's session in case this page opened in its place. Only the passkey's id and the result are in it.
+  function announce(checked) {
+    if (!shownFor) return;
+    const note = { credentialId: shownFor, checked };
+    try { sessionStorage.setItem("bd_recovery_saved", JSON.stringify(note)); } catch {}
+    try {
+      const channel = new BroadcastChannel("bitdrum-recovery");
+      channel.postMessage(note);
+      channel.close();
+    } catch {}
+  }
+
+  // Finishing never starts the backup over: it ends here, and only "Show the words again" goes back.
   function done(checked) {
+    announce(checked);
+    // A tab with history opened this page in place of the Bitdrum page (some in-app browsers have no tabs): the way on is back.
+    const inPlace = history.length > 1;
     screen(
       heading(checked ? "You're backed up" : "Copy saved, not confirmed"),
       para(checked ? "Keep the paper safe. To restore this wallet:" : "Restore these words and check your balance before relying on them:", checked ? "ok" : "warn"),
@@ -309,8 +329,19 @@
         "USDT and other EVM coins: enter the words in a standard wallet such as MetaMask or Rabby. Its first account is your Bitdrum 0x address, on every EVM network, including networks Bitdrum doesn't list.",
         "Sats and Bitcoin USD: run Bitdrum yourself with `bitdrum-mcp setup --import` and enter the words there.",
       ]),
-      button("Done", "btn-primary", start),
+      inPlace ? button("Back to Bitdrum", "btn-primary", () => history.back()) : button("Done", "btn-primary", finished),
+      button("Show the words again", "btn-quiet", start),
     );
+  }
+
+  // This tab was opened for the backup, so it closes. Where a browser won't allow that, it says where to go.
+  function finished() {
+    window.close();
+    setTimeout(() => screen(
+      heading("All set"),
+      para("You can close this tab. If you're setting up Bitdrum, go back to its page and tap Continue."),
+      button("Show the words again", "btn-quiet", start),
+    ), 300);
   }
 
   if (!window.PublicKeyCredential) {

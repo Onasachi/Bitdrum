@@ -167,7 +167,17 @@ describe("the recovery page", () => {
     // Two requests in the whole page: a challenge, and the passkey's signature. No PRF output goes in either.
     expect(body.match(/fetch\(/g)).toHaveLength(2);
     expect(body).toContain("body: JSON.stringify({ challenge, ...proof })");
-    expect(body).not.toMatch(/sendBeacon|XMLHttpRequest|WebSocket|clipboard|localStorage|sessionStorage|<form/);
+    expect(body).not.toMatch(/sendBeacon|XMLHttpRequest|WebSocket|clipboard|localStorage|<form/);
+    // One note for the Bitdrum page that sent the human here, and only this: the passkey's id and whether the copy was checked.
+    expect(body).toContain("const note = { credentialId: shownFor, checked };");
+    expect(body.match(/sessionStorage/g)).toEqual(["sessionStorage"]);
+    expect(body).toContain('sessionStorage.setItem("bd_recovery_saved", JSON.stringify(note))');
+    expect(body.match(/postMessage\(/g)).toHaveLength(1);
+    expect(body).toContain("channel.postMessage(note)");
+    expect(body.match(/shownFor = /g)).toHaveLength(2);
+    expect(body).toContain("shownFor = first.proof.credentialId;");
+    expect(body.match(/announce\(/g)).toHaveLength(2);
+    expect(body).toContain("announce(checked);");
   });
 
   it("carries the whole BIP39 list, in order", () => {

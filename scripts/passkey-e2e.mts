@@ -439,6 +439,10 @@ try {
   await tapButton("Confirm");
   check((await heading()) === "You're backed up", "the right copy finishes the backup");
   check(!(await evaluate(`document.body.innerText`) as string).includes(plain.phrase), "and the words are off the page");
+  const finishing = (await evaluate(`[...document.querySelectorAll("#view button")].map((b) => b.textContent).join("|")`)) as string;
+  check(finishing === "Back to Bitdrum|Show the words again", "finishing offers the way back, and the words again only on request, never a fresh backup");
+  const savedNote = JSON.parse((await evaluate(`sessionStorage.getItem("bd_recovery_saved")`)) as string);
+  check(savedNote.credentialId === plain.record().credentialId && savedNote.checked === true && Object.keys(savedNote).length === 2, "and leaves the page that sent it only the passkey's id and that the copy was checked");
   await plain.keys.close();
 
   // The first wallets were labelled "LightPay": the default label would derive a different, empty wallet.
@@ -539,6 +543,63 @@ try {
   await new Promise((r) => setTimeout(r, 21_000)); // past one idle poll
   check((await heading()) === "Connect again", "an expired code isn't followed, and the instruction stays on screen");
   await late.stop();
+
+  // The backup step after sign-up, when the recovery page opens in place of it (in-app browsers have no tabs):
+  // finishing there goes back, and the sign-up page carries on to the app instead of asking again.
+  const signup = await freshWallet();
+  const signupId = signup.record().credentialId as string;
+  // Any page that loads will do as the app: a real file, so the browser shows it rather than an error page.
+  const landed = `${signup.keys.bridge.origin}/assets/favicon.png?back-in-the-app`;
+  const finishPrompt = () => ({ title: "Connected", detail: ["Returning you…"], action: "", walletReady: true, backup: { credentialId: signupId, detail: ["Save it."], action: "Continue to Claude", validUntil: Date.now() + 9 * 60_000 } });
+  await page("Page.navigate", { url: "about:blank" });
+  await page("Page.navigate", { url: signup.keys.bridge.url });
+  await signup.keys.bridge.call("redirect", [landed], finishPrompt());
+  await until(`document.querySelector("#view h1").textContent === "Save your recovery phrase"`, "the sign-up backup step");
+  await evaluate(`(() => { const a = document.querySelector("#view a.btn-primary"); a.target = "_self"; a.click(); return true; })()`);
+  await until(`location.pathname === "/recovery" && [...document.querySelectorAll("#view button")].some((b) => b.textContent === "Show my recovery phrase") && ticket !== null`, "the recovery page in the same tab");
+  await tapButton("Show my recovery phrase");
+  await until(`!!document.querySelector("ol.words")`, "the new wallet's words");
+  const signupWords = (await shownWords()).split(" ");
+  check(signupWords.join(" ") === signup.phrase, "the recovery page shows the new wallet's own words");
+  await tapButton("I've written them down");
+  await until(`document.querySelectorAll("input.field").length === 2`, "the copy check");
+  await evaluate(`(() => { const words = ${JSON.stringify(signupWords)}; for (const f of document.querySelectorAll("input.field")) f.value = words[Number(/\\d+/.exec(f.placeholder)[0]) - 1]; })()`);
+  await tapButton("Confirm");
+  await until(`document.querySelector("#view h1").textContent === "You're backed up"`, "the finished backup");
+  await tapButton("Back to Bitdrum");
+  await until(`location.pathname === "/" && document.querySelector("#view h1")?.textContent === "Recovery phrase saved"`, "the sign-up page again");
+  check((await evaluate(`[...document.querySelectorAll("#view button")].map((b) => b.textContent).join("|")`)) === "Continue to Claude", "back on the sign-up page, the words show as saved and Continue leads");
+  await tapButton("Continue to Claude");
+  await until(`location.href === ${JSON.stringify(landed)}`, "the app's redirect");
+  check(await evaluate(`sessionStorage.getItem("bd_resume") === null && sessionStorage.getItem("bd_recovery_saved") === null`), "and it carries on to the app, leaving nothing in the tab");
+
+  // With tabs, the recovery tab tells the sign-up tab, and its Done closes it rather than starting over.
+  await page("Page.navigate", { url: "about:blank" });
+  await page("Page.navigate", { url: signup.keys.bridge.url });
+  await signup.keys.bridge.call("redirect", [landed], finishPrompt());
+  await until(`document.querySelector("#view h1").textContent === "Save your recovery phrase"`, "the backup step in the sign-up tab");
+  const recoveryTab = await cdp.send("Target.createTarget", { url: `${signup.keys.bridge.origin}/recovery#c=${signupId}` });
+  const recoverySession = (await cdp.send("Target.attachToTarget", { targetId: recoveryTab.targetId, flatten: true })).sessionId;
+  await cdp.send("Runtime.enable", {}, recoverySession);
+  const inRecovery = async (expression: string) => (await cdp.send("Runtime.evaluate", { expression, returnByValue: true, userGesture: true }, recoverySession)).result.value;
+  for (let i = 0; i < 200 && !(await inRecovery(`typeof done === "function" && !!document.querySelector("#view h1")`)); i++) await new Promise((r) => setTimeout(r, 50));
+  // Virtual authenticators belong to one tab, so this tab goes straight to the end of a backup.
+  await inRecovery(`(() => { shownFor = ${JSON.stringify(signupId)}; done(true); return true; })()`);
+  await until(`document.querySelector("#view h1")?.textContent === "Recovery phrase saved"`, "the sign-up tab hearing the backup finished");
+  check(true, "a finished backup in another tab shows on the sign-up tab, which then leads with Continue");
+  const tabButtons = (await inRecovery(`[...document.querySelectorAll("#view button")].map((b) => b.textContent).join("|")`)) as string;
+  check(tabButtons === "Done|Show the words again" || tabButtons === "Back to Bitdrum|Show the words again", `the recovery tab ends with a way out, not another backup (${tabButtons})`);
+  if (tabButtons.startsWith("Done")) {
+    await inRecovery(`[...document.querySelectorAll("#view button")].find((b) => b.textContent === "Done").click()`);
+    await new Promise((r) => setTimeout(r, 700));
+    const open = ((await cdp.send("Target.getTargets")).targetInfos as Array<{ targetId: string }>).some((t) => t.targetId === recoveryTab.targetId);
+    check(!open || (await inRecovery(`document.querySelector("#view h1").textContent`)) === "All set", `Done closes the tab, or says where to go (${open ? "said where to go" : "closed"})`);
+    if (open) await cdp.send("Target.closeTarget", { targetId: recoveryTab.targetId });
+  } else {
+    await cdp.send("Target.closeTarget", { targetId: recoveryTab.targetId });
+  }
+  await page("Page.bringToFront");
+  await signup.keys.close();
 
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
   pressing = true;
