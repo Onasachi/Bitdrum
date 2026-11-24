@@ -17,12 +17,18 @@ async function rawBody(req: http.IncomingMessage): Promise<Buffer | undefined> {
   return Buffer.concat(chunks);
 }
 
-/** Records a final outcome on the user's payout. In-flight states wait for the next event or status check. */
+/**
+ * Records a final outcome on the user's payout. In-flight states wait for the
+ * next event or check. Only the wallet, which can see its own transaction, may
+ * decide that the USDT never left, so this never marks a payout failed.
+ */
 export function applyPaycrestOrder(store: Store, payoutId: string, order: PaycrestOrder): boolean {
   const row = store.getNairaPayout(payoutId);
   if (!row || row.provider !== "paycrest" || row.textile_id !== order.id || !OPEN.includes(row.status)) return false;
-  const progress = orderProgress(order, BigInt(row.bitdrum_fee), row.deposit_tx !== null);
-  if (progress.status === "processing" || progress.status === row.status) return false;
+  // While a payout is "sending", its deposit hasn't been seen confirmed on-chain.
+  const depositConfirmed = row.status !== "sending" && row.deposit_tx !== null;
+  const progress = orderProgress(order, BigInt(row.bitdrum_fee), depositConfirmed);
+  if (progress.status === "processing" || progress.status === "failed" || progress.status === row.status) return false;
   store.updateNairaPayout(payoutId, progress);
   return true;
 }

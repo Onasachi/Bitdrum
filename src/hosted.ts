@@ -235,6 +235,13 @@ export class Hub {
     return fs.existsSync(file(OWNER_ID)) ? [{ file: file(OWNER_ID), createdAt: null, lastSeenAt: null }, ...users] : users;
   }
 
+  /** Every wallet's user id and records file, for the Paycrest check. Opens no wallet. */
+  walletFiles(): Array<{ id: string; file: string }> {
+    const file = (id: string) => path.join(this.userDir(id), "lightpay.db");
+    const ids = this.registry.accountDates().map((u) => u.id);
+    return [...(fs.existsSync(file(OWNER_ID)) ? [OWNER_ID] : []), ...ids].map((id) => ({ id, file: file(id) }));
+  }
+
   bridgeFor(token: string): PasskeyBridge | undefined {
     return this.bridges.get(token);
   }

@@ -166,6 +166,16 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       })
     : undefined;
 
+  // Paycrest's webhook needs its API secret. Open payouts are checked every minute either way.
+  const paycrestWatch = config.paycrest
+    ? (await import("./paycrest-watch.js")).watchPaycrestPayouts({
+        client: (await import("./wallet/paycrest.js")).sharedPaycrest(config.paycrest.apiKey),
+        wallets: () => hub.walletFiles(),
+        withStore: (id, work) => hub.withStore(id, work),
+        log,
+      })
+    : undefined;
+
   const admin = opts.adminKey ? adminPage({ key: opts.adminKey, wallets: () => hub.walletRecords() }) : undefined;
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
@@ -335,6 +345,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     });
   });
 
+  server.on("close", () => paycrestWatch?.stop());
   await new Promise<void>((resolve) => server.listen(opts.port, opts.host ?? "0.0.0.0", resolve));
   log(`HTTP server on :${opts.port}, home page ${opts.origin}`);
   if (opts.ownerSecret) log(`owner connector URL: ${opts.origin}/mcp/<BITDRUM_SECRET>`);

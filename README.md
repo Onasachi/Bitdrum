@@ -70,7 +70,7 @@ Bitdrum keeps the transaction hash, the amounts, the status and Textile's transf
 
 **From USDT, through Paycrest.** With `BITDRUM_PAYCREST` set, Bitdrum can also send USDT on Celo or BNB Smart Chain straight to a Nigerian bank, with no cNGN step and no ID check. Paycrest leaves customer checks to the businesses using it, so whoever operates the server carries that duty. Each wallet can send at most 1,000 USDT this way in any 24 hours, fees included, and a refunded payout doesn't count. `compare_naira_routes` shows what Busha and Paycrest would each pay for the same USDT, with every fee, and the human chooses. You see the account holder's name, the Naira, Paycrest's fee and any Bitdrum fee, and approve with your passkey. Only then does Bitdrum create the order, check it against what you approved, and send the exact deposit. If Paycrest can't deliver, the USDT comes back to your wallet, minus Paycrest's fee.
 
-Set `BITDRUM_PAYCREST` to a comma list of wallet addresses to try it on those wallets only, or to `on` for everyone. Paycrest's webhook is `https://your-host/webhooks/paycrest`, in Settings > Webhooks on its dashboard. It needs `PAYCREST_API_SECRET`. Leave the fee in Paycrest's dashboard empty: Bitdrum sets its fee on each order and refuses an order carrying a fee you didn't approve.
+Set `BITDRUM_PAYCREST` to a comma list of wallet addresses to try it on those wallets only, or to `on` for everyone. Bitdrum checks every open Paycrest payout once a minute with the API key, so a payout finishes even when no one asks about it. Paycrest's webhook, `https://your-host/webhooks/paycrest` in Settings > Webhooks on its dashboard, is optional and needs `PAYCREST_API_SECRET`. Leave the fee in Paycrest's dashboard empty: Bitdrum sets its fee on each order and refuses an order carrying a fee you didn't approve.
 
 - *"Send 5,000 cNGN to my GTBank account."* (when payouts are enabled)
 - *"Send 10 USDT from Celo to my GTBank account."* (when the Paycrest route is enabled)
@@ -273,7 +273,7 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `BITDRUM_NAIRA_FEE_ADDRESS` | off | Turns the fee on and receives it, in cNGN on BNB Smart Chain or in USDT on the Paycrest route |
 | `BITDRUM_PAYCREST` | off | `on`, or a comma list of wallet addresses, turns on USDT payouts through Paycrest. Needs `PAYCREST_API_KEY` and `BITDRUM_NAIRA_PAYOUTS=on` |
 | `PAYCREST_API_KEY` | | Paycrest Sender API key. Server only |
-| `PAYCREST_API_SECRET` | | Verifies Paycrest's webhooks. Without it the webhook is off and payouts are followed by polling |
+| `PAYCREST_API_SECRET` | | Verifies Paycrest's webhooks. Without it the webhook is off, and Bitdrum still checks open payouts with Paycrest every minute |
 | `GASFREE_API_KEY` / `GASFREE_API_SECRET` | — | Turn on the Tron USD₮ balance; set both or neither. On regtest, `TESTNET_`-prefixed (Tron Nile) |
 | `TRONGRID_API_KEY` | — | Optional TronGrid key for Tron reads |
 | `WDK_API_KEY` | — | Optional key for Tether's WDK Indexer, used to confirm Tron USD₮ settlement |

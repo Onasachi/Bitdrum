@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Interface, Transaction, ZeroAddress, getAddress, parseUnits } from "ethers";
@@ -15,6 +16,7 @@ import { Hub } from "../src/hosted.js";
 import { serveHttp } from "../src/http.js";
 import type { Prompt } from "../src/passkey/bridge.js";
 import { applyPaycrestOrder, paycrestWebhook } from "../src/paycrest-webhook.js";
+import { watchPaycrestPayouts } from "../src/paycrest-watch.js";
 import { PaymentService } from "../src/payments.js";
 import { createRuntime } from "../src/runtime.js";
 import { createServer } from "../src/server.js";
@@ -972,4 +974,152 @@ describe("Paycrest's settings", () => {
       await rt.close();
     });
   }
+});
+
+describe("checking open Paycrest payouts every minute", () => {
+  const USER = "u_abcdefghijkl";
+  const watcher = (s: S, o: { id?: string; extra?: Array<{ id: string; file: string }>; client?: Pick<PaycrestClient, "order">; everyMs?: number } = {}) => {
+    const logs: string[] = [];
+    const w = watchPaycrestPayouts({
+      client: o.client ?? new PaycrestClient(API_KEY, s.api.fetchImpl),
+      wallets: () => [...(o.extra ?? []), { id: o.id ?? USER, file: path.join(s.dir, "payout.db") }],
+      withStore: (id, work) => (id === USER ? work(s.store) : undefined),
+      log: (m) => logs.push(m),
+    }, o.everyMs ?? 3_600_000);
+    return { ...w, logs };
+  };
+  const reads = (s: S) => s.api.calls.filter((c) => c.path === `/sender/orders/${ORDER_ID}`).length;
+  const state = (s: S, id: string) => s.store.getNairaPayout(id)!.status;
+
+  it("finishes a payout no one asks about, while its wallet is locked", async () => {
+    const s = await setup({ owner: USER, fee: { bps: 25, minKobo: 1_000, maxKobo: 50_000, address: FEE_WALLET } });
+    const { q } = await start(s);
+    expect(state(s, q.payout_id)).toBe("processing");
+    s.api.set({ status: "settled" });
+    const w = watcher(s);
+    expect(await w.check()).toBe(1);
+    expect(s.store.getNairaPayout(q.payout_id)).toMatchObject({ status: "completed", target_kobo: "1437050", bitdrum_fee_status: "paid" });
+    // A finished payout isn't asked about again.
+    const before = reads(s);
+    expect(await w.check()).toBe(0);
+    expect(reads(s)).toBe(before);
+    expect(s.chain.sent).toHaveLength(1);
+    w.stop();
+  });
+
+  it("waits while Paycrest is working, then records a refund", async () => {
+    const s = await setup({ owner: USER });
+    const { q } = await start(s);
+    const w = watcher(s);
+    for (const working of ["initiated", "deposited", "pending", "fulfilling", "somethingnew"]) {
+      s.api.set({ status: working });
+      expect(await w.check()).toBe(0);
+      expect(state(s, q.payout_id)).toBe("processing");
+    }
+    s.api.set({ status: "refunding" });
+    expect(await w.check()).toBe(1);
+    expect(state(s, q.payout_id)).toBe("refund_pending");
+    s.api.set({ status: "refunded", amountReturned: "10" });
+    expect(await w.check()).toBe(1);
+    expect(state(s, q.payout_id)).toBe("refunded");
+    w.stop();
+  });
+
+  it("never decides the USDT didn't leave: only the wallet can see its own transaction", async () => {
+    const s = await setup({ owner: USER });
+    const { q } = await start(s);
+    s.store.updateNairaPayout(q.payout_id, { status: "sending" });
+    s.api.set({ status: "expired" });
+    const w = watcher(s);
+    expect(await w.check()).toBe(0);
+    expect(state(s, q.payout_id)).toBe("sending");
+    s.store.updateNairaPayout(q.payout_id, { status: "processing", deposit_tx: null });
+    expect(await w.check()).toBe(0);
+    expect(state(s, q.payout_id)).toBe("processing");
+    // A confirmed deposit to an order that expired comes back from Paycrest.
+    s.store.updateNairaPayout(q.payout_id, { deposit_tx: `0x${"a".repeat(64)}` });
+    expect(await w.check()).toBe(1);
+    expect(state(s, q.payout_id)).toBe("refund_pending");
+    w.stop();
+  });
+
+  it("acts only on an order that names this payout", async () => {
+    const s = await setup({ owner: USER });
+    const { q } = await start(s);
+    s.api.set({ status: "settled" });
+    const w = watcher(s, { id: "u_someoneelse1" });
+    expect(await w.check()).toBe(0);
+    expect(state(s, q.payout_id)).toBe("processing");
+    w.stop();
+  });
+
+  it("keeps going past wallets it can't read and checks that fail", async () => {
+    const s = await setup({ owner: USER });
+    const { q } = await start(s);
+    s.api.set({ status: "settled" });
+    const broken = path.join(s.dir, "broken.db");
+    fs.writeFileSync(broken, "not a database ".repeat(100));
+    const old = path.join(s.dir, "old.db");
+    const db = new Database(old);
+    db.exec("CREATE TABLE naira_payouts (id TEXT PRIMARY KEY, status TEXT)");
+    db.close();
+    const w = watcher(s, { extra: [{ id: "u_brokenwallet", file: broken }, { id: "u_oldwallet01", file: old }, { id: "u_nofileyet01", file: path.join(s.dir, "none.db") }] });
+    expect(await w.check()).toBe(1);
+    expect(state(s, q.payout_id)).toBe("completed");
+    w.stop();
+  });
+
+  it("leaves payouts older than a week to the wallet", async () => {
+    const s = await setup({ owner: USER });
+    const { q } = await start(s);
+    s.api.set({ status: "settled" });
+    s.store.db.prepare("UPDATE naira_payouts SET created_at = created_at - 8 * 86400 WHERE id = ?").run(q.payout_id);
+    const w = watcher(s);
+    const before = reads(s);
+    expect(await w.check()).toBe(0);
+    expect(reads(s)).toBe(before);
+    expect(state(s, q.payout_id)).toBe("processing");
+    w.stop();
+  });
+
+  it("waits for the next round when Paycrest is busy, and logs no secrets", async () => {
+    const s = await setup({ owner: USER });
+    const { q } = await start(s);
+    let calls = 0;
+    const busy = Object.assign(new UserError("Paycrest is busy right now. Nothing was sent. Try again in a minute."), { status: 429 });
+    const w = watcher(s, { client: { order: async () => { calls++; throw busy; } } });
+    expect(await w.check()).toBe(0);
+    expect(calls).toBe(1);
+    expect(state(s, q.payout_id)).toBe("processing");
+    expect(w.logs.join("\n")).not.toContain(API_KEY);
+    w.stop();
+  });
+
+  it("runs by itself on a timer, one round at a time", async () => {
+    const s = await setup({ owner: USER });
+    const { q } = await start(s);
+    s.api.set({ status: "settled" });
+    const w = watcher(s, { everyMs: 20 });
+    for (let i = 0; i < 200 && state(s, q.payout_id) !== "completed"; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(state(s, q.payout_id)).toBe("completed");
+    const a = w.check();
+    expect(w.check()).toBe(a);
+    await a;
+    w.stop();
+  });
+
+  it("finds every wallet's records, the owner's included", () => {
+    const home = tempDir();
+    const hub = new Hub(loadConfig({ BITDRUM_HOME: home, BITDRUM_WALLET: "fake" }), { origin: "https://bitdrum.example", maxActive: 2, idleMs: 60_000 });
+    try {
+      const dataDir = hub["config"].dataDir;
+      expect(hub.walletFiles()).toEqual([]);
+      hub.registry.create(USER, "credential");
+      expect(hub.walletFiles()).toEqual([{ id: USER, file: path.join(dataDir, "users", USER, "lightpay.db") }]);
+      new Store(path.join(dataDir, "lightpay.db")).close();
+      expect(hub.walletFiles().map((w) => w.id)).toEqual(["owner", USER]);
+    } finally {
+      void hub.shutdown();
+    }
+  });
 });
