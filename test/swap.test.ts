@@ -191,7 +191,7 @@ class SwapChain implements EvmRpc {
 }
 
 /** Textile as seen over HTTP. `tamper` edits a firm answer before it's sent. */
-function fakeTextile(chain: SwapChain, c: { rate?: bigint; firmRate?: bigint; tamper?: (d: Record<string, any>) => void; status?: number; errorBody?: unknown; expiresInMs?: number; deadlineSecs?: number } = {}) {
+function fakeTextile(chain: SwapChain, c: { rate?: bigint; firmRate?: bigint; tamper?: (d: Record<string, any>) => void; status?: number; errorBody?: unknown; expiresInMs?: number; deadlineSecs?: number; noQuotes?: string[] } = {}) {
   const calls: Array<{ path: string; body: Record<string, string>; auth: string }> = [];
   const venue = chain.venue;
   let nextNonce = 1n;
@@ -217,6 +217,8 @@ function fakeTextile(chain: SwapChain, c: { rate?: bigint; firmRate?: bigint; ta
       return answer({ data: { status: "preview", sellAmount: body.sellAmount, buyAmount: q.buyAmount.toString(), feeAmount: q.fee.toString(), takerPays: q.takerPays.toString() } });
     }
     if (p === "/rfq/request") {
+      const reason = c.noQuotes?.shift();
+      if (reason) return answer({ data: { status: "no_quote", reason } });
       const q = quoteFor(body, c.firmRate ?? c.rate ?? 1440n);
       const deadline = BigInt(Math.floor(Date.now() / 1000) + (c.deadlineSecs ?? 90));
       chain.fund(q.buy.address, MAKER, q.buyAmount);
@@ -390,7 +392,8 @@ describe("swapping through the engine", () => {
       const s = await setup("bsc", { tamper });
       const q = await s.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
       await expect(s.engine.execute("sw_bad", plain(q), () => {})).rejects.toThrow(/failed Bitdrum's check/);
-      expect(s.chain.sent).toHaveLength(1); // only the exact approval
+      // Refused before anything is sent, so no approval is paid for either.
+      expect(s.chain.sent).toHaveLength(0);
       expect(s.chain.bal(s.usdt.address, ME)).toBe(USDT(100n));
       expect(s.textile.calls.some((c) => c.path.endsWith("/cancel"))).toBe(true);
     }
@@ -403,11 +406,36 @@ describe("swapping through the engine", () => {
     expect(s.chain.bal(s.usdt.address, ME)).toBe(USDT(100n));
   });
 
-  it("won't send a quote about to expire", async () => {
+  it("won't send a quote about to expire, or pay an approval it couldn't follow in time", async () => {
     const s = await setup("bsc", { expiresInMs: 1_000 });
     const q = await s.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
     await expect(s.engine.execute("sw_late", plain(q), () => {})).rejects.toThrow(/expired/);
-    expect(s.chain.sent).toHaveLength(1);
+    expect(s.chain.sent).toHaveLength(0);
+    // With the allowance already in place there's no approval to pay for, and still no late swap.
+    s.chain.allow(s.usdt.address, ME, s.venue.reactor, q.sellUnits);
+    await expect(s.engine.execute("sw_late2", plain(q), () => {})).rejects.toThrow(/expired/);
+    expect(s.chain.sent).toHaveLength(0);
+  });
+
+  it("asks for the firm price before approving: a price no maker stands behind costs nothing", async () => {
+    const s = await setup("bsc", { noQuotes: ["no_makers_online"] });
+    const q = await s.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
+    await expect(s.engine.execute("sw_none", plain(q), () => {})).rejects.toThrow(/no price for that size/);
+    expect(s.chain.sent).toHaveLength(0);
+    expect(s.textile.calls.filter((c) => c.path === "/rfq/request")).toHaveLength(1);
+  });
+
+  it("asks again once when makers didn't answer in time, as Textile says to", async () => {
+    const once = await setup("bsc", { noQuotes: ["no_valid_quote"] });
+    const q = await once.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
+    expect((await once.engine.execute("sw_again", plain(q), () => {})).status).toBe("completed");
+    expect(once.textile.calls.filter((c) => c.path === "/rfq/request")).toHaveLength(2);
+
+    const twice = await setup("bsc", { noQuotes: ["no_valid_quote", "no_valid_quote", "no_valid_quote"] });
+    const q2 = await twice.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
+    await expect(twice.engine.execute("sw_never", plain(q2), () => {})).rejects.toThrow(/no price for that size/);
+    expect(twice.textile.calls.filter((c) => c.path === "/rfq/request")).toHaveLength(2);
+    expect(twice.chain.sent).toHaveLength(0);
   });
 
   it("doesn't sign a swap that would revert", async () => {
@@ -490,11 +518,13 @@ describe("swapping through the engine", () => {
   });
 
   it("says so when an approval went out but the swap didn't, and records its fee", async () => {
-    const s = await setup("bsc", { tamper: (d) => { d.transactions.swap.to = OTHER; } });
+    const s = await setup();
     const q = await s.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
+    // The swap would now revert, which only shows once the approval is in place.
+    s.chain.revertSwaps = true;
     const notes: Array<{ approve_tx?: string; fee_paid?: string }> = [];
     const err = await s.engine.execute("sw_appr", plain(q), (p) => notes.push(p)).catch((e: Error) => e);
-    expect((err as Error).message).toMatch(/Nothing was swapped/);
+    expect((err as Error).message).toMatch(/would reject this transaction/);
     expect((err as Error).message).toMatch(/approval did go through/);
     expect(notes.some((n) => n.approve_tx)).toBe(true);
     expect(notes.some((n) => n.fee_paid)).toBe(true);

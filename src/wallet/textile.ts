@@ -55,7 +55,16 @@ function refusal(status: number, body: { error?: { code?: unknown; details?: { r
   return new UserError("Textile is unavailable right now. Nothing was swapped. Try again in a minute.");
 }
 
-const noQuote = () => new UserError("Textile has no price for that size right now. Nothing was swapped. Try again or use a smaller amount.");
+/**
+ * No maker priced the trade. `retryable`: makers were asked and none answered
+ * in time (`no_valid_quote`), which Textile's docs say to simply ask again.
+ */
+export class NoQuote extends UserError {
+  constructor(readonly retryable = false) {
+    super("Textile has no price for that size right now. Nothing was swapped. Try again or use a smaller amount.");
+  }
+}
+const noQuote = (retryable = false) => new NoQuote(retryable);
 
 export class TextileClient {
   constructor(
@@ -100,6 +109,7 @@ export class TextileClient {
   /** A firm quote bound to `taker`, with the transaction that executes it. */
   async request(body: RfqBody, taker: string): Promise<RfqFirm> {
     const d = await this.post("/rfq/request", { ...body, taker }, FIRM_TIMEOUT_MS);
+    if (d.status === "no_quote") throw noQuote(d.reason === "no_valid_quote");
     if (d.status !== "quoted") throw noQuote();
     const q = d.quote as Record<string, unknown> | undefined;
     const swap = (d.transactions as { swap?: Record<string, unknown> } | undefined)?.swap;

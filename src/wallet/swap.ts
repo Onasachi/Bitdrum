@@ -4,7 +4,7 @@ import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
 import { type EvmSendStatus, type EvmUsdt, gasText } from "./evm.js";
 import type { MarketPrices } from "./market.js";
 import { SWAP_VENUES, swapOffer, swapPair, swapToken, type SwapToken, type SwapVenue } from "./swap-pairs.js";
-import type { RfqFirm, TextileClient } from "./textile.js";
+import { NoQuote, type RfqBody, type RfqFirm, type TextileClient } from "./textile.js";
 import type { FeeChoice, SwapApi, SwapMarket, SwapPlan, SwapProgress, SwapQuoteInput, SwapQuoteResult } from "./types.js";
 
 /**
@@ -38,6 +38,10 @@ const ALLOWANCE_VISIBLE_MS = 12_000;
 const SWAP_WAIT_MS = 90_000;
 /** Don't start a transaction this close to the end of the quote. */
 const EXPIRY_MARGIN_MS = 3_000;
+/** A firm price with less time left than this isn't worth paying an approval for: the swap couldn't follow it in time. */
+const APPROVAL_HEADROOM_MS = 15_000;
+/** Asks for a firm price this many times when makers were asked and none answered in time. */
+const FIRM_ATTEMPTS = 2;
 const PERMIT2_ADDRESS = "0x000000000022D473030F116dDEE9F6B43aC78BA3";
 /** How far past an order's deadline a block must be before it counts as proof, so a reorg can't undo it. */
 const DEADLINE_MARGIN_SECS = 300n;
@@ -305,36 +309,16 @@ export class SwapEngine implements SwapApi {
     const { sell, buy } = this.tokens(venue, chain, plan.sell, plan.buy);
     const me = this.evm.address;
     const rpc = this.evm.rpcFor(chain);
+    const key = `${id}-swap`;
     let budget = plan.maxFee;
     let approvedOnChain = false;
-
-    // Exactly this amount, even over a larger leftover allowance: it's the hard limit on what the swap can take.
-    if ((await rpc.allowance(sell.address, me, venue.reactor)) !== plan.sellUnits) {
-      const key = `${id}-approve`;
-      // Split the approved fee by the gas each step is sized for, adapter gas included when paying in USDT.
-      const extra = plan.feeIn === "usdt" ? FEE_CURRENCY_GAS : 0n;
-      const cap = (plan.maxFee * (APPROVE_GAS + extra)) / (APPROVE_GAS + SWAP_GAS + 2n * extra);
-      const q = await this.evm.quoteCall(chain.id, sell.address, ERC20.encodeFunctionData("approve", [venue.reactor, plan.sellUnits]), plan.feeIn, cap);
-      const sent = await this.evm.sendOrKeep(key, q);
-      if (sent?.txHash) note({ approve_tx: sent.txHash });
-      const done = await this.evm.settled(key, APPROVE_WAIT_MS, this.pollMs);
-      if (done.txHash) note({ approve_tx: done.txHash });
-      if (done.feePaid) note({ fee_paid: done.feePaid.toString() });
-      if (done.status !== "completed") throw new UserError("The token approval didn't confirm in time. Nothing was swapped.");
-      approvedOnChain = true;
-      budget -= cap;
-      const visibleBy = Date.now() + ALLOWANCE_VISIBLE_MS;
-      while ((await rpc.allowance(sell.address, me, venue.reactor).catch(() => -1n)) !== plan.sellUnits) {
-        if (Date.now() >= visibleBy) throw this.afterApproval(new UserError("The network hasn't shown the token approval yet. Nothing was swapped. Try again in a minute."));
-        await new Promise((r) => setTimeout(r, this.pollMs));
-      }
-    }
-
-    const key = `${id}-swap`;
     let firm: RfqFirm | undefined;
     let sent: EvmSendStatus | undefined;
+    const expired = () => new UserError("Textile's price expired before it could be sent. Nothing was swapped. Quote again.");
     try {
-      firm = await this.textile.request({ chainId: chain.chainId, sellToken: sell.address, buyToken: buy.address, sellAmount: plan.sellUnits.toString() }, me);
+      // The firm price comes first, as in Textile's own flow (it doesn't check the allowance): when no maker
+      // stands behind a price, or the one offered fails the checks, nothing is sent and no approval is paid for.
+      firm = await this.firmQuote({ chainId: chain.chainId, sellToken: sell.address, buyToken: buy.address, sellAmount: plan.sellUnits.toString() }, me);
       note({ rfq_id: firm.rfqId });
       const { makers } = checkSwapTx(
         { chainId: chain.chainId, reactor: venue.reactor, validator: venue.validator, sell: sell.address, buy: buy.address, taker: me, maxSell: plan.sellUnits, minBuy: plan.minBuyUnits, feeBps: await this.feeBps(chain, venue), now: Math.floor(Date.now() / 1000) },
@@ -344,9 +328,34 @@ export class SwapEngine implements SwapApi {
       for (const maker of makers) {
         if ((await rpc.code(maker)) !== "0x") throw new UserError("Textile's quote failed Bitdrum's check (a maker isn't a plain wallet). Nothing was swapped.");
       }
+
+      // Exactly this amount, even over a larger leftover allowance: it's the hard limit on what the swap can take.
+      if ((await rpc.allowance(sell.address, me, venue.reactor)) !== plan.sellUnits) {
+        const left = firm.expiresAt - EXPIRY_MARGIN_MS - Date.now();
+        if (left < APPROVAL_HEADROOM_MS) throw expired();
+        const approveKey = `${id}-approve`;
+        // Split the approved fee by the gas each step is sized for, adapter gas included when paying in USDT.
+        const extra = plan.feeIn === "usdt" ? FEE_CURRENCY_GAS : 0n;
+        const cap = (plan.maxFee * (APPROVE_GAS + extra)) / (APPROVE_GAS + SWAP_GAS + 2n * extra);
+        const q = await this.evm.quoteCall(chain.id, sell.address, ERC20.encodeFunctionData("approve", [venue.reactor, plan.sellUnits]), plan.feeIn, cap);
+        const approval = await this.evm.sendOrKeep(approveKey, q);
+        if (approval?.txHash) note({ approve_tx: approval.txHash });
+        const done = await this.evm.settled(approveKey, Math.min(APPROVE_WAIT_MS, left), this.pollMs);
+        if (done.txHash) note({ approve_tx: done.txHash });
+        if (done.feePaid) note({ fee_paid: done.feePaid.toString() });
+        if (done.status !== "completed") throw new UserError("The token approval didn't confirm in time. Nothing was swapped.");
+        approvedOnChain = true;
+        budget -= cap;
+        const visibleBy = Math.min(Date.now() + ALLOWANCE_VISIBLE_MS, firm.expiresAt - EXPIRY_MARGIN_MS);
+        while ((await rpc.allowance(sell.address, me, venue.reactor).catch(() => -1n)) !== plan.sellUnits) {
+          if (Date.now() >= visibleBy) throw new UserError("The network hasn't shown the token approval yet. Nothing was swapped. Try again in a minute.");
+          await new Promise((r) => setTimeout(r, this.pollMs));
+        }
+      }
+
       // The gas estimate also simulates the swap: one that would revert stops here, unsigned.
       const q = await this.evm.quoteCall(chain.id, venue.reactor, firm.swap.data, plan.feeIn, budget);
-      if (Date.now() >= firm.expiresAt - EXPIRY_MARGIN_MS) throw new UserError("Textile's price expired before it could be sent. Nothing was swapped. Quote again.");
+      if (Date.now() >= firm.expiresAt - EXPIRY_MARGIN_MS) throw expired();
       note({ status: "swapping" });
       sent = await this.evm.sendOrKeep(key, q);
     } catch (err) {
@@ -358,6 +367,17 @@ export class SwapEngine implements SwapApi {
       void this.textile.submit(firm.rfqId, sent.txHash).catch(() => {});
     }
     return this.outcome(id, plan, this.swapWaitMs);
+  }
+
+  /** A firm price. Textile's docs say to just ask again when makers were asked and none answered in time. */
+  private async firmQuote(body: RfqBody, taker: string): Promise<RfqFirm> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.textile.request(body, taker);
+      } catch (err) {
+        if (!(err instanceof NoQuote && err.retryable) || attempt >= FIRM_ATTEMPTS) throw err;
+      }
+    }
   }
 
   /** "Nothing was swapped" is true, but the approval did go out, and that cost a fee. */
