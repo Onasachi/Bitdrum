@@ -140,8 +140,9 @@ export function swapCatalog(): SwapCatalogChain[] {
 /** The same advice wherever the list is shown. */
 export const SWAP_NOTES: readonly string[] = [
   "A pair that isn't listed takes two swaps through USDT. For example, USDC to cNGN on Celo is USDC to USDT, then USDT to cNGN.",
-  "Textile's market makers decide what they quote, so a pair can have no price in one direction for a while.",
-  "Every price is checked against CoinGecko and DefiLlama. Bitdrum won't swap at more than 2% worse than the market.",
-  "Each swap needs your passkey, and a little of the chain's gas coin for the network fee: CELO or USDT on Celo, BNB on BNB Smart Chain.",
+  "Textile's market makers decide what they quote, so a pair can have no price in one direction for a while. On Celo, Bitdrum then tries Uniswap.",
+  "Every price is checked against CoinGecko and DefiLlama, Uniswap's too. Bitdrum won't swap at more than 2% worse than the market.",
+  "Ask for a quote before you send a token to swap: it shows the price right now, and what to send.",
+  "Each swap needs your passkey, and a little of the chain's gas coin for the network fee: CELO or USDT on Celo, BNB on BNB Smart Chain. A wallet holding only the token it swaps can't pay the fee.",
   "Only send a token to your Bitdrum address on the chain it's listed under, and check its contract address.",
 ];

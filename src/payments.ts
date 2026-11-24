@@ -10,7 +10,7 @@ import { fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
-import type { Balance, FeeChoice, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaRoutePrice, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { Balance, FeeChoice, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaRoutePrice, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, SwapQuoteResult, SwapShortfall, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -451,7 +451,11 @@ export class PaymentService {
             "Also send a little of that chain's gas coin (e.g. ETH on Arbitrum, POL on Polygon, XPL on Plasma) to the same address: it pays the network fee. " +
             (usdtGas.length ? `No gas coin needed on ${usdtGas.join(" and ")}: fees there can come out of the USDT. ` : "") +
             "Only send USDT on the listed chains. An exchange's older \"bridged\" USDT on those chains also shows up, and can be paid out. " +
-            (wallet.swaps ? "On Celo and BNB Smart Chain, the tokens quote_swap lists also show up here and can be swapped. " : "") +
+            (wallet.swaps
+              ? "On Celo and BNB Smart Chain, the tokens quote_swap lists also show up here and can be swapped. " +
+                "Before the human sends a token to swap, call quote_swap: it works before the token arrives, shows the price right now, and says what to send, " +
+                "network fee included. A wallet holding only the token it swaps can't pay that fee. "
+              : "") +
             "Anything else sent here (another token, or a network not listed, like Base) isn't shown or spendable in Bitdrum, but isn't lost: this is a standard address, and the human can reach it by restoring their recovery phrase in a wallet like MetaMask.",
         };
       }
@@ -585,12 +589,23 @@ export class PaymentService {
 
   // ---- swaps ----
 
-  /** Prices a swap between two tokens in this wallet. Moves nothing. */
+  /**
+   * Prices a swap between two tokens in this wallet. Moves nothing. Works
+   * before the tokens arrive: then it gives the price and what to send,
+   * network fee included, and nothing to approve.
+   */
   async quoteSwap(input: SwapQuoteInput) {
     return this.operation(async () => {
       const swaps = (await this.deps.wallet()).swaps;
       if (!swaps) throw new UserError("Swaps aren't enabled on this wallet.");
-      const q = await swaps.quote(input);
+      let q: SwapQuoteResult;
+      try {
+        q = await swaps.quote(input);
+      } catch (err) {
+        const s = shortfallOf(err);
+        if (!s) throw err;
+        return notReadyView(s);
+      }
       const at = now();
       const row: SwapRow = {
         id: `sw_${shortId()}`,
@@ -616,6 +631,8 @@ export class PaymentService {
         created_at: at,
         expires_at: at + SWAP_QUOTE_SECS,
         updated_at: at,
+        venue: q.venue,
+        route: q.route ?? null,
       };
       this.deps.store.insertSwap(row);
       return { ...this.swapView(row), needs_human_approval: true, next: "Call swap with this swap_id. The human approves it." };
@@ -700,14 +717,16 @@ export class PaymentService {
     const venue = SWAP_VENUES[r.chain]!;
     const sell = swapToken(venue, r.sell_symbol)!;
     const buy = swapToken(venue, r.buy_symbol)!;
+    const uniswap = r.venue === "uniswap";
     return {
       swap_id: r.id,
       status: r.status,
       chain: r.chain,
+      through: uniswap ? "Uniswap (Textile had no usable price)" : "Textile FX",
       you_sell: `${fmtToken(BigInt(r.sell_units), sell.decimals)} ${sell.symbol}`,
       you_get_about: `${fmtToken(BigInt(r.quoted_buy_units), buy.decimals)} ${buy.symbol}`,
       you_get_at_least: `${fmtToken(BigInt(r.min_buy_units), buy.decimals)} ${buy.symbol}`,
-      textile_fee_included: `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}`,
+      ...(uniswap ? { pool_fees_included: routeFees(r.route ?? "") } : { textile_fee_included: `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}` }),
       network_fee_at_most: `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${swapFeeAsset(r)}`,
       ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
       ...(r.bought_units !== null ? { received: `${fmtToken(BigInt(r.bought_units), buy.decimals)} ${buy.symbol}` } : {}),
@@ -1981,6 +2000,40 @@ function swapPlan(r: SwapRow): SwapPlan {
     minBuyUnits: BigInt(r.min_buy_units),
     maxFee: BigInt(r.max_fee),
     feeIn: r.fee_in === "usdt" ? "usdt" : "native",
+    ...(r.venue === "uniswap" ? { venue: "uniswap" as const, ...(r.route ? { route: r.route } : {}) } : {}),
+  };
+}
+
+/** A SwapNotReady, read by its shape: the swap engine and its dependencies stay out of this module. */
+function shortfallOf(err: unknown): SwapShortfall | undefined {
+  return err instanceof UserError && "shortfall" in err ? (err as UserError & { shortfall: SwapShortfall }).shortfall : undefined;
+}
+
+/** A Uniswap route's pool fees added up: 0.05% + 0.01% + 0.01% is "0.07%". Read from the packed path: 20-byte token, 3-byte fee, 20-byte token, … */
+function routeFees(path: string): string {
+  const hex = path.replace(/^0x/, "");
+  let total = 0;
+  for (let at = 40; at + 6 <= hex.length; at += 46) total += parseInt(hex.slice(at, at + 6), 16);
+  return `${Number((total / 10_000).toFixed(3))}%`;
+}
+
+/** The answer to a quote the wallet isn't ready for: the price now, and what to send first. Nothing to approve. */
+function notReadyView(s: SwapShortfall) {
+  const short = s.heldUnits < s.sellUnits;
+  return {
+    can_swap_now: false,
+    chain: s.chain,
+    price_now: `${fmtToken(s.sellUnits, s.sellDecimals)} ${s.sell} would get about ${fmtToken(s.buyUnits, s.buyDecimals)} ${s.buy}`,
+    through: s.venue === "uniswap" ? "Uniswap (Textile has no usable price right now)" : "Textile FX",
+    missing: [
+      ...(short ? [`${fmtToken(s.sellUnits - s.heldUnits, s.sellDecimals)} more ${s.sell}: the wallet holds ${fmtToken(s.heldUnits, s.sellDecimals)} of the ${fmtToken(s.sellUnits, s.sellDecimals)} to swap`] : []),
+      ...(s.fee
+        ? [`the network fee: up to ${fmtGas(Number(s.fee.inGasCoin) / 1e18)} ${s.fee.gasCoin}${s.fee.inUsdt !== undefined ? `, or up to ${fmtGas(Number(s.fee.inUsdt) / 1e18)} USDT (either one pays it)` : ""}. A wallet holding only the token it swaps can't pay this`]
+        : []),
+    ],
+    send_to: s.address,
+    note: `Nothing was quoted for approval. Send only on ${s.chainName}. Prices move, so quote again once what's missing has arrived.`,
+    next: "Tell the human the price and what's missing. Once they've sent it to send_to, call quote_swap again.",
   };
 }
 
@@ -1992,6 +2045,7 @@ function swapPrompt(r: SwapRow, market: SwapMarket): Prompt {
   const venue = SWAP_VENUES[r.chain]!;
   const sell = swapToken(venue, r.sell_symbol)!;
   const buy = swapToken(venue, r.buy_symbol)!;
+  const uniswap = r.venue === "uniswap";
   return {
     title: "Swap in your wallet?",
     rows: [
@@ -1999,9 +2053,12 @@ function swapPrompt(r: SwapRow, market: SwapMarket): Prompt {
       { label: "You get", value: `at least ${fmtToken(BigInt(r.min_buy_units), buy.decimals)} ${buy.symbol}` },
       { label: "Expected", value: `about ${fmtToken(BigInt(r.quoted_buy_units), buy.decimals)} ${buy.symbol}` },
       { label: "Market rate", value: `about ${fmtToken(market.marketBuyUnits, buy.decimals)} ${buy.symbol} (${market.sources.join(", ")})` },
+      ...(uniswap ? [{ label: "Through", value: "Uniswap, as Textile has no usable price right now" }] : []),
       { label: "Network", value: chainName(r.chain) },
       { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${swapFeeAsset(r)}, paid from this wallet` },
-      { label: "Textile fee", value: `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}, included` },
+      uniswap
+        ? { label: "Pool fees", value: `${routeFees(r.route ?? "")}, included` }
+        : { label: "Textile fee", value: `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}, included` },
     ],
     detail: ["The result stays in this wallet. If the price falls below the minimum, nothing is swapped."],
     action: "Approve with passkey",
@@ -2175,6 +2232,9 @@ function evmBalanceView(b: Balance["evmUsdt"]) {
       return { chain: c.chain, usdt: c.usdt, gas: c.gasFromUsdt ? `paid from ${c.gasAsset}` : gas, gas_coin: c.gasAsset, ...(c.gasOrUsdt ? { fee_also_payable_in: "USDT" } : {}), ...(c.variantOf ? { kind: "bridged USDT" } : {}), ...(c.tokens?.some((t) => (t.amount ?? 0) > 0) ? { other_tokens: Object.fromEntries(c.tokens.filter((t) => (t.amount ?? 0) > 0).map((t) => [t.symbol, t.amount])) } : {}) };
     }),
     unreachable: b.chains.filter((c) => c.usdt === null).map((c) => c.chain),
-    note: 'One address on every chain, each chain with its own balance. Chains not listed hold nothing, except any under unreachable, which didn\'t answer. Pay with pay_from "evm_usdt" and the chain. A chain ending in -bridged is that network\'s older USDT contract: pay from it under that name.',
+    note:
+      "One address on every chain, each chain with its own balance. Chains not listed hold nothing, except any under unreachable: " +
+      "those didn't answer this time, so nothing on them was read, swap tokens like cNGN or G$ included. Check again before saying anything is missing. " +
+      'Pay with pay_from "evm_usdt" and the chain. A chain ending in -bridged is that network\'s older USDT contract: pay from it under that name.',
   };
 }

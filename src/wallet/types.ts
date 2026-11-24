@@ -124,6 +124,28 @@ export interface SwapQuoteInput {
   amount: number;
 }
 
+/** Where a swap trades: Textile's market makers, or Uniswap when Textile has no usable price. */
+export type SwapVenueName = "textile" | "uniswap";
+
+/** What a swap needs before it can run, with the price it would get right now. */
+export interface SwapShortfall {
+  chain: string;
+  chainName: string;
+  sell: string;
+  buy: string;
+  sellUnits: bigint;
+  sellDecimals: number;
+  buyUnits: bigint;
+  buyDecimals: number;
+  venue: SwapVenueName;
+  /** The sold token this wallet holds now. */
+  heldUnits: bigint;
+  /** Set when the wallet can't pay the network fee: the most it could cost, in 18-decimal units of each asset that can pay it. */
+  fee?: { gasCoin: string; inGasCoin: bigint; inUsdt?: bigint };
+  /** Where to send what's missing. */
+  address: string;
+}
+
 /** What a human approves: the swap can spend at most `sellUnits`, must pay at least `minBuyUnits`, and costs at most `maxFee` in network fees. */
 export interface SwapPlan {
   chain: string;
@@ -134,14 +156,19 @@ export interface SwapPlan {
   /** 18-decimal units of the fee asset. */
   maxFee: bigint;
   feeIn: FeeChoice;
+  /** Textile when absent. */
+  venue?: SwapVenueName;
+  /** Uniswap only: the packed route that was priced and approved. */
+  route?: string;
 }
 
 export interface SwapQuoteResult extends SwapPlan {
   chainName: string;
   buyUnits: bigint;
-  /** Textile's fee, in the sold token, already inside the price. */
+  /** Textile's fee, in the sold token, already inside the price. Zero on Uniswap, whose pool fees are inside the route's price. */
   textileFeeUnits: bigint;
   feeAsset: string;
+  venue: SwapVenueName;
 }
 
 /** Fields of a swap's record as it moves along. */
@@ -164,6 +191,7 @@ export interface SwapMarket {
 
 /** Swaps between tokens this wallet holds, when enabled. */
 export interface SwapApi {
+  /** Prices first, so it works before the tokens arrive. Throws SwapNotReady, with the price, when the wallet lacks the token or the fee. */
   quote(input: SwapQuoteInput): Promise<SwapQuoteResult>;
   /** Textile's live price for a swap, in units of the bought token. Needs no balance and creates nothing. */
   previewBuy(input: SwapQuoteInput): Promise<bigint>;

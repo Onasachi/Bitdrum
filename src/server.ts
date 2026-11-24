@@ -220,7 +220,10 @@ export function createServer(rt: Runtime): McpServer {
       "Price a swap inside this wallet through Textile FX. Moves nothing. Returns a swap_id to start with `swap`. " +
         "On Celo (celo): between USDT and any of cNGN (Nigerian naira), USDC, USAT (Tether's US dollar), CELO, WETH, G$ (GoodDollar), wARS (Argentine peso), wBRL (Brazilian real), " +
         "wCOP or COPM (Colombian peso), wMXN (Mexican peso), IDRX (Indonesian rupiah), VGBP (British pound) or VCHF (Swiss franc); and between cNGN and G$. " +
-        "On BNB Smart Chain (bsc): between USDT and cNGN. Other pairs take two swaps through USDT. Textile's market makers decide what they'll quote, so a pair can have no price in one direction for a while.",
+        "On BNB Smart Chain (bsc): between USDT and cNGN. Other pairs take two swaps through USDT. Textile's market makers decide what they'll quote, so a pair can have no price in one direction for a while; " +
+        "on Celo Bitdrum then prices it on Uniswap instead, held to the same 2% market check. " +
+        "It prices before the wallet holds anything: call it before the human sends a token to swap, to check there's a price now. " +
+        "If the wallet isn't ready it returns can_swap_now false, the price now, and what to send, network fee included.",
       {
         chain: z.enum(["bsc", "celo"]).describe("Network the tokens are on"),
         sell: z.enum(SWAP_SYMBOLS as [string, ...string[]]).describe("Token to swap from"),

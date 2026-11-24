@@ -56,11 +56,15 @@ Bitdrum can also hold USD₮ itself, through [Tether's Wallet Development Kit](h
 
 Both are off until you configure them (see [Configuration](#configuration)). Your passkey derives the key for these wallets exactly as it does for the Lightning wallet, so the same recovery phrase restores them (see [Back up your wallet](#back-up-your-wallet)).
 
-### Swaps, through Textile
+### Swaps, through Textile and Uniswap
 
 With a [Textile](https://fx-docs.textilecredit.com/) API key, Bitdrum can swap inside your wallet along every corridor Textile FX runs on BNB Smart Chain and Celo. On BNB Smart Chain that's USD₮ and cNGN (a Naira stablecoin). On Celo it's USD₮ against cNGN, USDC, USAT, CELO, WETH, G$ (GoodDollar), wARS, wBRL, wCOP, COPM, wMXN, IDRX, VGBP and VCHF, plus cNGN against G$. Other pairs take two swaps through USD₮, and Textile's market makers decide which directions they quote at any moment. The hosted service lists every pair at `/swaps`, and the `list_swaps` tool gives Claude the same list. You approve the amount and the least you'll receive with Face ID, every time. The price comes from Textile's market makers and settles in one on-chain transaction, so a swap either happens in full or not at all.
 
 Textile sends back the transaction to sign, and Bitdrum doesn't take its word for it: it checks that the transaction calls Textile's known contract, spends no more than you approved and pays you at least your minimum, then simulates it before signing. It also compares Textile's price with independent market prices and refuses one more than 2% worse. Swaps are off until you set `TEXTILE_LIVE_API`.
+
+On Celo, when Textile's market makers have no price for a swap, or only one more than 2% below the market, Bitdrum prices it on Uniswap v3 instead. It reads Uniswap's own contracts through the Celo node, with no API in between, and tries routes of up to four pools through USD₮, USDC, USDm, USDGLO and CELO. That price must pass the same 2% check, and the approval screen says the swap goes through Uniswap. Bitdrum writes that transaction itself: one exact-input swap on Uniswap's pinned router, along pinned tokens only, paying your wallet at least your minimum or reverting. Its token approval covers exactly the amount being swapped.
+
+A quote works before the tokens arrive. It gives the price right now and what to send, the network fee included, so nobody sends a token Bitdrum can't swap.
 
 ### Naira payouts, through Textile and Busha
 

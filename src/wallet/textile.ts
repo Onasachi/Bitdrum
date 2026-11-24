@@ -49,7 +49,7 @@ function refusal(status: number, body: { error?: { code?: unknown; details?: { r
   const reason = body?.error?.details?.reason;
   if (status === 429 || code === "rate_limited") return new UserError("Textile is busy with other quotes. Nothing was swapped. Try again in a minute.");
   if (reason === "insufficient_funds") return new UserError("Textile says this wallet doesn't hold enough of that token. Nothing was swapped.");
-  if (reason === "corridor_unavailable") return new UserError("Textile isn't offering that pair right now. Nothing was swapped.");
+  if (reason === "corridor_unavailable") return new NoQuote(false, "Textile isn't offering that pair right now. Nothing was swapped.");
   if (status === 401 || status === 403) return new UserError("Textile refused this server's API key. Nothing was swapped.");
   if (status === 400) return new UserError("Textile refused that amount. The minimum is about $1. Nothing was swapped.");
   return new UserError("Textile is unavailable right now. Nothing was swapped. Try again in a minute.");
@@ -60,8 +60,8 @@ function refusal(status: number, body: { error?: { code?: unknown; details?: { r
  * in time (`no_valid_quote`), which Textile's docs say to simply ask again.
  */
 export class NoQuote extends UserError {
-  constructor(readonly retryable = false) {
-    super("Textile has no price for that size right now. Nothing was swapped. Try again or use a smaller amount.");
+  constructor(readonly retryable = false, message = "Textile has no price for that size right now. Nothing was swapped. Try again or use a smaller amount.") {
+    super(message);
   }
 }
 const noQuote = (retryable = false) => new NoQuote(retryable);

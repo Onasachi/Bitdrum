@@ -46,6 +46,11 @@ const ERC20 = new Interface([
   "function allowance(address owner, address spender) view returns (uint256)",
 ]);
 const GAS_ORACLE = new Interface(["function getL1Fee(bytes data) view returns (uint256)"]);
+/** Multicall3, at the same address on every chain that has it (Celo and BNB Smart Chain do). */
+const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
+const MULTICALL = new Interface([
+  "function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)",
+]);
 
 /** A JSON-RPC error answer: the node processed the request and refused it. */
 export class RpcError extends Error {
@@ -449,7 +454,7 @@ export class EvmUsdt {
             rpc.tokenBalance(c.usdt, this.address),
             gasToo ? rpc.balance(this.address) : Promise.resolve(0n),
             // One token that doesn't answer doesn't lose the USDT row.
-            Promise.all(others.map((t) => rpc.tokenBalance(t.address, this.address).then((v) => unitsToNumber(v, t.decimals), () => null))),
+            this.tokenBalances(rpc, others),
           ]),
           deadline,
         ]);
@@ -480,6 +485,24 @@ export class EvmUsdt {
       clearTimeout(timer);
     }
     return rows.flat();
+  }
+
+  /**
+   * A chain's swap tokens in one request through Multicall3, so a slow public
+   * RPC isn't asked fourteen times at once; one request each if that fails. A
+   * token that doesn't answer reads null.
+   */
+  private async tokenBalances(rpc: EvmRpc, tokens: ReadonlyArray<{ address: string; decimals: number }>): Promise<Array<number | null>> {
+    const each = () => Promise.all(tokens.map((t) => rpc.tokenBalance(t.address, this.address).then((v) => unitsToNumber(v, t.decimals), () => null)));
+    if (tokens.length < 2) return each();
+    try {
+      const data = MULTICALL.encodeFunctionData("aggregate3", [tokens.map((t) => [t.address, true, ERC20.encodeFunctionData("balanceOf", [this.address])])]);
+      const [results] = MULTICALL.decodeFunctionResult("aggregate3", await rpc.call(MULTICALL3, data)) as unknown as [Array<{ success: boolean; returnData: string }>];
+      if (results.length !== tokens.length) throw new Error("Multicall3 answered for the wrong number of tokens.");
+      return results.map((r, i) => (r.success && /^0x[0-9a-f]{64}$/i.test(r.returnData) ? unitsToNumber(BigInt(r.returnData), tokens[i]!.decimals) : null));
+    } catch {
+      return each();
+    }
   }
 
   /** The bridged USDT contracts this wallet holds a balance in, within the balance deadline. Offered as routes only then. */

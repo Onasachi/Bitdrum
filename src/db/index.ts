@@ -147,6 +147,10 @@ export interface SwapRow {
   created_at: number;
   expires_at: number;
   updated_at: number;
+  /** "textile" or "uniswap". Older rows are Textile's. */
+  venue?: string;
+  /** Uniswap only: the packed route the human approved. */
+  route?: string | null;
 }
 
 export interface LimitsRow {
@@ -270,7 +274,9 @@ CREATE TABLE IF NOT EXISTS swaps (
   error             TEXT,
   created_at        INTEGER NOT NULL,
   expires_at        INTEGER NOT NULL,
-  updated_at        INTEGER NOT NULL
+  updated_at        INTEGER NOT NULL,
+  venue             TEXT NOT NULL DEFAULT 'textile',
+  route             TEXT
 );
 CREATE INDEX IF NOT EXISTS swaps_status ON swaps(status);
 
@@ -366,6 +372,10 @@ export class Store {
     }
     const limitColumns = this.db.prepare("PRAGMA table_info(limits)").all() as Array<{ name: string }>;
     if (!limitColumns.some((c) => c.name === "revision")) this.db.exec("ALTER TABLE limits ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    // Swaps made before the Uniswap fallback all went through Textile.
+    const swapColumns = this.db.prepare("PRAGMA table_info(swaps)").all() as Array<{ name: string }>;
+    if (!swapColumns.some((c) => c.name === "venue")) this.db.exec("ALTER TABLE swaps ADD COLUMN venue TEXT NOT NULL DEFAULT 'textile'");
+    if (!swapColumns.some((c) => c.name === "route")) this.db.exec("ALTER TABLE swaps ADD COLUMN route TEXT");
     this.db
       .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
       .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);
