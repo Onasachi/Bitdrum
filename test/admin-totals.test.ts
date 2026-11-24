@@ -10,7 +10,7 @@ import Database from "better-sqlite3";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { adminKeySetting } from "../src/admin.js";
 import { checkEnvNames, loadConfig } from "../src/config.js";
-import { Store, type NairaPayoutRow, type SwapRow } from "../src/db/index.js";
+import { Store, type NairaPayoutRow, type PaymentRow, type SwapRow } from "../src/db/index.js";
 import type { Hub } from "../src/hosted.js";
 import { serveHttp } from "../src/http.js";
 import { addUpWallets, nigerianDay, type WalletSource } from "../src/totals.js";
@@ -45,6 +45,7 @@ function payout(fields: Partial<NairaPayoutRow> = {}): NairaPayoutRow {
     asset_decimals: 18,
     total_units: null,
     gas_asset: null,
+    amount_usd: null,
     error: null,
     created_at: AT - HOUR,
     expires_at: AT,
@@ -90,9 +91,27 @@ const tempDir = () => {
 };
 afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
 
-function wallet(dir: string, name: string, rows: { payouts?: NairaPayoutRow[]; swaps?: SwapRow[] }, dates: Partial<WalletSource> = {}): WalletSource {
+interface Paid { usd: number | null; status: PaymentRow["status"]; at?: number }
+
+/** A payment as Bitdrum records it: the quote it came from, then the payment. */
+function addPayment(store: Store, p: Paid): void {
+  const at = p.at ?? AT - HOUR;
+  const quote = `q_${crypto.randomUUID()}`;
+  store.insertQuote({
+    id: quote, payee_id: null, destination: "lnbc1synthetic", dest_type: "bolt11", amount_sats: 1_000, amount_usd: p.usd,
+    currency: p.usd === null ? "sats" : "usd", fee_sats: 3, btc_usd_rate: p.usd === null ? null : 100_000, memo: null,
+    payout_chain: null, payout_asset: null, payout_provider: null, payout_estimated_out: null, payout_service_fee: null, payout_fee_asset: null,
+    created_at: at, expires_at: at + 300, status: "used",
+  });
+  const id = `p_${crypto.randomUUID()}`;
+  store.insertPayment({ id, quote_id: quote, status: p.status, created_at: at });
+  store.db.prepare("UPDATE payments SET sent_at = ? WHERE id = ?").run(at, id);
+}
+
+function wallet(dir: string, name: string, rows: { payments?: Paid[]; payouts?: NairaPayoutRow[]; swaps?: SwapRow[] }, dates: Partial<WalletSource> = {}): WalletSource {
   const file = path.join(dir, `${name}.db`);
   const store = new Store(file);
+  for (const p of rows.payments ?? []) addPayment(store, p);
   for (const r of rows.payouts ?? []) store.insertNairaPayout(r);
   for (const r of rows.swaps ?? []) store.insertSwap(r);
   store.close();
@@ -142,12 +161,42 @@ describe("adding up wallets", () => {
     expect(t.periods.day).toMatchObject({ payouts: 1, paidKobo: 2_878_120n, swaps: 0, walletsMovingMoney: 1 });
     expect(t.periods.week).toMatchObject({ payouts: 2, swaps: 1, swappedUsdt: USDT, walletsMovingMoney: 2 });
     expect(t.periods.month).toMatchObject({ payouts: 4, swaps: 1 });
-    expect(t.inProgress).toEqual({ payouts: 1, swaps: 1 });
+    expect(t.inProgress).toEqual({ payments: 0, payouts: 1, swaps: 1 });
     expect(t.routes.busha).toMatchObject({ payouts: 2, paidKobo: 477_239n, feesCngn: 10n * USDT, feesUsdt: 0n });
     expect(t.routes.paycrest).toMatchObject({ payouts: 2, paidKobo: 3_093_998n, feesUsdt: 56_945n * 10n ** 12n, feesCngn: 0n });
     expect(t.networks.get("bsc")).toMatchObject({ payouts: 3, swaps: 1, swappedUsdt: 10n * USDT });
     expect(t.networks.get("celo")).toMatchObject({ payouts: 1, paidKobo: 215_878n, swaps: 1, swappedUsdt: USDT });
     expect(t).toMatchObject({ unreadWallets: 0, skippedRecords: 0 });
+  });
+
+  it("adds up the dollars sent through Bitdrum: payments that arrived and payouts that reached the bank", async () => {
+    const dir = tempDir();
+    const t = await addUpWallets([wallet(dir, "a", {
+      payments: [
+        { usd: 12.34, status: "sent" },
+        { usd: null, status: "sent" },
+        { usd: 3.5, status: "sent", at: AT - 3 * DAY },
+        { usd: 99, status: "failed" },
+        { usd: 7, status: "pending" },
+        { usd: 5, status: "awaiting_confirmation" },
+      ],
+      payouts: [
+        payout({ target_kobo: "2878120", amount_usd: 20.09 }),
+        // Quoted before dollar values were recorded: Paycrest's is exact from the USDT it took.
+        payout({ chain: "celo", asset_decimals: 6, target_kobo: "215878", total_units: "1526948" }),
+        // ...and Busha's is converted at the rate of those days.
+        payout({ provider: "busha", asset: "cNGN", asset_decimals: 6, target_kobo: "377239", send_units: "3881840000", created_at: AT - 2 * DAY }),
+        payout({ status: "failed", amount_usd: 500 }),
+      ],
+      // A swap converts money inside the wallet, so it isn't money sent.
+      swaps: [swap({ sold_units: (50n * USDT).toString() })],
+    })], AT);
+    expect(t.periods.all).toMatchObject({ payments: 3, paymentCents: 1_584n, payouts: 3, payoutCents: 2_009n + 153n + 270n, walletsMovingMoney: 1 });
+    expect(t.periods.day).toMatchObject({ payments: 2, paymentCents: 1_234n, payouts: 2, payoutCents: 2_162n });
+    expect(t).toMatchObject({ unpricedPayments: 1, estimatedPayouts: 1, skippedRecords: 0 });
+    expect(t.inProgress).toMatchObject({ payments: 1, payouts: 0 });
+    const today = t.days.at(-1)!;
+    expect(today).toMatchObject({ payments: 2, paymentCents: 1_234n, payoutCents: 2_162n });
   });
 
   it("falls back to the approved minimum when the provider never reported what the bank got", async () => {
@@ -292,6 +341,7 @@ describe("the /admin page", () => {
     const at = Math.floor(Date.now() / 1000) - HOUR;
     store.insertNairaPayout(payout({ target_kobo: "2878120", bitdrum_fee: (49_997n * 10n ** 12n).toString(), bitdrum_fee_status: "paid", bitdrum_fee_tx: WALLET_TX, created_at: at }));
     store.insertSwap(swap({ sold_units: (10n * USDT).toString(), created_at: at, error: "<script>alert(1)</script>" }));
+    addPayment(store, { usd: 5, status: "sent", at });
     store.close();
   });
 
@@ -331,6 +381,9 @@ describe("the /admin page", () => {
     expect(html).toContain("₦28,781");
     expect(html).toContain("10.00 USDT");
     expect(html).toContain("0.05 USDT");
+    expect(html).toContain("Sent through Bitdrum");
+    // A $5 payment, plus a payout whose USDT amount was zero in this made-up record.
+    expect(html).toMatch(/<p class="value">\$5\.00<\/p>/);
   });
 
   it("asks for the key only from /admin/, so a browser won't send it to the rest of Bitdrum", async () => {

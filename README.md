@@ -244,7 +244,7 @@ Before `--move-wallet`, stop every process using that wallet. Migration makes a 
 
 With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to your domain. **Choose the final domain before anyone signs up**: passkeys are bound to it, and the same passkey on another domain opens a different, empty wallet. Memory is about 90 MB plus 5–10 MB per open wallet.
 
-**Private totals page.** Set `BITDRUM_ADMIN_KEY` and open `https://your.domain/admin/`. Your browser asks for a user name, which can be anything, and a password, which is the key. The page shows wallets, swaps, payouts and fees added up across everyone, by day, route and network. It lists no individual wallet, opens records read-only and needs no passkey.
+**Private totals page.** Set `BITDRUM_ADMIN_KEY` and open `https://your.domain/admin/`. Your browser asks for a user name, which can be anything, and a password, which is the key. The page shows the dollar value of everything sent through Bitdrum, plus wallets, swaps, payouts and fees, added up across everyone by day, route and network. It lists no individual wallet, opens records read-only and needs no passkey.
 
 ## Configuration
 

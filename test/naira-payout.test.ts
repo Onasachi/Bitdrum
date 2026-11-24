@@ -229,6 +229,8 @@ describe("a Naira payout", () => {
     expect(q.status).toBe("quoted");
     expect(q.you_send).toBe("10,000 cNGN");
     expect(q.bank_gets_at_least).toBe("₦9,700");
+    // Its dollar value when quoted, for the totals page.
+    expect(s.store.getNairaPayout(q.payout_id)!.amount_usd).toBeGreaterThan(0);
     expect(s.ramp.books()).toHaveLength(0);
     expect(s.chain.sent).toHaveLength(0);
 

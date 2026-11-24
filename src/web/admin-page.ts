@@ -1,4 +1,4 @@
-import { CHART_DAYS, PERIODS, type DayTotals, type PeriodTotals, type Totals } from "../totals.js";
+import { CHART_DAYS, OLD_BUSHA_NAIRA_PER_USD, PERIODS, type DayTotals, type PeriodTotals, type Totals } from "../totals.js";
 import { EVM_CHAINS } from "../wallet/evm-chains.js";
 
 /**
@@ -21,6 +21,7 @@ function fixed(units: bigint, decimals: number, places: number): string {
 }
 
 const naira = (kobo: bigint) => `₦${fixed(kobo, 2, 0)}`;
+const dollars = (cents: bigint) => `$${fixed(cents, 2, 2)}`;
 
 /** A token amount: two decimals from 1 up, and enough to show a small fee below that. */
 function token(value: bigint): string {
@@ -103,6 +104,14 @@ function columnChart(o: { title: string; caption: string; prefix: string; series
 </figure>`;
 }
 
+const sentDay = (d: DayTotals): ChartDay => ({
+  day: d.day,
+  values: [Number(d.paymentCents) / 100, Number(d.payoutCents) / 100],
+  shown: [dollars(d.paymentCents), dollars(d.payoutCents)],
+  total: dollars(d.paymentCents + d.payoutCents),
+  activity: `${plural(d.payments, "payment")}, ${plural(d.payouts, "payout")}`,
+});
+
 const payoutDay = (d: DayTotals): ChartDay => ({
   day: d.day,
   values: [Number(d.kobo.busha) / 100, Number(d.kobo.paycrest) / 100],
@@ -120,6 +129,8 @@ const swapDay = (d: DayTotals): ChartDay => ({
 });
 
 const PERIOD_ROWS: ReadonlyArray<readonly [string, (p: PeriodTotals) => string]> = [
+  ["Sent through Bitdrum", (p) => dollars(p.paymentCents + p.payoutCents)],
+  ["Payments", (p) => count(p.payments)],
   ["Paid to banks", (p) => naira(p.paidKobo)],
   ["Payouts", (p) => count(p.payouts)],
   ["USDT swapped", (p) => token(p.swappedUsdt)],
@@ -143,9 +154,9 @@ const kpi = (label: string, value: string, sub: string) =>
 const networkName = (id: string) => (id !== "other" && Object.hasOwn(EVM_CHAINS, id) ? EVM_CHAINS[id]!.name : "Other");
 
 const STYLE = `
-  :root { --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; }
-  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --s1:#3987e5; --s2:#d95926; --s3:#199e70; } }
-  .s1 { background:var(--s1); } .s2 { background:var(--s2); } .s3 { background:var(--s3); }
+  :root { --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --s7:#6250d6; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --s7:#9085e9; } }
+  .s1 { background:var(--s1); } .s2 { background:var(--s2); } .s3 { background:var(--s3); } .s4 { background:var(--s4); } .s7 { background:var(--s7); }
   .wrap { width:100%; max-width:1040px; margin:0 auto; padding:0 16px; }
   .top { border-bottom:1px solid var(--line); background:var(--surface); }
   .top .wrap { display:flex; align-items:center; justify-content:space-between; gap:16px; min-height:64px; }
@@ -155,7 +166,11 @@ const STYLE = `
   h1 { margin:0 0 8px; font-size:clamp(36px,7vw,52px); }
   .intro { color:var(--body); }
   .warn { margin:20px 0 0; padding:12px 16px; border:1px solid var(--danger); border-radius:var(--radius); background:var(--surface); color:var(--ink); }
-  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-top:24px; }
+  .hero { margin-top:24px; padding:22px 24px; }
+  .hero .label { color:var(--body); font-size:15px; font-weight:500; }
+  .hero .value { margin:4px 0 6px; color:var(--ink); font-size:clamp(48px,9vw,64px); font-weight:800; letter-spacing:-.03em; line-height:1.05; overflow-wrap:anywhere; }
+  .hero .sub { color:var(--muted); font-size:14px; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-top:12px; }
   .kpi { padding:18px 20px; }
   .kpi .label { color:var(--body); font-size:14px; font-weight:500; }
   .kpi .value { margin:6px 0 2px; color:var(--ink); font-size:clamp(26px,4vw,32px); font-weight:700; letter-spacing:-.02em; line-height:1.15; overflow-wrap:anywhere; }
@@ -208,6 +223,11 @@ const STYLE = `
   .split h3 { padding:16px 16px 8px; }
   .notes { margin:0; padding-left:20px; color:var(--body); font-size:15px; }
   .notes li + li { margin-top:6px; }
+  @media (max-width:520px) {
+    /* No room to follow the column: the readout sits above the plot, from the card's left edge. */
+    .col { position:static; }
+    .tip.l, .tip.c, .tip.r { right:auto; bottom:calc(100% + 6px); left:-52px; max-width:calc(100% + 52px); transform:none; }
+  }
   @media (max-width:640px) {
     .fit, .fit tbody { display:block; }
     .fit thead { display:none; }
@@ -232,13 +252,22 @@ export function renderTotals(t: Totals): string {
     : "";
   const feeValue = all.feesUsdt === 0n && all.feesCngn > 0n ? tokenFigure(all.feesCngn, "cNGN") : tokenFigure(all.feesUsdt, "USDT");
   const feeSub = all.feesUsdt > 0n && all.feesCngn > 0n ? `and ${token(all.feesCngn)} cNGN` : "collected so far";
-  const activeDays = t.days.filter((d) => d.payouts || d.swaps).reverse();
+  const sent = all.paymentCents + all.payoutCents;
+  const activeDays = t.days.filter((d) => d.payments || d.payouts || d.swaps).reverse();
   const daily = activeDays.length
     ? table(
-        ["Day", "Payouts", "Busha", "Paycrest", "Swaps", "USDT swapped"],
-        activeDays.map((d) => [longDay(d.day), count(d.payouts), naira(d.kobo.busha), naira(d.kobo.paycrest), count(d.swaps), token(d.swappedUsdt)]),
+        ["Day", "Sent", "Payments", "Payouts", "Busha", "Paycrest", "Swaps", "USDT swapped"],
+        activeDays.map((d) => [longDay(d.day), dollars(d.paymentCents + d.payoutCents), count(d.payments), count(d.payouts), naira(d.kobo.busha), naira(d.kobo.paycrest), count(d.swaps), token(d.swappedUsdt)]),
       )
-    : `<p class="empty">No swaps or payouts in the last ${CHART_DAYS} days.</p>`;
+    : `<p class="empty">No payments, swaps or payouts in the last ${CHART_DAYS} days.</p>`;
+  const estimates = [
+    t.unpricedPayments
+      ? `<li>${plural(t.unpricedPayments, "payment")} had no dollar price when made, so ${t.unpricedPayments === 1 ? "it's" : "they're"} counted but not in the dollar total.</li>`
+      : "",
+    t.estimatedPayouts
+      ? `<li>${plural(t.estimatedPayouts, "Busha payout")} from before 24 November 2026 had no recorded dollar value, so ${t.estimatedPayouts === 1 ? "it's" : "they're"} converted at ₦${count(Number(OLD_BUSHA_NAIRA_PER_USD))} per dollar.</li>`
+      : "",
+  ].join("");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -260,13 +289,14 @@ export function renderTotals(t: Totals): string {
   <h1>Totals</h1>
   <p class="intro">Every wallet added together. This page lists no individual wallet.</p>
   ${warning}
+  <article class="card hero"><p class="label">Sent through Bitdrum</p><p class="value">$${headline(sent, 2, fixed(sent, 2, 2))}</p><p class="sub">${plural(all.payments, "payment")} and ${plural(all.payouts, "payout")} to banks, in dollars when each was made</p></article>
   <div class="kpis">
     ${kpi("Paid to banks", `₦${headline(all.paidKobo, 2, fixed(all.paidKobo, 2, 0))}`, plural(all.payouts, "payout"))}
     ${kpi("Swapped", tokenFigure(all.swappedUsdt, "USDT"), plural(all.swaps, "swap"))}
     ${kpi("Bitdrum fees earned", feeValue, feeSub)}
     ${kpi("Wallets", count(t.wallets), `${count(t.periods.week.connectedWallets)} connected in 7 days`)}
   </div>
-  <p class="open">In progress now: <b>${plural(t.inProgress.payouts, "payout")}</b> and <b>${plural(t.inProgress.swaps, "swap")}</b></p>
+  <p class="open">In progress now: <b>${plural(t.inProgress.payments, "payment")}</b>, <b>${plural(t.inProgress.payouts, "payout")}</b> and <b>${plural(t.inProgress.swaps, "swap")}</b></p>
 
   <section aria-labelledby="by-period">
     <h2 id="by-period">By period</h2>
@@ -276,6 +306,7 @@ export function renderTotals(t: Totals): string {
   <section aria-labelledby="by-day">
     <h2 id="by-day">By day</h2>
     <div class="charts">
+      ${columnChart({ title: "Sent through Bitdrum", caption: `Dollars per day, last ${CHART_DAYS} days`, prefix: "$", series: [{ name: "Payments", cls: "s7" }, { name: "Payouts to banks", cls: "s4" }], days: t.days.map(sentDay) })}
       ${columnChart({ title: "Paid to banks", caption: `Naira per day, last ${CHART_DAYS} days`, prefix: "₦", series: [{ name: "Busha", cls: "s1" }, { name: "Paycrest", cls: "s2" }], days: t.days.map(payoutDay) })}
       ${columnChart({ title: "USDT swapped", caption: `USDT per day, last ${CHART_DAYS} days`, prefix: "", series: [{ name: "Swapped", cls: "s3" }], days: t.days.map(swapDay) })}
     </div>
@@ -302,7 +333,9 @@ export function renderTotals(t: Totals): string {
   <section aria-labelledby="reading">
     <h2 id="reading">How to read this</h2>
     <ul class="notes">
+      <li>Sent through Bitdrum adds up payments that reached their recipient and payouts that reached the bank, in dollars at the price Bitdrum quoted when each was made. Swaps convert money inside one wallet, so they aren't added.</li>
       <li>A payout counts once Bitdrum has seen that the bank was paid. Until then it's under "In progress".</li>
+      ${estimates}
       <li>Busha payouts start with a swap, so don't add swaps and payouts together.</li>
       <li>Fees count only once they've been collected. Days run on Nigerian time.</li>
     </ul>

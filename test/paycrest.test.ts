@@ -214,6 +214,8 @@ describe("quoting USDT to a bank", () => {
     const s = await setup();
     const q = (await s.svc.quoteUsdtNairaPayout(req(s))) as View;
     expect(q).toMatchObject({ status: "quoted", you_send: "10.04 USDT", converted: "10 USDT", paycrest_fee: "0.04 USDT", bank_gets_about: "₦14,370.5", bank_gets_at_least: "₦14,226.79", bank: "Guaranty Trust Bank", account_ending: "6789" });
+    // Its dollar value, fees included, for the totals page.
+    expect(s.store.getNairaPayout(q.payout_id)!.amount_usd).toBeCloseTo(10.04, 6);
     expect(s.api.created()).toHaveLength(0);
     expect(s.chain.sent).toHaveLength(0);
     expect(JSON.stringify(q)).not.toContain(HOLDER);

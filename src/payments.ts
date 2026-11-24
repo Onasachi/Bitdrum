@@ -969,6 +969,7 @@ export class PaymentService {
       asset_decimals: q.route?.decimals ?? 6,
       total_units: q.route ? q.route.totalUnits.toString() : null,
       gas_asset: q.route ? q.feeAsset : null,
+      amount_usd: Number.isFinite(q.amountUsd) ? q.amountUsd : null,
       error: null,
       created_at: at,
       expires_at: at + NAIRA_QUOTE_SECS,

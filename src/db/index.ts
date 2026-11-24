@@ -113,6 +113,8 @@ export interface NairaPayoutRow {
   total_units: string | null;
   /** What pays the gas. Null: the chain's own coin. */
   gas_asset: string | null;
+  /** Its dollar value when quoted, fees included. Null on payouts quoted before 24 November 2026. */
+  amount_usd: number | null;
   error: string | null;
   created_at: number;
   expires_at: number;
@@ -294,6 +296,7 @@ CREATE TABLE IF NOT EXISTS naira_payouts (
   asset_decimals INTEGER NOT NULL DEFAULT 6,
   total_units  TEXT,
   gas_asset    TEXT,
+  amount_usd   REAL,
   error        TEXT,
   created_at   INTEGER NOT NULL,
   expires_at   INTEGER NOT NULL,
@@ -327,6 +330,7 @@ export class Store {
       ["asset_decimals", "INTEGER NOT NULL DEFAULT 6"],
       ["total_units", "TEXT"],
       ["gas_asset", "TEXT"],
+      ["amount_usd", "REAL"],
     ] as const) {
       if (!nairaColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE naira_payouts ADD COLUMN ${name} ${type}`);
     }
