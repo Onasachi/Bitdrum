@@ -380,6 +380,11 @@ export class Store {
     const swapColumns = this.db.prepare("PRAGMA table_info(swaps)").all() as Array<{ name: string }>;
     if (!swapColumns.some((c) => c.name === "venue")) this.db.exec("ALTER TABLE swaps ADD COLUMN venue TEXT NOT NULL DEFAULT 'textile'");
     if (!swapColumns.some((c) => c.name === "route")) this.db.exec("ALTER TABLE swaps ADD COLUMN route TEXT");
+    // Until 2026-11-25 the Paycrest tools' answers, and the bank named to compare_naira_routes, reached the audit log. Scrub what's left of them.
+    this.db.exec(`UPDATE audit_log SET result = '(withheld)'
+      WHERE ok = 1 AND result <> '(withheld)' AND tool IN ('find_usdt_naira_bank', 'compare_naira_routes', 'quote_usdt_naira_payout')`);
+    this.db.exec(`UPDATE audit_log SET args_json = json_set(args_json, '$.bank', '***')
+      WHERE args_json LIKE '%"bank"%' AND json_valid(args_json) AND json_type(args_json, '$.bank') = 'text' AND json_extract(args_json, '$.bank') <> '***'`);
     this.db
       .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
       .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);

@@ -976,6 +976,55 @@ describe("Paycrest's settings", () => {
       await rt.close();
     });
   }
+
+  it("keeps bank details out of the audit log", async () => {
+    const config = { ...loadConfig({ BITDRUM_HOME: tempDir(), BITDRUM_WALLET: "fake", BITDRUM_DESKTOP_NOTIFY: "0" }), textile: { apiKey: "tx_test" }, nairaPayouts: true, paycrest: { apiKey: API_KEY, wallets: "all" as const } };
+    const rt = await createRuntime(config);
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1" });
+    await Promise.all([createServer(rt).connect(a), client.connect(b)]);
+    const named = { bank: "Guaranty Trust Bank", account_ending: "6789" };
+    rt.service.findUsdtNairaBank = (async () => ({ banks: [{ code: "GTBINGLA", name: "Guaranty Trust Bank" }] })) as never;
+    rt.service.quoteUsdtNairaPayout = (async () => ({ payout_id: "po_x", ...named })) as never;
+    rt.service.compareNairaRoutes = (async () => {
+      throw new UserError(`Paycrest refused account ${ACCOUNT} at GTBank.`);
+    }) as never;
+    // No tool on the list: an answer that names a bank is withheld whichever tool gives it.
+    rt.service.nairaPayoutStatus = (async () => ({ status: "settled", ...named })) as never;
+
+    await client.callTool({ name: "find_usdt_naira_bank", arguments: { search: "guaranty" } });
+    const shown = await client.callTool({ name: "quote_usdt_naira_payout", arguments: { amount_usdt: 10, chain: "celo", bank_code: "GTBINGLA", account_number: ACCOUNT } });
+    expect(JSON.stringify(shown.content)).toContain("Guaranty Trust Bank"); // the agent still gets its answer
+    await client.callTool({ name: "compare_naira_routes", arguments: { amount_usdt: 10, chain: "celo", bank: "GTBank", account_number: ACCOUNT } });
+    await client.callTool({ name: "naira_payout_status", arguments: { payout_id: "po_x" } });
+
+    const rows = rt.store.recentAudit(10);
+    expect(rows.map((r) => r.tool)).toEqual(["naira_payout_status", "compare_naira_routes", "quote_usdt_naira_payout", "find_usdt_naira_bank"]);
+    const log = JSON.stringify(rows.map(({ created_at: _, ...r }) => r));
+    for (const secret of [ACCOUNT, "6789", "GTBank", "GTBINGLA", "Guaranty", "guaranty"]) expect(log).not.toContain(secret);
+    expect(rows[1]!.result).toBe("Paycrest refused account *** at ***."); // the error is kept, without the details
+    await client.close();
+    await rt.close();
+  });
+
+  it("scrubs the bank details older audit rows kept", () => {
+    const file = path.join(tempDir(), "audit.db");
+    const old = new Store(file);
+    old.audit("find_usdt_naira_bank", { search: "***" }, true, JSON.stringify({ banks: [{ code: "GTBINGLA", name: "Guaranty Trust Bank" }] }));
+    old.audit("compare_naira_routes", { bank: "GTBank", account_number: "***" }, true, JSON.stringify({ account_ending: "6789", options: [{ bank: "Guaranty Trust Bank" }] }));
+    old.audit("quote_usdt_naira_payout", { bank_code: "***", account_number: "***" }, true, JSON.stringify({ bank: "Guaranty Trust Bank", account_ending: "6789" }));
+    old.audit("get_balance", {}, true, JSON.stringify({ sats: 5000 }));
+    old.close();
+
+    const store = new Store(file);
+    const rows = store.recentAudit(10);
+    expect(rows.map((r) => r.tool)).toEqual(["get_balance", "quote_usdt_naira_payout", "compare_naira_routes", "find_usdt_naira_bank"]);
+    const log = JSON.stringify(rows.map(({ created_at: _, ...r }) => r));
+    for (const secret of ["6789", "GTBank", "GTBINGLA", "Guaranty"]) expect(log).not.toContain(secret);
+    expect(JSON.parse(rows[2]!.args_json)).toEqual({ bank: "***", account_number: "***" });
+    expect(rows[0]!.result).toBe(JSON.stringify({ sats: 5000 })); // other answers are untouched
+    store.close();
+  });
 });
 
 describe("checking open Paycrest payouts every minute", () => {

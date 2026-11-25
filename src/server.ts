@@ -7,9 +7,22 @@ import type { ElicitResult, RequestContext } from "./payments.js";
 import { log, type Runtime } from "./runtime.js";
 import { SWAP_NOTES, SWAP_SYMBOLS, swapCatalog } from "./wallet/swap-pairs.js";
 
-const REDACT = new Set(["confirmation_code", "code", "account_number", "bank_code", "search"]);
+const REDACT = new Set(["confirmation_code", "code", "account_number", "bank_code", "bank", "search"]);
 /** Their answers name a person's bank, which Bitdrum doesn't keep, so the audit log records only that they ran. */
-const WITHHOLD_RESULT = new Set(["find_naira_bank", "quote_naira_payout"]);
+const WITHHOLD_RESULT = new Set(["find_naira_bank", "quote_naira_payout", "find_usdt_naira_bank", "compare_naira_routes", "quote_usdt_naira_payout"]);
+/** Answer fields that name a bank or an account. An answer carrying any of them is withheld too, whichever tool gave it. */
+const BANK_KEYS = new Set(["bank", "banks", "bank_name", "bank_code", "account_ending", "account_name", "account_number"]);
+const namesABank = (v: unknown, depth = 0): boolean =>
+  depth < 8 &&
+  typeof v === "object" &&
+  v !== null &&
+  (Array.isArray(v) ? v.some((x) => namesABank(x, depth + 1)) : Object.entries(v).some(([k, x]) => BANK_KEYS.has(k) || namesABank(x, depth + 1)));
+/** A redacted argument stays out of whatever is kept, should an answer, an error or the server log quote it back. */
+const maskArgs = (text: string, args: object) =>
+  Object.entries(args).reduce(
+    (t, [k, v]) => (REDACT.has(k) && typeof v === "string" && v.length >= 3 ? t.replace(new RegExp(v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "***") : t),
+    text,
+  );
 /** Passkey page tokens (`?t=`) stay out of the audit log. */
 const redactTokens = (text: string) => text.replace(/([?&]t=)[\w-]+/g, "$1<redacted>");
 
@@ -93,13 +106,14 @@ export function createServer(rt: Runtime): McpServer {
             try {
               const result = await handler(args);
               const text = JSON.stringify(result, null, 2);
-              rt.store.audit(name, safeArgs, true, WITHHOLD_RESULT.has(name) ? "(withheld)" : redactTokens(text));
+              const withheld = WITHHOLD_RESULT.has(name) || namesABank(result);
+              rt.store.audit(name, safeArgs, true, withheld ? "(withheld)" : maskArgs(redactTokens(text), args ?? {}));
               return { content: [{ type: "text", text }] };
             } catch (err) {
               // File paths say nothing useful to the agent and something to an attacker (audit M14).
               const message = err instanceof UserError ? err.message : `Internal error: ${errorMessage(err).replace(/(?:\/[\w.@-]+){2,}/g, "<path>")}`;
-              if (!(err instanceof UserError)) log(`${name} failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
-              rt.store.audit(name, safeArgs, false, redactTokens(message));
+              if (!(err instanceof UserError)) log(maskArgs(`${name} failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`, args ?? {}));
+              rt.store.audit(name, safeArgs, false, maskArgs(redactTokens(message), args ?? {}));
               return { content: [{ type: "text", text: message }], isError: true };
             }
           });
