@@ -3,19 +3,20 @@ import os from "node:os";
 import path from "node:path";
 import { generateMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
-import { Wallet, getAddress } from "ethers";
+import { HDNodeWallet, Transaction, Wallet, getAddress } from "ethers";
 import { afterEach, describe, expect, it } from "vitest";
 import { ApprovalCodes } from "../src/approvals.js";
-import { CashbackProgram, NotSent, scanTokens, type CashbackPayer, type ChainReader, type PayStatus, type TransferLog } from "../src/cashback.js";
-import { loadConfig, type CashbackConfig } from "../src/config.js";
+import { CashbackProgram, NotSent, cashbackSetting, scanTokens, type CashbackPayer, type ChainReader, type PayStatus, type TransferLog } from "../src/cashback.js";
+import type { CashbackConfig } from "../src/config.js";
 import { Store } from "../src/db/index.js";
 import { UserError } from "../src/errors.js";
 import { PaymentService } from "../src/payments.js";
-import { RpcError } from "../src/wallet/evm.js";
+import { CIP64_TYPE, parseCip64 } from "../src/wallet/celo-tx.js";
+import { EvmUsdt, RpcError, keySigner } from "../src/wallet/evm.js";
 import { FakeWallet } from "../src/wallet/fake.js";
 import type { FundingMethod, FundingRequest, IncomingPayment, WalletProvider } from "../src/wallet/types.js";
 
-const RULES: CashbackConfig = { seed: "unused", usd: 0.01, minDepositUsd: 1, dailyUsd: 5, everySecs: 86_400 };
+const RULES: CashbackConfig = { key: { type: "privateKey", privateKey: `0x${"11".repeat(32)}` }, address: "unused", usd: 0.01, minDepositUsd: 1, dailyUsd: 5, everySecs: 86_400 };
 const START = 1_800_000_000;
 const ME = Wallet.createRandom().address;
 const EXCHANGE = Wallet.createRandom().address;
@@ -432,28 +433,68 @@ describe("Bitcoin deposits from the Breez wallet", () => {
 });
 
 describe("cashback settings", () => {
-  const home = () => fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-cashback-config-"));
+  const read = (env: Record<string, string>, network: "mainnet" | "regtest" = "mainnet", chains = ["celo", "bsc"]) => {
+    const warnings: string[] = [];
+    return { setting: cashbackSetting(env, network, chains, (m) => warnings.push(m)), warnings };
+  };
 
-  it("is off without a recovery phrase, and has the chosen defaults with one", () => {
-    expect(loadConfig({ BITDRUM_HOME: home(), BITDRUM_NETWORK: "mainnet", BITDRUM_EVM_CHAINS: "celo" }).cashback).toBeUndefined();
-    const seed = generateMnemonic(wordlist);
-    const c = loadConfig({ BITDRUM_HOME: home(), BITDRUM_NETWORK: "mainnet", BITDRUM_EVM_CHAINS: "celo,bsc", BITDRUM_CASHBACK_SEED: `  ${seed.toUpperCase()} ` }).cashback;
-    expect(c).toEqual({ seed, usd: 0.01, minDepositUsd: 1, dailyUsd: 5, everySecs: 86_400 });
+  it("is off, without a word, when no key is set", () => {
+    expect(read({})).toEqual({ setting: undefined, warnings: [] });
   });
 
-  it("refuses a bad phrase without repeating it, and needs mainnet and Celo", () => {
-    const bad = Array(12).fill("abandon").join(" ");
-    let message = "";
-    try {
-      loadConfig({ BITDRUM_HOME: home(), BITDRUM_NETWORK: "mainnet", BITDRUM_EVM_CHAINS: "celo", BITDRUM_CASHBACK_SEED: bad });
-    } catch (err) {
-      message = (err as Error).message;
-    }
-    expect(message).toBe("BITDRUM_CASHBACK_SEED isn't a valid 12 to 24 word recovery phrase.");
+  it("takes a private key, with or without 0x, and checks the address it should open", () => {
+    const wallet = Wallet.createRandom();
+    const key = wallet.privateKey;
+    expect(read({ BITDRUM_CASHBACK_KEY: key.slice(2).toUpperCase() }).setting).toEqual({
+      key: { type: "privateKey", privateKey: key.toLowerCase() }, address: wallet.address, usd: 0.01, minDepositUsd: 1, dailyUsd: 5, everySecs: 86_400,
+    });
+    expect(read({ BITDRUM_CASHBACK_KEY: ` ${key} `, BITDRUM_CASHBACK_ADDRESS: wallet.address.toLowerCase() }).setting?.address).toBe(wallet.address);
+
+    const other = Wallet.createRandom().address;
+    const wrong = read({ BITDRUM_CASHBACK_KEY: key, BITDRUM_CASHBACK_ADDRESS: other });
+    expect(wrong.setting).toBeUndefined();
+    expect(wrong.warnings).toEqual([`Cashback is off: the cashback key opens ${wallet.address}, not ${other} (BITDRUM_CASHBACK_ADDRESS).`]);
+    expect(wrong.warnings.join(" ")).not.toContain(key.slice(2));
+  });
+
+  it("takes a recovery phrase's first account instead", () => {
     const seed = generateMnemonic(wordlist);
-    expect(() => loadConfig({ BITDRUM_HOME: home(), BITDRUM_EVM_CHAINS: "celo", BITDRUM_CASHBACK_SEED: seed })).toThrow(/mainnet only/);
-    expect(() => loadConfig({ BITDRUM_HOME: home(), BITDRUM_NETWORK: "mainnet", BITDRUM_EVM_CHAINS: "bsc", BITDRUM_CASHBACK_SEED: seed })).toThrow(/add celo/);
-    expect(() => loadConfig({ BITDRUM_HOME: home(), BITDRUM_NETWORK: "mainnet", BITDRUM_EVM_CHAINS: "celo", BITDRUM_CASHBACK_SEED: seed, BITDRUM_CASHBACK_USD: "5" })).toThrow(/BITDRUM_CASHBACK_USD must be a number from 0.01 to 1/);
+    const got = read({ BITDRUM_CASHBACK_SEED: `  ${seed.toUpperCase()} `, BITDRUM_CASHBACK_DAILY_USD: "2" }).setting;
+    expect(got).toEqual({ key: { type: "mnemonic", mnemonic: seed }, address: HDNodeWallet.fromPhrase(seed).address, usd: 0.01, minDepositUsd: 1, dailyUsd: 2, everySecs: 86_400 });
+  });
+
+  it("stays off with a warning for anything set wrong, and never repeats a key", () => {
+    const seed = generateMnemonic(wordlist);
+    const key = Wallet.createRandom().privateKey;
+    const cases: Array<[Record<string, string>, string, ("mainnet" | "regtest")?, string[]?]> = [
+      [{ BITDRUM_CASHBACK_KEY: key.slice(0, 40) }, "BITDRUM_CASHBACK_KEY isn't a private key: it should be 64 hexadecimal characters, with or without 0x."],
+      [{ BITDRUM_CASHBACK_KEY: `0x${"0".repeat(64)}` }, "BITDRUM_CASHBACK_KEY isn't a valid private key."],
+      [{ BITDRUM_CASHBACK_SEED: Array(12).fill("abandon").join(" ") }, "BITDRUM_CASHBACK_SEED isn't a valid 12 to 24 word recovery phrase."],
+      [{ BITDRUM_CASHBACK_KEY: key, BITDRUM_CASHBACK_SEED: seed }, "set BITDRUM_CASHBACK_KEY or BITDRUM_CASHBACK_SEED, not both."],
+      [{ BITDRUM_CASHBACK_KEY: key }, "it pays real USDT, so it runs on mainnet only.", "regtest"],
+      [{ BITDRUM_CASHBACK_KEY: key }, "it's paid in USDT on Celo: add celo to BITDRUM_EVM_CHAINS.", "mainnet", ["bsc"]],
+      [{ BITDRUM_CASHBACK_KEY: key, BITDRUM_CASHBACK_ADDRESS: "0x123" }, "BITDRUM_CASHBACK_ADDRESS isn't an EVM address."],
+      [{ BITDRUM_CASHBACK_KEY: key, BITDRUM_CASHBACK_USD: "5" }, "BITDRUM_CASHBACK_USD must be a number from 0.01 to 1."],
+    ];
+    for (const [env, why, network, chains] of cases) {
+      const got = read(env, network, chains);
+      expect(got.setting).toBeUndefined();
+      expect(got.warnings).toEqual([`Cashback is off: ${why}`]);
+      for (const secret of [key, key.slice(2), seed]) expect(got.warnings[0]).not.toContain(secret);
+    }
+  });
+
+  it("signs Celo transactions with a private key, from the address the setting checked", async () => {
+    const wallet = Wallet.createRandom();
+    const signer = keySigner(wallet.privateKey);
+    expect(signer.address).toBe(wallet.address);
+    const base = { chainId: 42220, nonce: 7, to: EXCHANGE, value: 0n, data: "0x1234", gasLimit: 90_000n, maxFeePerGas: 30n * 10n ** 9n, maxPriorityFeePerGas: 10n ** 9n };
+    const cip64 = parseCip64(await signer.signTransaction({ ...base, type: CIP64_TYPE, feeCurrency: "0x0E2A3e05bc9A16F5292A6170456A710cb89C6f72" }));
+    expect(cip64).toMatchObject({ from: wallet.address, to: EXCHANGE, nonce: 7, data: "0x1234" });
+    expect(Transaction.from(await signer.signTransaction({ ...base, type: 2 })).from).toBe(wallet.address);
+    const evm = await EvmUsdt.connect({ signer, chains: ["celo"], dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-cashback-key-")) });
+    expect(evm.address).toBe(wallet.address);
+    evm.close();
   });
 
   it("lists every token it looks for on Celo and BNB Smart Chain, with Celo's bridged USDT", () => {

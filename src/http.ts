@@ -119,8 +119,13 @@ function landingPage(origin: string, swaps: boolean): { html: string; hashes: st
 const logPath = (url: string | undefined) => (url ?? "").split("?")[0]!.replace(/^\/mcp\/[^/]+/, "/mcp/<token>");
 
 export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{ server: http.Server; hub: Hub }> {
-  // Cashback pays from Bitdrum's own wallet, so a bad setting stops the server rather than paying wrongly.
-  const cashback = config.cashback ? await (await import("./cashback.js")).CashbackProgram.open(config, log) : undefined;
+  // Cashback that can't start stays off: it never pays from a wallet it can't check, and never takes the server down.
+  const cashback = config.cashback
+    ? await (await import("./cashback.js")).CashbackProgram.open(config, log).catch((err) => {
+        log(`Cashback is off: ${errorMessage(err)}`);
+        return undefined;
+      })
+    : undefined;
   const hub = new Hub(config, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs, ...(cashback ? { cashback } : {}) });
   const sessions = new Map<string, McpSession>();
   // Reserve before opening a runtime or connecting a transport. Opening and

@@ -2,12 +2,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
-import { getAddress } from "ethers";
-import type { AppConfig, CashbackConfig } from "./config.js";
+import { validateMnemonic } from "@scure/bip39";
+import { wordlist } from "@scure/bip39/wordlists/english.js";
+import { HDNodeWallet, computeAddress, getAddress } from "ethers";
+import type { AppConfig, CashbackConfig, Network } from "./config.js";
 import { errorMessage } from "./errors.js";
 import { fmtSats, fmtUsd } from "./units.js";
 import { EVM_CHAINS } from "./wallet/evm-chains.js";
-import { EvmUsdt, RpcError, unitsToNumber } from "./wallet/evm.js";
+import { EvmUsdt, RpcError, keySigner, unitsToNumber } from "./wallet/evm.js";
 import { marketPrices } from "./wallet/market.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import type { IncomingPayment, WalletProvider } from "./wallet/types.js";
@@ -48,6 +50,74 @@ const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523
 const DOLLARS = new Set(["USDT", "USDC", "USAT"]);
 /** Refunds from these aren't deposits. Paycrest's Gateway on BNB Smart Chain, per its docs (read 2026-11-23). */
 const NOT_DEPOSITS: Readonly<Record<string, readonly string[]>> = { bsc: ["0x1FA0EE7F9410F6fa49B7AD5Da72Cf01647090028"] };
+
+/**
+ * Cashback from the server's settings, or undefined (with a warning when
+ * something was set wrong). On when BITDRUM_CASHBACK_KEY holds the cashback
+ * wallet's private key, or BITDRUM_CASHBACK_SEED its recovery phrase. With
+ * BITDRUM_CASHBACK_ADDRESS, that key must open exactly that address. A bad
+ * setting leaves cashback off and the server running, and no key is ever
+ * repeated in a message. The defaults are the user's choice of 2026-11-25:
+ * 1 cent per deposit of $1 or more, once a day per wallet, $5 a day in all.
+ */
+export function cashbackSetting(env: NodeJS.ProcessEnv, network: Network, chains: readonly string[], warn: (msg: string) => void): CashbackConfig | undefined {
+  const rawKey = env.BITDRUM_CASHBACK_KEY?.trim();
+  const phrase = env.BITDRUM_CASHBACK_SEED?.trim();
+  if (!rawKey && !phrase) return undefined;
+  const off = (why: string): undefined => {
+    warn(`Cashback is off: ${why}`);
+    return undefined;
+  };
+  if (rawKey && phrase) return off("set BITDRUM_CASHBACK_KEY or BITDRUM_CASHBACK_SEED, not both.");
+  if (network !== "mainnet") return off("it pays real USDT, so it runs on mainnet only.");
+  if (!chains.includes("celo")) return off("it's paid in USDT on Celo: add celo to BITDRUM_EVM_CHAINS.");
+
+  let key: CashbackConfig["key"];
+  let address: string;
+  if (rawKey) {
+    const hex = rawKey.replace(/^0x/i, "");
+    if (!/^[0-9a-fA-F]{64}$/.test(hex)) return off("BITDRUM_CASHBACK_KEY isn't a private key: it should be 64 hexadecimal characters, with or without 0x.");
+    key = { type: "privateKey", privateKey: `0x${hex.toLowerCase()}` };
+    try {
+      address = computeAddress(key.privateKey);
+    } catch {
+      return off("BITDRUM_CASHBACK_KEY isn't a valid private key.");
+    }
+  } else {
+    const words = phrase!.toLowerCase().split(/\s+/);
+    if (![12, 15, 18, 21, 24].includes(words.length) || !validateMnemonic(words.join(" "), wordlist)) {
+      return off("BITDRUM_CASHBACK_SEED isn't a valid 12 to 24 word recovery phrase.");
+    }
+    key = { type: "mnemonic", mnemonic: words.join(" ") };
+    // The first account, m/44'/60'/0'/0/0, as the server's WDK signer derives it.
+    address = HDNodeWallet.fromPhrase(key.mnemonic).address;
+  }
+  const expected = env.BITDRUM_CASHBACK_ADDRESS?.trim();
+  if (expected) {
+    let want: string;
+    try {
+      want = getAddress(expected.toLowerCase());
+    } catch {
+      return off("BITDRUM_CASHBACK_ADDRESS isn't an EVM address.");
+    }
+    if (want !== address) return off(`the cashback key opens ${address}, not ${want} (BITDRUM_CASHBACK_ADDRESS).`);
+  }
+  const amount = (name: string, fallback: number, min: number, max: number): number | undefined => {
+    const raw = env[name]?.trim();
+    if (!raw) return fallback;
+    const v = Number(raw);
+    return Number.isFinite(v) && v >= min && v <= max ? v : undefined;
+  };
+  const usd = amount("BITDRUM_CASHBACK_USD", 0.01, 0.01, 1);
+  const minDepositUsd = amount("BITDRUM_CASHBACK_MIN_DEPOSIT_USD", 1, 0.01, 100_000);
+  const dailyUsd = amount("BITDRUM_CASHBACK_DAILY_USD", 5, 0.01, 10_000);
+  const hours = amount("BITDRUM_CASHBACK_EVERY_HOURS", 24, 1, 720);
+  if (usd === undefined) return off("BITDRUM_CASHBACK_USD must be a number from 0.01 to 1.");
+  if (minDepositUsd === undefined) return off("BITDRUM_CASHBACK_MIN_DEPOSIT_USD must be a number from 0.01 to 100000.");
+  if (dailyUsd === undefined) return off("BITDRUM_CASHBACK_DAILY_USD must be a number from 0.01 to 10000.");
+  if (hours === undefined) return off("BITDRUM_CASHBACK_EVERY_HOURS must be a number from 1 to 720.");
+  return { key, address, usd, minDepositUsd, dailyUsd, everySecs: Math.round(hours * 3600) };
+}
 
 /** Where and how a chain's transfers are searched. */
 export interface ScanChain {
@@ -327,7 +397,17 @@ export class CashbackProgram {
     const rules = config.cashback;
     if (!rules) throw new Error("Cashback isn't configured.");
     const dataDir = path.join(config.dataDir, "cashback");
-    const evm = await EvmUsdt.connect({ seed: { type: "mnemonic", mnemonic: rules.seed }, chains: ["celo"], rpc: config.evmUsdt?.rpc, dataDir, log });
+    const evm = await EvmUsdt.connect({
+      ...(rules.key.type === "privateKey" ? { signer: keySigner(rules.key.privateKey) } : { seed: { type: "mnemonic" as const, mnemonic: rules.key.mnemonic } }),
+      chains: ["celo"],
+      rpc: config.evmUsdt?.rpc,
+      dataDir,
+      log,
+    });
+    if (evm.address !== rules.address) {
+      evm.close();
+      throw new Error(`the cashback key opened ${evm.address}, not the expected ${rules.address}`);
+    }
     const chains = Object.fromEntries((config.evmUsdt?.chains ?? []).filter((id) => SCAN_CHAINS[id]).map((id) => [id, { scan: SCAN_CHAINS[id]!, reader: rpcReader(SCAN_CHAINS[id]!.rpc) }]));
     const program = new CashbackProgram({ rules, dataDir, payer: evmPayer(evm), chains, price: marketUsd, log });
     log(`Cashback on: ${rules.usd} USDT on Celo per deposit of $${rules.minDepositUsd} or more, paid from ${evm.address}`);

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { mnemonicToSeedSync } from "@scure/bip39";
-import { Interface, Transaction, formatUnits, getAddress, hexlify, parseUnits, randomBytes } from "ethers";
+import { Interface, Transaction, Wallet, formatUnits, getAddress, getBytes, hexlify, parseUnits, randomBytes, type TransactionRequest } from "ethers";
 import { UserError, errorMessage } from "../errors.js";
 import { CIP64_TYPE, cip64Unsigned, parseCip64, signCip64, type Cip64Tx } from "./celo-tx.js";
 import { EVM_CHAINS, OP_GAS_PRICE_ORACLE, withVariants, type EvmChain } from "./evm-chains.js";
@@ -344,6 +344,22 @@ export async function wdkSigner(seed: WalletSeed): Promise<EvmSigner> {
   };
 }
 
+/**
+ * Signs with a raw private key, for a wallet set up by its key rather than
+ * a recovery phrase (Bitdrum's cashback wallet). Celo's fee-currency
+ * transactions are signed the same way as the WDK signer signs them.
+ */
+export function keySigner(privateKey: string): EvmSigner {
+  const wallet = new Wallet(privateKey);
+  const key = getBytes(privateKey);
+  return {
+    address: wallet.address,
+    signTransaction: (tx) => (tx.type === CIP64_TYPE ? signCip64(tx, key) : wallet.signTransaction(tx as TransactionRequest)),
+    signTypedData: (data) => wallet.signTypedData(data.domain, data.types, data.message),
+    dispose: () => key.fill(0),
+  };
+}
+
 /** How a fee approved in `asset` gets paid on this chain. */
 export function feeChoice(c: EvmChain, asset: string): FeeChoice {
   if (asset === c.gas) return "native";
@@ -404,15 +420,16 @@ export class EvmUsdt {
     this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
   }
 
-  /** Derives the EVM account from the wallet seed with WDK; touches no network. */
-  static async connect(o: { seed: WalletSeed; chains: readonly string[]; rpc?: Record<string, string>; dataDir: string; log?: (m: string) => void; tokens?: EvmUsdtOptions["tokens"] }): Promise<EvmUsdt> {
+  /** Derives the EVM account from the wallet seed with WDK, or takes a ready signer; touches no network. */
+  static async connect(o: { seed?: WalletSeed; signer?: EvmSigner; chains: readonly string[]; rpc?: Record<string, string>; dataDir: string; log?: (m: string) => void; tokens?: EvmUsdtOptions["tokens"] }): Promise<EvmUsdt> {
     const chains = withVariants(o.chains).map((id) => {
       const c = EVM_CHAINS[id];
       if (!c) throw new Error(`Unknown EVM chain "${id}".`);
       const url = o.rpc?.[c.variantOf ?? id];
       return url ? { ...c, rpc: url } : c;
     });
-    const signer = await wdkSigner(o.seed);
+    if (!o.signer && !o.seed) throw new Error("An EVM wallet needs its seed or a signer.");
+    const signer = o.signer ?? (await wdkSigner(o.seed!));
     const clients = new Map<string, EvmRpc>();
     const rpc = (c: EvmChain) => {
       if (!clients.has(c.rpc)) clients.set(c.rpc, jsonRpc(c.rpc));
