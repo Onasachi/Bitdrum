@@ -207,10 +207,11 @@ describe("paying from the Tron USDT balance", () => {
     g.state.traces.set("trace-0", { state: "SUCCEED", txnHash: "ef".repeat(32), txnAmount: "20000000" });
     await service.reconcile(wallet, pending.payment_id);
     const status = await service.status(pending.payment_id);
-    expect(status).toMatchObject({ status: "sent", payout: { status: "completed", delivered: 20, chain_tx: "ef".repeat(32) } });
+    expect(status).toMatchObject({ status: "sent", balance: "tron", amount: "20 USDT", tx_hash: "ef".repeat(32) });
     const receipt = service.receipt(pending.payment_id);
-    expect(receipt.text).toContain("20 USDT from the Tron USDT balance");
-    expect(receipt.text).not.toContain("Bitdrum's 0.5% fee");
+    expect(receipt.text).toContain("Bitdrum Tron receipt");
+    expect(receipt.text).toContain("Amount     : 20 USDT, from the Tron USDT balance");
+    expect(receipt.text).not.toMatch(/sats|Bitdrum's 0.5% fee/);
   });
 
   it("needs a dollar amount and a Tron address", async () => {
@@ -236,7 +237,7 @@ describe("paying from the Tron USDT balance", () => {
       await service.confirm(pending.payment_id, channel.last!);
       g.state.traces.set("trace-0", { state: "SUCCEED", txnHash: "12".repeat(32), txnAmount: "2000000" });
       await vi.advanceTimersByTimeAsync(10_500);
-      expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", payout: { chain_tx: "12".repeat(32) } });
+      expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", tx_hash: "12".repeat(32) });
     } finally {
       vi.useRealTimers();
       await wallet.close();

@@ -66,6 +66,8 @@ export interface PayoutUpdate {
   txHash?: string;
   /** Amount delivered, in the destination asset's units. */
   delivered?: number;
+  /** Network fee actually paid by a payment from an own USDT balance, in 18-decimal units of its fee asset. */
+  feePaid?: string;
 }
 
 export interface ParsedDestination {

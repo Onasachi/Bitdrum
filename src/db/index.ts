@@ -70,6 +70,8 @@ export interface PaymentRow {
   payout_status: PayoutStatus | null;
   payout_tx_hash: string | null;
   payout_delivered: number | null;
+  /** Network fee a payment from an own USDT balance actually paid, in 18-decimal units of its quote's fee asset. */
+  payout_fee_paid: string | null;
   /** Lightning payment hash, saved before sending so a lost outcome can be found. */
   payment_hash: string | null;
   created_at: number;
@@ -227,6 +229,7 @@ CREATE TABLE IF NOT EXISTS payments (
   payout_status     TEXT,
   payout_tx_hash    TEXT,
   payout_delivered  REAL,
+  payout_fee_paid   TEXT,
   payment_hash      TEXT,
   created_at        INTEGER NOT NULL,
   sent_at           INTEGER
@@ -344,6 +347,7 @@ export class Store {
     if (!payeeColumns.some((c) => c.name === "approved_at")) this.db.exec("ALTER TABLE payees ADD COLUMN approved_at INTEGER");
     const paymentColumns = this.db.prepare("PRAGMA table_info(payments)").all() as Array<{ name: string }>;
     if (!paymentColumns.some((c) => c.name === "payment_hash")) this.db.exec("ALTER TABLE payments ADD COLUMN payment_hash TEXT");
+    if (!paymentColumns.some((c) => c.name === "payout_fee_paid")) this.db.exec("ALTER TABLE payments ADD COLUMN payout_fee_paid TEXT");
     if (!paymentColumns.some((c) => c.name === "source_status")) {
       this.db.transaction(() => {
         this.db.exec("ALTER TABLE payments ADD COLUMN source_status TEXT");
@@ -589,16 +593,23 @@ export class Store {
     return this.db.prepare("SELECT * FROM payments WHERE wallet_payment_id = ?").get(walletPaymentId) as PaymentRow | undefined;
   }
 
-  listPayments(limit: number, since?: number): Array<PaymentRow & { quote: QuoteRow; payee_name: string | null }> {
+  /**
+   * Newest first. `from` keeps one balance's payments: those its payout
+   * provider made (an own USDT balance), or, with `notFrom`, every other one.
+   */
+  listPayments(limit: number, since?: number, only: { from: string } | { notFrom: string[] } = { notFrom: [] }): Array<PaymentRow & { quote: QuoteRow; payee_name: string | null }> {
+    const providers = "from" in only ? [only.from] : only.notFrom;
+    const marks = providers.map(() => "?").join(", ");
+    const which = "from" in only ? `q.payout_provider = ?` : providers.length ? `COALESCE(q.payout_provider, '') NOT IN (${marks})` : "1 = 1";
     const rows = this.db
       .prepare(
         `SELECT p.*, pe.name AS payee_name FROM payments p
          JOIN quotes q ON q.id = p.quote_id
          LEFT JOIN payees pe ON pe.id = q.payee_id
-         WHERE p.created_at >= ?
+         WHERE p.created_at >= ? AND ${which}
          ORDER BY p.created_at DESC, p.rowid DESC LIMIT ?`,
       )
-      .all(since ?? 0, limit) as Array<PaymentRow & { payee_name: string | null }>;
+      .all(since ?? 0, ...providers, limit) as Array<PaymentRow & { payee_name: string | null }>;
     return rows.map((r) => ({ ...r, quote: this.getQuote(r.quote_id)! }));
   }
 

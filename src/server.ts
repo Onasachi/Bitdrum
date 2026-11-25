@@ -424,11 +424,18 @@ export function createServer(rt: Runtime): McpServer {
     { destructiveHint: true },
   );
 
-  tool("payment_status", "Current status of a payment.", { payment_id: z.string() }, (a) => s.status(a.payment_id), { readOnlyHint: true });
+  tool(
+    "payment_status",
+    "Current status of a payment, in the units of the balance it came from: sats for the Bitcoin balance, USDT for the EVM or Tron USDT balance.",
+    { payment_id: z.string() },
+    (a) => s.status(a.payment_id),
+    { readOnlyHint: true },
+  );
 
   tool(
     "get_receipt",
-    "Receipt for a sent payment: amount, fee, payee, time and the Lightning preimage (proof of payment).",
+    "Receipt for a sent payment, in the form of the balance it came from. A Bitcoin receipt has the amount and fee in sats and the Lightning preimage (proof of payment). " +
+      "An EVM receipt has the USDT amount, the chain, the network fee and the transaction hash, with nothing in sats.",
     { payment_id: z.string() },
     (a) => s.receipt(a.payment_id),
     { readOnlyHint: true },
@@ -436,9 +443,17 @@ export function createServer(rt: Runtime): McpServer {
 
   tool(
     "list_payments",
-    "Payment history, newest first.",
-    { limit: z.number().int().min(1).max(200).default(20), since: z.string().optional().describe("ISO date") },
-    (a) => s.list(a.limit, a.since),
+    "Payment history, newest first, kept separately for each balance. When the user is dealing with Bitcoin or sats, pass balance \"bitcoin\"; for USDT on EVM chains, \"evm\". " +
+      "Without balance, each balance's payments come in their own list. Swaps and Naira payouts have their own lists: swap_status and naira_payout_status.",
+    {
+      balance: z
+        .enum(["bitcoin", "evm", "tron"])
+        .optional()
+        .describe("bitcoin: the sats and Bitcoin USD balance (Lightning, Spark, on-chain, and stablecoin payouts funded from sats). evm: the EVM USDT balance. tron: the Tron USDT balance"),
+      limit: z.number().int().min(1).max(200).default(20).describe("Most payments per list"),
+      since: z.string().optional().describe("ISO date"),
+    },
+    (a) => s.list(a.limit, a.since, a.balance),
     { readOnlyHint: true },
   );
 

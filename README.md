@@ -181,7 +181,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 | `pay` | Start a payment; the human approves it |
 | `quote_swap` / `swap` / `swap_status` | Swap USDT and cNGN inside the wallet, when enabled. The human approves every swap |
 | `find_naira_bank` / `naira_sender_details` / `naira_verify_identity` / `compare_naira_routes` / `find_usdt_naira_bank` / `quote_usdt_naira_payout` / `quote_naira_payout` / `naira_payout` / `naira_payout_status` | Send cNGN to a Nigerian bank account, when enabled. The human approves every payout |
-| `payment_status` / `get_receipt` / `list_payments` | Status, receipt (sats, USD, fee, preimage or destination-chain tx), history |
+| `payment_status` / `get_receipt` / `list_payments` | Status, receipt and history, kept apart for each balance: Bitcoin (sats, USD, fee, preimage or destination-chain tx) and EVM USDT (USDT, chain, network fee, transaction, nothing in sats) |
 | `get_limits` / `set_limits` | Spending policy |
 | `confirm_payment` / `confirm_action` / `confirm_limits` | Code approval mode only (clients without a passkey page) |
 

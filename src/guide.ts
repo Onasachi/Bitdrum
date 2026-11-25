@@ -48,7 +48,7 @@ const MENU: Record<string, MenuOption> = {
   history: {
     option: "Receipts and history",
     say: "Show my recent payments",
-    what_happens: "Your payments with status; ask for a receipt to get the amount, fee and Lightning proof of payment.",
+    what_happens: "Your payments with status, listed separately for your Bitcoin balance and your EVM USDT balance. A Bitcoin receipt shows sats, the fee and the Lightning proof of payment; an EVM receipt shows the USDT, the chain, the network fee and the transaction.",
   },
   limits: {
     option: "Safety limits",
@@ -84,7 +84,7 @@ export async function buildGuide(service: PaymentService, recoveryUrl?: string, 
   try {
     const bal = await service.balance();
     const payees = service.listPayees().length;
-    const payments = service.list(1).length;
+    const paid = service.hasPayments();
     const total = bal.total_sats_equivalent;
     state = {
       sats: bal.sats,
@@ -93,7 +93,7 @@ export async function buildGuide(service: PaymentService, recoveryUrl?: string, 
       total: bal.total_usd === null ? fmtSats(total) : `${fmtSats(total)} (≈ ${fmtUsd(bal.total_usd)})`,
       saved_payees: payees,
     };
-    next = total === 0 ? MENU.topup! : payees === 0 ? MENU.payee! : payments === 0 ? MENU.pay! : MENU.history!;
+    next = total === 0 ? MENU.topup! : payees === 0 ? MENU.payee! : !paid ? MENU.pay! : MENU.history!;
   } catch (err) {
     // A locked or brand-new wallet still gets the menu, plus how to unlock it.
     notice = err instanceof UserError ? err.message : `Couldn't read the wallet: ${errorMessage(err)}`;
@@ -132,6 +132,6 @@ export const PROMPTS = {
     `Create a Bitdrum Lightning invoice so I can top up ${amount}. Show the invoice so I can copy it, and tell me when it's paid if I ask.`,
   pay: (who: string, amount: string, note?: string) =>
     `Pay ${who} ${amount} with Bitdrum${note ? ` for "${note}"` : ""}. If ${who} isn't a saved payee, ask me for their Lightning address first. Quote it, then start the payment and give me the approval link if one is needed.`,
-  history: "Show my recent Bitdrum payments, and offer a receipt for any of them.",
+  history: "Show my recent Bitdrum payments, with Bitcoin and EVM payments in separate lists, and offer a receipt for any of them.",
   bitcoinUsd: "Explain Bitdrum's Bitcoin USD (USDB) balance in two sentences, then ask if I want to switch my balance to it.",
 };

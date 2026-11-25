@@ -248,6 +248,7 @@ export class PaymentService {
       if (fields.payout_status === "refunded") fields.source_status = "completed";
       if (u.payout.txHash) fields.payout_tx_hash = u.payout.txHash;
       if (u.payout.delivered !== undefined) fields.payout_delivered = u.payout.delivered;
+      if (u.payout.feePaid !== undefined) fields.payout_fee_paid = u.payout.feePaid;
     }
     if (u.status === "failed") {
       fields.status = "failed";
@@ -1380,39 +1381,34 @@ export class PaymentService {
     });
   }
 
+  /** A sent payment's receipt, in the form of the balance it came from. */
   receipt(paymentId: string) {
     const p = this.getPaymentOrThrow(paymentId);
     if (p.status !== "sent") throw new UserError(`No receipt yet: payment is ${p.status}${p.error ? ` (${p.error})` : ""}.`);
     const q = this.deps.store.getQuote(p.quote_id)!;
+    const ledger = ledgerOf(q);
+    return ledger === "bitcoin" ? this.bitcoinReceipt(p, q) : this.usdtReceipt(p, q, ledger);
+  }
+
+  /** From the sats or Bitcoin USD balance: amounts in sats, and the Lightning preimage as proof of payment. */
+  private bitcoinReceipt(p: PaymentRow, q: QuoteRow) {
     const name = this.payeeName(q);
     const fee = p.fee_sats ?? q.fee_sats;
     const lines = [
-      "Bitdrum payment receipt",
-      "------------------------",
+      "Bitdrum Bitcoin receipt",
+      "-----------------------",
       `Payment ID : ${p.id}`,
       `Paid to    : ${name ? `${name} <${q.destination}>` : q.destination}`,
-      ...(ownSource(q) === "tron_usdt"
-        ? [
-            `Amount     : ${q.payout_estimated_out} USDT from the Tron USDT balance (counted as ${fmtSats(q.amount_sats)} toward limits)`,
-            `Network fee: ${q.payout_service_fee} USDT (GasFree)`,
-          ]
-        : ownSource(q) === "evm_usdt"
-        ? [
-            `Amount     : ${q.payout_estimated_out} USDT from the EVM USDT balance on ${chainName(q.payout_chain)} (counted as ${fmtSats(q.amount_sats)} toward limits)`,
-            `Network fee: at most ${fmtGas(q.payout_service_fee)} ${q.payout_fee_asset}`,
-          ]
-        : [
-            `Amount     : ${fmtSats(q.amount_sats)}${q.amount_usd !== null ? ` (${fmtUsd(q.amount_usd)}${q.btc_usd_rate ? ` @ ${fmtUsd(q.btc_usd_rate)}/BTC` : ""})` : ""}`,
-            `Network fee: ${fmtSats(fee)}`,
-            `Total      : ${fmtSats(q.amount_sats + fee)}`,
-          ]),
+      `Amount     : ${fmtSats(q.amount_sats)}${q.amount_usd !== null ? ` (${fmtUsd(q.amount_usd)}${q.btc_usd_rate ? ` @ ${fmtUsd(q.btc_usd_rate)}/BTC` : ""})` : ""}`,
+      `Network fee: ${fmtSats(fee)}`,
+      `Total      : ${fmtSats(q.amount_sats + fee)}`,
       ...(q.memo ? [`Memo       : ${q.memo}`] : []),
       `Sent at    : ${p.sent_at ? iso(p.sent_at) : "unknown"}`,
-      `Approved by: ${p.approval === "auto" ? "policy (saved payee under auto-approve threshold)" : `human (${p.approval})`}`,
+      `Approved by: ${approvedBy(p)}`,
       ...(q.payout_chain
         ? [
             `Delivered  : ${p.payout_delivered ?? q.payout_estimated_out} ${q.payout_asset} on ${q.payout_chain}${p.payout_delivered === null ? " (estimated)" : ""}`,
-            ...(ownSource(q) ? [] : [`Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee)`]),
+            `Service fee: ${q.payout_service_fee} ${q.payout_fee_asset} (includes Bitdrum's ${this.deps.partnerFeePct ?? 0.5}% fee)`,
             ...(p.payout_tx_hash ? [`Chain tx   : ${p.payout_tx_hash}`] : []),
           ]
         : []),
@@ -1420,6 +1416,7 @@ export class PaymentService {
     ];
     return {
       payment_id: p.id,
+      balance: "bitcoin" as const,
       payee: name,
       destination: q.destination,
       amount_sats: q.amount_sats,
@@ -1434,21 +1431,70 @@ export class PaymentService {
     };
   }
 
-  list(limit = 20, since?: string) {
+  /** From an own USDT balance: the USDT, its network, the network fee and the transaction. Nothing in sats. */
+  private usdtReceipt(p: PaymentRow, q: QuoteRow, ledger: UsdtLedger) {
+    const name = this.payeeName(q);
+    const title = `Bitdrum ${LEDGER_NAMES[ledger]} receipt`;
+    const network = ledger === "evm" ? chainName(q.payout_chain) : "Tron";
+    const amount = p.payout_delivered ?? q.payout_estimated_out;
+    const fee = usdtFee(p, q, ledger);
+    const lines = [
+      title,
+      "-".repeat(title.length),
+      `Payment ID : ${p.id}`,
+      `Paid to    : ${name ? `${name} <${q.destination}>` : q.destination}`,
+      `Network    : ${network}`,
+      `Amount     : ${amount} USDT, from the ${LEDGER_NAMES[ledger]} USDT balance`,
+      `Network fee: ${fee}`,
+      ...(p.payout_tx_hash ? [`Transaction: ${p.payout_tx_hash}`] : []),
+      ...(q.memo ? [`Memo       : ${q.memo}`] : []),
+      `Sent at    : ${p.sent_at ? iso(p.sent_at) : "unknown"}`,
+      `Approved by: ${approvedBy(p)}`,
+    ];
+    return {
+      payment_id: p.id,
+      balance: ledger,
+      payee: name,
+      to: q.destination,
+      network,
+      chain: q.payout_chain,
+      asset: "USDT" as const,
+      amount,
+      network_fee: fee,
+      tx_hash: p.payout_tx_hash,
+      memo: q.memo,
+      sent_at: p.sent_at ? iso(p.sent_at) : null,
+      text: lines.join("\n"),
+    };
+  }
+
+  /** Whether this wallet has made any payment, from any balance. */
+  hasPayments(): boolean {
+    return this.deps.store.listPayments(1).length > 0;
+  }
+
+  /**
+   * Payment history, newest first. Each balance keeps its own list: with
+   * `balance`, only that one's payments; without it, one list per balance.
+   */
+  list(limit = 20, since?: string, balance?: Ledger) {
     const sinceTs = since ? Math.floor(Date.parse(since) / 1000) : undefined;
     if (since && Number.isNaN(sinceTs)) throw new UserError("`since` must be an ISO date, e.g. 2026-10-01.");
-    return this.deps.store.listPayments(Math.min(Math.max(limit, 1), 200), sinceTs).map((p) => ({
-      payment_id: p.id,
-      status: p.status,
-      payee: p.payee_name,
-      destination: p.quote.destination,
-      amount_sats: p.quote.amount_sats,
-      amount_usd: p.quote.amount_usd,
-      fee_sats: p.fee_sats ?? p.quote.fee_sats,
-      memo: p.quote.memo,
-      created_at: iso(p.created_at),
-      error: p.error,
-    }));
+    const n = Math.min(Math.max(limit, 1), 200);
+    const of = (ledger: Ledger) =>
+      this.deps.store
+        .listPayments(n, sinceTs, ledger === "bitcoin" ? { notFrom: [EVM_USDT_PROVIDER, TRON_USDT_PROVIDER] } : { from: ledger === "evm" ? EVM_USDT_PROVIDER : TRON_USDT_PROVIDER })
+        .map((p) => (ledger === "bitcoin" ? bitcoinListItem(p, p.quote, p.payee_name) : usdtListItem(p, p.quote, p.payee_name, ledger)));
+    if (balance) return { balance, payments: of(balance) };
+    const tron = of("tron");
+    return {
+      bitcoin: of("bitcoin"),
+      evm: of("evm"),
+      ...(tron.length > 0 ? { tron } : {}),
+      note:
+        "Each balance keeps its own payments and receipts: bitcoin is the sats and Bitcoin USD balance, evm is USDT on EVM chains. " +
+        "Pass balance to list one. Swaps and Naira payouts have their own lists: swap_status and naira_payout_status.",
+    };
   }
 
   // ---- limits ----
@@ -1851,8 +1897,12 @@ export class PaymentService {
 
   private view(p: PaymentRow, message?: string) {
     const q = this.deps.store.getQuote(p.quote_id)!;
+    const ledger = ledgerOf(q);
+    const sent = { approval: p.approval, error: p.error, created_at: iso(p.created_at), sent_at: p.sent_at ? iso(p.sent_at) : null, ...(message ? { message } : {}) };
+    if (ledger !== "bitcoin") return { ...usdtListItem(p, q, this.payeeName(q) ?? null, ledger), ...sent };
     return {
       payment_id: p.id,
+      balance: ledger,
       status: p.status,
       payee: this.payeeName(q) ?? null,
       destination: q.destination,
@@ -1860,13 +1910,9 @@ export class PaymentService {
       amount_usd: q.amount_usd,
       fee_sats: p.fee_sats ?? q.fee_sats,
       memo: q.memo,
-      approval: p.approval,
       preimage: p.preimage,
       payout: this.payoutView(q, p),
-      error: p.error,
-      created_at: iso(p.created_at),
-      sent_at: p.sent_at ? iso(p.sent_at) : null,
-      ...(message ? { message } : {}),
+      ...sent,
     };
   }
 
@@ -1988,6 +2034,61 @@ function ownSourceOf(provider?: string | null): OwnSource | undefined {
 /** Paid from one of the wallet's own USDT balances rather than converted from sats. */
 function ownSource(q: QuoteRow): OwnSource | undefined {
   return ownSourceOf(q.payout_provider);
+}
+
+/** The balance a payment came out of. Each keeps its own history and receipts. */
+export type Ledger = "bitcoin" | "evm" | "tron";
+type UsdtLedger = Exclude<Ledger, "bitcoin">;
+const LEDGER_NAMES: Record<UsdtLedger, string> = { evm: "EVM", tron: "Tron" };
+
+/** Paid from the EVM or Tron USDT balance, or else from sats (stablecoin payouts funded from sats included). */
+function ledgerOf(q: QuoteRow): Ledger {
+  const own = ownSource(q);
+  return own === "evm_usdt" ? "evm" : own === "tron_usdt" ? "tron" : "bitcoin";
+}
+
+function approvedBy(p: PaymentRow): string {
+  return p.approval === "auto" ? "policy (saved payee under auto-approve threshold)" : `human (${p.approval})`;
+}
+
+/** What a USDT payment's network fee cost, or the approved ceiling until the chain reports it. */
+function usdtFee(p: PaymentRow, q: QuoteRow, ledger: UsdtLedger): string {
+  if (ledger === "tron") return `${q.payout_service_fee} USDT (GasFree)`;
+  if (p.payout_fee_paid !== null) return `${fmtGas(Number(BigInt(p.payout_fee_paid)) / 1e18)} ${q.payout_fee_asset}`;
+  return `at most ${fmtGas(q.payout_service_fee)} ${q.payout_fee_asset}`;
+}
+
+function bitcoinListItem(p: PaymentRow, q: QuoteRow, payee: string | null) {
+  return {
+    payment_id: p.id,
+    status: p.status,
+    payee,
+    destination: q.destination,
+    amount_sats: q.amount_sats,
+    amount_usd: q.amount_usd,
+    fee_sats: p.fee_sats ?? q.fee_sats,
+    ...(q.payout_chain ? { delivers: `${p.payout_delivered ?? q.payout_estimated_out} ${q.payout_asset} on ${q.payout_chain}` } : {}),
+    memo: q.memo,
+    created_at: iso(p.created_at),
+    error: p.error,
+  };
+}
+
+function usdtListItem(p: PaymentRow, q: QuoteRow, payee: string | null, ledger: UsdtLedger) {
+  return {
+    payment_id: p.id,
+    balance: ledger,
+    status: p.status,
+    payee,
+    to: q.destination,
+    network: ledger === "evm" ? chainName(q.payout_chain) : "Tron",
+    amount: `${p.payout_delivered ?? q.payout_estimated_out} USDT`,
+    network_fee: usdtFee(p, q, ledger),
+    tx_hash: p.payout_tx_hash,
+    memo: q.memo,
+    created_at: iso(p.created_at),
+    error: p.error,
+  };
 }
 
 /** A swap's approved limits, from its record. */

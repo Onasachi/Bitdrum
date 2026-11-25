@@ -87,7 +87,7 @@ describe("payments with confirmation codes", () => {
     expect(t.wallet.sats).toBe(300_000 - 5_003);
 
     const receipt = t.service.receipt(pending.payment_id);
-    expect(receipt.preimage).toMatch(/^[0-9a-f]{64}$/);
+    expect(receipt).toMatchObject({ balance: "bitcoin", preimage: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(receipt.text).toContain("Amaka <amaka@getalby.com>");
     expect(receipt.text).toContain("logo revisions");
   });
@@ -399,8 +399,8 @@ describe("cross-chain stablecoin payouts", () => {
     const pending = await t.service.pay(quote.quote_id);
     const sent = await t.service.confirm(pending.payment_id, t.channel.last!);
     expect(sent.status).toBe("sent");
-    expect(sent.payout).toMatchObject({ status: "completed", delivered: 19.84 });
-    expect(sent.payout?.chain_tx).toMatch(/^0x[0-9a-f]{64}$/);
+    // Funded from sats, so it stays with the Bitcoin balance's payments.
+    expect(sent).toMatchObject({ balance: "bitcoin", payout: { status: "completed", delivered: 19.84, chain_tx: expect.stringMatching(/^0x[0-9a-f]{64}$/) } });
 
     const receipt = t.service.receipt(pending.payment_id);
     expect(receipt.text).toContain("Delivered  : 19.84 USDC on base");
@@ -491,8 +491,7 @@ describe("lost send outcomes (audit M5)", () => {
     const id = await approved(t);
     t.wallet.failSends = ["after"];
     const r = await t.service.confirm(id, t.channel.last!);
-    expect(r).toMatchObject({ status: "sent", error: null });
-    expect(r.preimage).toMatch(/^[0-9a-f]{64}$/);
+    expect(r).toMatchObject({ status: "sent", error: null, preimage: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(t.wallet.sent).toHaveLength(1);
   });
 

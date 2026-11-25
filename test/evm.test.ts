@@ -544,7 +544,10 @@ describe("Celo: network fee in CELO or USDT", () => {
     expect((await service.confirm(pending.payment_id, channel.last!)).status).toBe("pending");
     chain.mine();
     await service.reconcile(wallet, pending.payment_id);
-    expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", payout: { status: "completed", delivered: 5 } });
+    const done = await service.status(pending.payment_id);
+    // What the chain charged, in the USDT that paid it. Nothing in sats.
+    expect(done).toMatchObject({ status: "sent", balance: "evm", amount: "5 USDT", network: "Celo", network_fee: expect.stringMatching(/^[\d.]+ USDT$/) });
+    expect(done).not.toHaveProperty("amount_sats");
 
     const bal = await service.balance();
     expect(bal.evm_usdt!.chains[0]).toMatchObject({ chain: "celo", gas: 0, gas_coin: "CELO", fee_also_payable_in: "USDT" });
@@ -670,11 +673,45 @@ describe("paying from the EVM USDT balance", () => {
     chain.mine();
     await service.reconcile(wallet, pending.payment_id);
     const tx = [...chain.receipts.keys()][0]!;
-    expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", payout: { status: "completed", delivered: 5, chain_tx: tx } });
+    expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", balance: "evm", amount: "5 USDT", tx_hash: tx });
     const receipt = service.receipt(pending.payment_id);
-    expect(receipt.text).toContain("5 USDT from the EVM USDT balance on Plasma");
-    expect(receipt.text).toContain("Network fee: at most 0.000137 XPL");
-    expect(receipt.text).not.toContain("Bitdrum's 0.5% fee");
+    expect(receipt).toMatchObject({ balance: "evm", chain: "plasma", amount: 5, tx_hash: tx });
+    expect(receipt.text).toContain("Bitdrum EVM receipt");
+    expect(receipt.text).toContain("Network    : Plasma");
+    expect(receipt.text).toContain("Amount     : 5 USDT, from the EVM USDT balance");
+    // Once mined, the fee the chain actually charged, not the approved ceiling.
+    expect(receipt.text).toMatch(/Network fee: [\d.]+ XPL\n/);
+    expect(receipt.text).toContain(`Transaction: ${tx}`);
+    expect(receipt.text).not.toMatch(/sats|at most|Preimage|Bitdrum's 0.5% fee/);
+  });
+
+  it("keeps Bitcoin and EVM payments in separate lists, each with its own receipt", async () => {
+    const both = new WithEvmUsdt(new FakeWallet({ balanceSats: 100_000, btcUsdRate: 100_000, feeSats: 3 }), evm, async () => ({ plasma: 0.05, ethereum: 1600 }));
+    const svc = new PaymentService({ store: new Store(":memory:"), wallet: async () => both, approvalMode: "code", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [channel] });
+    svc.attachWallet(both);
+
+    const sq = await svc.quote({ destination: "amaka@getalby.com", amount: 1_000, currency: "sats" });
+    const sats = await svc.pay(sq.quote_id);
+    expect((await svc.confirm(sats.payment_id, channel.last!)).status).toBe("sent");
+    const uq = await svc.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "plasma" });
+    const usdt = await svc.pay(uq.quote_id);
+    await svc.confirm(usdt.payment_id, channel.last!);
+    chain.mine();
+    await svc.reconcile(both, usdt.payment_id);
+
+    const all = svc.list();
+    expect(all).toMatchObject({ bitcoin: [{ payment_id: sats.payment_id, amount_sats: 1_000 }], evm: [{ payment_id: usdt.payment_id, amount: "5 USDT", network: "Plasma" }] });
+    expect(all).not.toHaveProperty("tron");
+    expect(svc.list(20, undefined, "bitcoin")).toEqual({ balance: "bitcoin", payments: [expect.objectContaining({ payment_id: sats.payment_id })] });
+    const evmOnly = svc.list(20, undefined, "evm");
+    expect(evmOnly).toEqual({ balance: "evm", payments: [expect.objectContaining({ payment_id: usdt.payment_id, status: "sent" })] });
+    expect(evmOnly.payments?.[0]).not.toHaveProperty("amount_sats");
+    expect(svc.list(20, undefined, "tron")).toEqual({ balance: "tron", payments: [] });
+
+    expect(svc.receipt(sats.payment_id).text).toMatch(/^Bitdrum Bitcoin receipt[\s\S]*Amount {5}: 1,000 sats[\s\S]*Preimage/);
+    expect(svc.receipt(usdt.payment_id).text).toMatch(/^Bitdrum EVM receipt/);
+    expect(svc.receipt(usdt.payment_id).text).not.toContain("sats");
+    expect(svc.hasPayments()).toBe(true);
   });
 
   it("needs a dollar amount, an EVM address and a chain it pays on", async () => {
@@ -731,7 +768,7 @@ describe("paying from the EVM USDT balance", () => {
       await service.confirm(pending.payment_id, channel.last!);
       chain.mine();
       await vi.advanceTimersByTimeAsync(5_500);
-      expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", payout: { delivered: 2 } });
+      expect(await service.status(pending.payment_id)).toMatchObject({ status: "sent", amount: "2 USDT" });
     } finally {
       vi.useRealTimers();
       await wallet.close();

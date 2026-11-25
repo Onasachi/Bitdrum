@@ -192,6 +192,6 @@ function toSent(key: string, s: EvmSendStatus, amountSats?: number, feeSats?: nu
     status: s.status,
     amountSats,
     feeSats: feeSats ?? 0,
-    payout: { status: s.status, txHash: s.txHash, delivered: s.delivered },
+    payout: { status: s.status, txHash: s.txHash, delivered: s.delivered, ...(s.feePaid !== undefined ? { feePaid: s.feePaid.toString() } : {}) },
   };
 }
