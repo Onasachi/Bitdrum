@@ -20,9 +20,13 @@ afterEach(async () => {
   }
 });
 
-async function site(swaps: boolean): Promise<string> {
+async function site(swaps: boolean, naira = false): Promise<string> {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum-swaps-page-"));
-  const config = { ...loadConfig({ BITDRUM_HOME: home, BITDRUM_WALLET: "fake" }), ...(swaps ? { textile: { apiKey: "textile-key-that-must-never-appear" } } : {}) };
+  const config = {
+    ...loadConfig({ BITDRUM_HOME: home, BITDRUM_WALLET: "fake" }),
+    ...(swaps ? { textile: { apiKey: "textile-key-that-must-never-appear" } } : {}),
+    ...(naira ? { nairaPayouts: true } : {}),
+  };
   const { server, hub } = await serveHttp(config, { port: 0, origin: "https://bitdrum.example", maxActive: 2, idleMs: 60_000 });
   running.push({ server, hub, home });
   return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -73,7 +77,7 @@ describe("the supported swaps page", () => {
   it("is linked from the home page where swaps are on, and absent where they're off", async () => {
     const on = await site(true);
     const landingOn = await (await fetch(`${on}/`)).text();
-    expect(landingOn).toContain('<a href="/swaps">See every supported swap</a>');
+    expect(landingOn).toContain('<a href="/swaps">see every supported swap</a>');
     expect(landingOn).toContain('<a href="/swaps">Supported swaps</a>');
     expect(landingOn).not.toContain("<!--swaps-->");
 
@@ -82,5 +86,27 @@ describe("the supported swaps page", () => {
     const landingOff = await (await fetch(`${off}/`)).text();
     expect(landingOff).not.toContain("/swaps");
     expect(landingOff).not.toContain("<!--swaps-->");
+  });
+
+  it("only promises Naira payouts on the home page where they're on", async () => {
+    const on = await (await fetch(`${await site(true, true)}/`)).text();
+    expect(on).toContain("Naira to a Nigerian bank");
+    expect(on).toContain("How does a Naira payout work?");
+    expect(on).not.toContain("<!--naira-->");
+
+    // Swaps can run without payouts, so the page must not promise a bank payout then.
+    const off = await (await fetch(`${await site(true, false)}/`)).text();
+    expect(off).not.toContain("Nigerian");
+    expect(off).not.toContain("Naira");
+    expect(off).not.toContain("<!--naira-->");
+  });
+
+  it("reads cleanly whichever of swaps and payouts are on", async () => {
+    for (const [swaps, naira] of [[true, true], [true, false], [false, true], [false, false]] as const) {
+      const html = await (await fetch(`${await site(swaps, naira)}/`)).text();
+      const text = html.replace(/<(script|style)>[\s\S]*?<\/\1>/g, " ").replace(/<[^>]+>/g, " ");
+      expect(text).not.toMatch(/[a-z0-9%)]\.[A-Z]/); // no sentences run together where a block was taken out
+      if (!swaps) expect(text).not.toMatch(/\bswaps?\b/i);
+    }
   });
 });

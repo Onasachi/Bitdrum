@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bitdrum — your agent pays people, you say when</title>
-<meta name="description" content="Give Claude a self-custodial Bitcoin wallet. It pays anyone over Lightning, in sats or Bitcoin USD, and only after you approve with Face ID.">
+<meta name="description" content="Give Claude a self-custodial Bitcoin wallet. It pays anyone over Lightning in sats or dollars, and sends USDC and USD₮ on other chains<!--naira-->, right down to a payout into a Nigerian bank account<!--/naira--> — after you approve with Face ID.">
 <meta name="theme-color" content="#17140f">
 <link rel="icon" href="/assets/favicon.png" type="image/png">
 <link rel="apple-touch-icon" href="/assets/bitdrum-mark.png">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Bitdrum — your agent pays people, you say when">
-<meta property="og:description" content="Give Claude a self-custodial Bitcoin wallet. It pays anyone over Lightning, in sats or Bitcoin USD, and only after you approve with Face ID.">
+<meta property="og:description" content="Give Claude a self-custodial Bitcoin wallet. It pays anyone over Lightning in sats or dollars, and sends USDC and USD₮ on other chains<!--naira-->, right down to a payout into a Nigerian bank account<!--/naira--> — after you approve with Face ID.">
 <meta property="og:image" content="__ORIGIN__/assets/bitdrum-mark.png">
 <meta property="og:url" content="__ORIGIN__/">
 <meta name="twitter:card" content="summary">
@@ -135,8 +135,7 @@
   .feature h3 { font-size: 22px; font-stretch: 110%; }
   .feature p { color: var(--body); }
 
-  .rails { display: grid; gap: 16px; grid-template-columns: repeat(3, 1fr); }
-  @media (max-width: 820px) { .rails { grid-template-columns: 1fr; } }
+  .rails { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
   .rails-more { margin-top: 20px; color: var(--body); }
   .rails-more a { font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
   .rail { padding: 26px; display: grid; gap: 8px; align-content: start; }
@@ -214,9 +213,9 @@
   <div class="hero on-ink">
     <div class="wrap">
       <div class="hero-copy">
-        <p class="eyebrow">MCP server · Lightning · Your passkey</p>
+        <p class="eyebrow">MCP server · Lightning · Stablecoins · Your passkey</p>
         <h1 class="display">Your agent pays people. You say when.</h1>
-        <p class="lede">Give Claude a Bitcoin wallet. It pays freelancers, suppliers and friends over the Lightning Network, in sats or Bitcoin USD. Approve payments with Face ID, or enable automatic payments to trusted payees within your limits.</p>
+        <p class="lede">Give Claude a Bitcoin wallet. It pays freelancers, suppliers and friends over Lightning in sats or dollars, and sends USDC and USD₮ on other chains<!--naira-->, right down to a payout into a Nigerian bank account<!--/naira-->. Approve with Face ID, or let small payments to trusted payees go out on their own, within your limits.</p>
         <div class="connect-url" id="connect">
           <p class="hint"><b>1.</b> Copy your connector URL</p>
           <div class="url-row">
@@ -265,7 +264,7 @@
         <li>
           <p class="num">→ Step three</p>
           <h3>Ask Claude to pay someone</h3>
-          <p>In any chat, including the iPhone and Android apps: “Send Amaka 5,000 sats for the logo.” Claude quotes it, you approve with Face ID, Lightning settles.</p>
+          <p>In any chat, including the iPhone and Android apps: “Send Amaka 5,000 sats for the logo.” Claude quotes it, you approve with Face ID, Lightning settles. Not sure what to ask? Say “Bitdrum help”, or pick a ready-made prompt from <b>+ → Bitdrum</b>.</p>
         </li>
       </ol>
     </div>
@@ -280,11 +279,11 @@
         <ul class="menu-points">
           <li>
             <h3>It starts where you are</h3>
-            <p>The first suggestion follows your wallet: empty, it offers a top-up; funded with nobody saved, it offers to save a payee; ready to go, it offers your first payment.</p>
+            <p>The first suggestion follows your wallet: empty, it offers a top-up; funded with nobody saved, it offers to save a payee; ready to go, it offers your first payment; once you’ve paid, your receipts.</p>
           </li>
           <li>
             <h3>It gives you the words</h3>
-            <p>Every option comes with the exact phrase to say, so you learn Bitdrum by copying rather than by reading a manual.</p>
+            <p>Every option comes with the exact phrase to say and what will happen — including any fee — so you learn Bitdrum by copying rather than by reading a manual.</p>
           </li>
           <li>
             <h3>It works on a locked wallet</h3>
@@ -303,8 +302,12 @@
           <li>Save someone to pay</li>
           <li>Show my receive addresses</li>
           <li>Hold Bitcoin USD instead of sats</li>
+          <li>Send USDC or USDT to another chain</li>
+          <!--swaps--><li>Swap tokens</li><!--/swaps-->
+          <!--naira--><li>Send Naira to a bank</li><!--/naira-->
           <li>Receipts and history</li>
           <li>Safety limits</li>
+          <li>Back up my wallet</li>
         </ol>
         <p class="ask">What would you like to do?</p>
         <p class="say"><b>you say</b>“Create a Lightning invoice for 5,000 sats”</p>
@@ -327,12 +330,12 @@
         <div class="feature">
           <p class="kicker">→ Safe</p>
           <h3>You approve every send</h3>
-          <p>The agent can prepare a payment but can't send it alone. Approval is verified against a passkey output only your authenticator can produce, alongside spending limits and a payee list.</p>
+          <p>The agent can prepare a payment<!--swaps-->, a swap<!--/swaps--> or a payout, but can't send any of them alone: each needs an approval verified against a passkey output only your authenticator can produce. Payments and payouts also stay within per-payment and 24-hour limits — about $1,000 each on a new wallet — alongside a payee list you control.</p>
         </div>
         <div class="feature">
           <p class="kicker">→ Yours</p>
           <h3>Your keys, your Bitcoin</h3>
-          <p>Your wallet seed is derived from your passkey each time it unlocks and never written to disk. No custodian holds your funds.</p>
+          <p>Your wallet seed is derived from your passkey each time it unlocks and never written to disk. No custodian holds your funds, and 12 words bring the wallet back if you lose the passkey.</p>
         </div>
       </div>
       <p class="note"><b>Experimental. Use small amounts.</b> Your keys come from your passkey and are never stored, but while your wallet is unlocked this server holds them in memory to sign payments. For full self-custody, run Bitdrum yourself — it's open source.</p>
@@ -343,23 +346,36 @@
     <div class="wrap">
       <div class="section-head">
         <p class="eyebrow">04 · What you can pay</p>
-        <h2>Sats or Bitcoin USD. Sent in seconds.</h2>
+        <h2>One wallet. Lightning, stablecoins<!--naira--> and a bank account<!--/naira-->.</h2>
+        <p class="lede">Start in sats and end wherever the money needs to be — another Lightning wallet, an address on another chain<!--naira-->, or a Nigerian bank account<!--/naira-->.</p>
       </div>
       <div class="rails">
         <div class="rail card">
           <h3>Lightning</h3>
-          <p>Any Lightning address, BOLT11 invoice, LNURL or Spark address.</p>
+          <p>Any Lightning address, BOLT11 invoice, LNURL or Spark address. A few sats in routing fees, and nothing on top from Bitdrum.</p>
         </div>
         <div class="rail card">
           <h3>Bitcoin USD</h3>
-          <p>Hold your balance in Bitcoin USD (USDB) rather than sats, so what you quote is what you pay. It still settles over Lightning.</p>
+          <p>Hold your balance in Bitcoin USD (USDB) rather than sats, so it doesn't move with the BTC price. It still settles over Lightning.</p>
         </div>
         <div class="rail card">
           <h3>On-chain Bitcoin</h3>
-          <p>Deposit over Lightning or on-chain, and claim stuck deposits straight from the chat.</p>
+          <p>Deposit over Lightning, Spark or on-chain, and claim deposits left waiting by high fees straight from the chat.</p>
         </div>
+        <div class="rail card">
+          <h3>USDC and USD₮ on other chains</h3>
+          <p>Pay a stablecoin address on an EVM chain, Solana or Tron, converted from your sats. Ask which chains an address can take, and the quote names the chain, the asset and the fee before you approve.</p>
+        </div>
+        <!--swaps--><div class="rail card">
+          <h3>Hold and swap stablecoins</h3>
+          <p>Hold USD₮ at one address across 21 EVM chains, and swap USD₮ with cNGN, USDC, CELO and local-currency tokens on Celo and BNB Smart Chain. Textile's market makers price each swap — on Celo, Uniswap steps in when they have no fair price — and it's refused if it's more than 2% off the market.</p>
+        </div><!--/swaps-->
+        <!--naira--><div class="rail card">
+          <h3>Naira to a Nigerian bank</h3>
+          <p>Send cNGN or USDT straight to a Nigerian account. You see the account holder's name, the least the bank will pay and any fee on top before you approve, and two routes are priced side by side so you can take the better one.</p>
+        </div><!--/naira-->
       </div>
-      <!--swaps--><p class="rails-more">Stablecoins too: swap USDT with cNGN, USDC, CELO and local-currency tokens on Celo and BNB Smart Chain. <a href="/swaps">See every supported swap</a></p><!--/swaps-->
+      <!--swaps--><p class="rails-more">Every pair, with its contract address: <a href="/swaps">see every supported swap</a></p><!--/swaps-->
     </div>
   </section>
 
@@ -372,23 +388,27 @@
       <div class="faq">
         <details>
           <summary>Can Claude spend my money on its own?</summary>
-          <p>No. Claude can check your balance and prepare a payment, but sending needs your approval. You confirm with your passkey on a Bitdrum page, and the server checks that approval against a value only your authenticator can produce — so an agent that read a malicious web page still can't approve on your behalf. You can also set per-payment and rolling 24-hour limits, and allow small payments to saved payees under a threshold you choose.</p>
+          <p>No. Claude can check your balance and prepare a payment<!--swaps-->, a swap<!--/swaps--> or a payout, but sending any of them needs your approval. You confirm with your passkey on a Bitdrum page, and the server checks that approval against a value only your authenticator can produce — so an agent that read a malicious web page still can't approve on your behalf. On a new wallet, payments and payouts are also limited to about $1,000 each and $1,000 in any 24 hours; lowering the limits takes effect at once, raising them needs your passkey. Automatic payments are off until you turn them on, and then only cover small amounts to payees you approved by name.</p>
         </details>
         <details>
           <summary>Do I need a seed phrase?</summary>
-          <p>Not to use Bitdrum. Your wallet key is derived from your passkey every time the wallet unlocks, so there's nothing on disk for an agent to steal. But if you lose the passkey, only a recovery phrase can bring the wallet back, so <a href="/recovery">save yours</a>: 12 words, worked out on your device by a page that doesn't send them anywhere. They also work in a standard wallet if Bitdrum is ever unavailable. Passkeys are bound to a domain: the same passkey on a different domain opens a different, empty wallet.</p>
+          <p>Not to use Bitdrum. Your wallet key is derived from your passkey every time the wallet unlocks, so there's nothing on disk for an agent to steal. But if you lose the passkey, only a recovery phrase can bring the wallet back, so <a href="/recovery">save yours</a>: 12 words, worked out on your device by a page that doesn't send them anywhere. If Bitdrum is ever unavailable, the same words open your 0x address — with its USD₮ and other tokens on every EVM network — in MetaMask or Rabby, and your sats and Bitcoin USD in a copy of Bitdrum you run yourself. Passkeys are bound to a domain: the same passkey on a different domain opens a different, empty wallet.</p>
         </details>
         <details>
           <summary>Which clients work?</summary>
-          <p>Anything that speaks MCP. claude.ai on web and desktop connect over OAuth with the one URL above, and it carries over to the Claude iPhone and Android apps. Clients without OAuth can get a personal connector link from the Get started section.</p>
+          <p>Anything that speaks MCP. claude.ai on web and desktop connect over OAuth with the one URL above, and it carries over to the Claude iPhone and Android apps. Clients without OAuth can get a personal connector link from the Get started section. You need a passkey that supports PRF — iOS 18 or later, a recent Chrome, Safari or Edge, with iCloud Keychain, Google Password Manager, 1Password or a FIDO2 key.</p>
         </details>
+        <!--naira--><details>
+          <summary>How does a Naira payout work?</summary>
+          <p>Ask Claude to send cNGN or USDT to a Nigerian account. Bitdrum looks up the account, shows you the account holder's name, the least the bank will pay and any fee on top, and waits for your passkey. Two routes are priced side by side: one settles from cNGN and asks you to verify your ID once with Busha — a government ID and a selfie, given straight to Busha's own page, where neither Bitdrum nor your agent can see them. The other sends USDT through Paycrest with no ID check, capped at 1,000 USDT per wallet in any 24 hours. Bitdrum keeps the amounts and the transaction hash, not your personal or the recipient's bank details. If the payout can't be delivered, the money comes back to your wallet, less Paycrest's small fee on the USDT route.</p>
+        </details><!--/naira-->
         <details>
           <summary>Is it really self-custodial?</summary>
           <p>On this hosted instance, mostly. Keys come from your passkey and are never written to disk, but while your wallet is unlocked the server holds them in memory to sign payments, and idle wallets close after 20 minutes. For full self-custody, run Bitdrum on your own machine in stdio mode — it's MIT licensed.</p>
         </details>
         <details>
           <summary>What does it cost?</summary>
-          <p>Bitdrum takes no fee on Lightning payments; you pay the ordinary Lightning routing fee, usually a few sats. Moving your balance between sats and Bitcoin USD carries a small conversion fee. Every quote shows the fee before you approve.</p>
+          <p>Bitdrum takes no fee on Lightning payments — you pay the ordinary routing fee, usually a few sats — and none on a payment from your own USD₮ balance. Moving between sats and Bitcoin USD carries a small conversion fee. A stablecoin payout funded from your sats carries 0.5%.<!--swaps--> Swaps carry no Bitdrum fee: the venue's own fee is already inside the price you see — Textile's 0.02%, or Uniswap's pool fees when a Celo swap goes through Uniswap.<!--/swaps--><!--naira--> Naira payouts carry 0.25%, at least ₦10 and never more than ₦500.<!--/naira--> Every quote shows what you'll pay before you approve.</p>
         </details>
       </div>
     </div>
@@ -397,7 +417,7 @@
   <section id="get-started" class="cta on-ink">
     <div class="wrap">
       <p class="eyebrow">Get started</p>
-      <h2 class="display">Pay anyone at the speed of Lightning.</h2>
+      <h2 class="display">Pay anyone, anywhere, at the speed of Lightning.</h2>
       <div class="connect-url">
         <p class="hint">Paste this into Claude: Settings → Connectors → Add custom connector.</p>
         <div class="url-row">
@@ -421,7 +441,6 @@
       <img class="mark" src="/assets/favicon.png" alt="" width="22" height="22">
       <span class="wordmark">bitdrum</span>
     </span>
-    <p>Built on Breez SDK and Spark for the Bitcoin Build-a-thon 2026.</p>
     <!--swaps--><a href="/swaps">Supported swaps</a><!--/swaps-->
     <a href="/recovery">Recovery phrase</a>
     <a href="/privacy">Privacy policy</a>

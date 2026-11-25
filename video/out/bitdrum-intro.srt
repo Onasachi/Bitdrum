@@ -1,0 +1,103 @@
+1
+00:00:00,400 --> 00:00:03,433
+Your AI assistant can plan, book and negotiate.
+
+2
+00:00:03,400 --> 00:00:04,900
+It cannot pay anyone.
+
+3
+00:00:04,867 --> 00:00:08,133
+Bitdrum gives it a wallet, and gives you the approval.
+
+4
+00:00:09,133 --> 00:00:10,533
+There is no seed phrase.
+
+5
+00:00:10,500 --> 00:00:15,000
+Your passkey is the key, derived fresh every time you unlock.
+
+6
+00:00:14,967 --> 00:00:19,367
+One address holds USDT across twenty-one chains.
+
+7
+00:00:20,367 --> 00:00:21,767
+Ask in plain words.
+
+8
+00:00:21,733 --> 00:00:25,233
+Send one USDT to this address, on Celo.
+
+9
+00:00:25,200 --> 00:00:27,567
+Bitdrum prepares the payment.
+
+10
+00:00:28,567 --> 00:00:30,633
+It quotes the payment before anything moves.
+
+11
+00:00:30,600 --> 00:00:35,667
+There is no CELO in this wallet for gas, so the network fee comes out of the USDT
+
+12
+00:00:35,633 --> 00:00:36,200
+itself.
+
+13
+00:00:36,167 --> 00:00:39,167
+The recipient gets zero point nine nine.
+
+14
+00:00:40,167 --> 00:00:41,600
+Nothing leaves without you.
+
+15
+00:00:41,567 --> 00:00:44,233
+Face ID, on a page the agent cannot reach.
+
+16
+00:00:44,200 --> 00:00:48,300
+Your spending limits are checked again, right before it sends.
+
+17
+00:00:49,300 --> 00:00:49,800
+Sent.
+
+18
+00:00:49,767 --> 00:00:55,467
+Zero point nine nine USDT delivered on Celo, approved with a passkey, with the
+
+19
+00:00:55,433 --> 00:00:58,267
+transaction hash to check on Celoscan.
+
+20
+00:00:59,267 --> 00:01:01,867
+This runs on Tether’s Wallet Development Kit.
+
+21
+00:01:01,833 --> 00:01:06,067
+One address across twenty-one chains, Plasma and Stable among them.
+
+22
+00:01:06,033 --> 00:01:11,267
+On Tron, GasFree sends USDT without you ever holding TRX.
+
+23
+00:01:12,267 --> 00:01:12,967
+Bitdrum.
+
+24
+00:01:12,933 --> 00:01:14,467
+Your agent pays people.
+
+25
+00:01:14,433 --> 00:01:15,667
+You say when.
+
+26
+00:01:15,633 --> 00:01:17,667
+Open source, MIT licensed.
