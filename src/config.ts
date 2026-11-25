@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateMnemonic } from "@scure/bip39";
+import { wordlist } from "@scure/bip39/wordlists/english.js";
 import { getAddress } from "ethers/address";
 import { EVM_CHAIN_IDS } from "./wallet/evm-chains.js";
 import type { NairaFeePolicy } from "./wallet/types.js";
@@ -53,6 +55,21 @@ export interface AppConfig {
   paycrest?: { apiKey: string; apiSecret?: string; wallets: "all" | string[] };
   /** Hosted mode: whose wallet this runtime is, so a provider's event can find their records. */
   hostedUser?: string;
+  /** Cashback on deposits, paid in USDT on Celo from Bitdrum's own cashback wallet. Hosted mode only. */
+  cashback?: CashbackConfig;
+}
+
+export interface CashbackConfig {
+  /** The cashback wallet's BIP-39 recovery phrase: the server spends from it without asking anyone, so it should hold little. */
+  seed: string;
+  /** Paid for each deposit that earns it. */
+  usd: number;
+  /** The smallest deposit that earns it. */
+  minDepositUsd: number;
+  /** The most paid across all wallets in any 24 hours. */
+  dailyUsd: number;
+  /** How often one wallet can earn it. */
+  everySecs: number;
 }
 
 function oneOf<T extends string>(name: string, value: string | undefined, allowed: readonly T[], fallback: T): T {
@@ -82,6 +99,7 @@ const KNOWN_SETTINGS = [
   "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
   "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "ADMIN_KEY",
+  "CASHBACK_SEED", "CASHBACK_USD", "CASHBACK_MIN_DEPOSIT_USD", "CASHBACK_DAILY_USD", "CASHBACK_EVERY_HOURS",
 ];
 
 /**
@@ -126,6 +144,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const nairaFee = nairaFeeConfig(env);
   const nairaOn = network === "mainnet" && !!evmUsdt && !!textileKey && env.BITDRUM_NAIRA_PAYOUTS?.trim() === "on";
   const paycrest = network === "mainnet" ? paycrestConfig(env, nairaOn, evmUsdt?.chains ?? []) : undefined;
+  const cashback = cashbackConfig(env, network, evmUsdt?.chains ?? []);
   return {
     network,
     walletBackend,
@@ -144,6 +163,37 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     evmUsdt,
     ...(network === "mainnet" && evmUsdt && textileKey ? { textile: { apiKey: textileKey } } : {}),
     ...(nairaOn ? { nairaPayouts: true, ...(nairaFee ? { nairaFee } : {}), ...(paycrest ? { paycrest } : {}) } : {}),
+    ...(cashback ? { cashback } : {}),
+  };
+}
+
+/**
+ * On when BITDRUM_CASHBACK_SEED holds the cashback wallet's recovery phrase.
+ * The defaults are the user's choice of 2026-11-25: 1 cent per deposit of $1
+ * or more, once a day per wallet, $5 a day in all.
+ */
+function cashbackConfig(env: NodeJS.ProcessEnv, network: Network, chains: readonly string[]): CashbackConfig | undefined {
+  const words = env.BITDRUM_CASHBACK_SEED?.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words?.length) return undefined;
+  if (network !== "mainnet") throw new Error("BITDRUM_CASHBACK_SEED is for mainnet only.");
+  if (!chains.includes("celo")) throw new Error("Cashback is paid in USDT on Celo: add celo to BITDRUM_EVM_CHAINS.");
+  // Never echo the phrase, even in part.
+  if (![12, 15, 18, 21, 24].includes(words.length) || !validateMnemonic(words.join(" "), wordlist)) {
+    throw new Error("BITDRUM_CASHBACK_SEED isn't a valid 12 to 24 word recovery phrase.");
+  }
+  const amount = (name: string, fallback: number, min: number, max: number): number => {
+    const raw = env[name]?.trim();
+    if (!raw) return fallback;
+    const v = Number(raw);
+    if (!Number.isFinite(v) || v < min || v > max) throw new Error(`${name} must be a number from ${min} to ${max}.`);
+    return v;
+  };
+  return {
+    seed: words.join(" "),
+    usd: amount("BITDRUM_CASHBACK_USD", 0.01, 0.01, 1),
+    minDepositUsd: amount("BITDRUM_CASHBACK_MIN_DEPOSIT_USD", 1, 0.01, 100_000),
+    dailyUsd: amount("BITDRUM_CASHBACK_DAILY_USD", 5, 0.01, 10_000),
+    everySecs: Math.round(amount("BITDRUM_CASHBACK_EVERY_HOURS", 24, 1, 720) * 3600),
   };
 }
 

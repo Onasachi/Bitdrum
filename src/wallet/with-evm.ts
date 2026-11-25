@@ -7,6 +7,7 @@ import type {
   Balance,
   FundingMethod,
   FundingRequest,
+  IncomingPayment,
   NairaPayoutApi,
   UsdtNairaApi,
   ParsedDestination,
@@ -130,6 +131,10 @@ export class WithEvmUsdt implements WalletProvider {
     // Refused on broadcast: it didn't leave, which is what undefined means here.
     if (s.status === "failed" && this.evm.notSent(key)) return undefined;
     return toSent(key, s);
+  }
+
+  receivedSince(since: number): Promise<IncomingPayment[]> {
+    return this.base.receivedSince ? this.base.receivedSince(since) : Promise.resolve([]);
   }
 
   receive(method: FundingMethod, amountSats?: number, description?: string): Promise<FundingRequest> {

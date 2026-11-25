@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ApprovalCodes, MacNotificationChannel, NtfyChannel, StderrChannel, type CodeChannel } from "./approvals.js";
+import type { CashbackProgram } from "./cashback.js";
 import type { AppConfig } from "./config.js";
 import { Store } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
@@ -156,6 +157,8 @@ export interface RuntimeOptions {
   signup?: { client?: string; group?: string };
   /** Open the local page in the browser when the human is needed. Default: locally, yes. */
   openBrowser?: boolean;
+  /** Hosted: the server's cashback on deposits, for this user's wallet. */
+  cashback?: CashbackProgram;
 }
 
 export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}): Promise<Runtime> {
@@ -271,6 +274,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
         : undefined,
     log,
     runOperation: (work) => activity.run(work),
+    ...(opts.cashback && config.hostedUser ? { cashback: opts.cashback.forUser(config.hostedUser) } : {}),
   });
 
   let closing: Promise<void> | undefined;

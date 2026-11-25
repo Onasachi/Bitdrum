@@ -181,7 +181,8 @@ export function createServer(rt: Runtime): McpServer {
 
   tool(
     "get_balance",
-    "Wallet balance in sats and Bitcoin USD, with the BTC/USD rate and the total in both units, plus the separate Tron USDT and EVM USDT balances when enabled.",
+    "Wallet balance in sats and Bitcoin USD, with the BTC/USD rate and the total in both units, plus the separate Tron USDT and EVM USDT balances when enabled. " +
+      "When the server pays cashback on deposits, also what this wallet earned and when it can earn again.",
     {},
     () => s.balance(),
     { readOnlyHint: true },

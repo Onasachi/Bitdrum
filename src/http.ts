@@ -119,7 +119,9 @@ function landingPage(origin: string, swaps: boolean): { html: string; hashes: st
 const logPath = (url: string | undefined) => (url ?? "").split("?")[0]!.replace(/^\/mcp\/[^/]+/, "/mcp/<token>");
 
 export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{ server: http.Server; hub: Hub }> {
-  const hub = new Hub(config, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs });
+  // Cashback pays from Bitdrum's own wallet, so a bad setting stops the server rather than paying wrongly.
+  const cashback = config.cashback ? await (await import("./cashback.js")).CashbackProgram.open(config, log) : undefined;
+  const hub = new Hub(config, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs, ...(cashback ? { cashback } : {}) });
   const sessions = new Map<string, McpSession>();
   // Reserve before opening a runtime or connecting a transport. Opening and
   // closing transports both consume capacity until their cleanup completes.
@@ -181,7 +183,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       })
     : undefined;
 
-  const admin = opts.adminKey ? adminPage({ key: opts.adminKey, wallets: () => hub.walletRecords() }) : undefined;
+  const admin = opts.adminKey ? adminPage({ key: opts.adminKey, wallets: () => hub.walletRecords(), ...(cashback ? { cashback: () => cashback.totals() } : {}) }) : undefined;
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
     // Reading a request body and opening a wallet can both wait on another
@@ -355,7 +357,10 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     });
   });
 
-  server.on("close", () => paycrestWatch?.stop());
+  server.on("close", () => {
+    paycrestWatch?.stop();
+    cashback?.stop();
+  });
   await new Promise<void>((resolve) => server.listen(opts.port, opts.host ?? "0.0.0.0", resolve));
   log(`HTTP server on :${opts.port}, home page ${opts.origin}`);
   if (opts.ownerSecret) log(`owner connector URL: ${opts.origin}/mcp/<BITDRUM_SECRET>`);

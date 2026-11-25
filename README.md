@@ -248,6 +248,10 @@ Before `--move-wallet`, stop every process using that wallet. Migration makes a 
 
 With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to your domain. **Choose the final domain before anyone signs up**: passkeys are bound to it, and the same passkey on another domain opens a different, empty wallet. Memory is about 90 MB plus 5–10 MB per open wallet.
 
+**Cashback on deposits.** With `BITDRUM_CASHBACK_SEED` set, a deposit of $1 or more earns 1 cent of USDT on Celo, paid to the wallet's EVM address. Each wallet can earn it once every 24 hours, and at most $5 is paid in any 24 hours across everyone. Deposits by Lightning, Spark or on-chain Bitcoin count, and token deposits on Celo and BNB Smart Chain, valued at the market price when they aren't dollars. Bitdrum looks for a deposit when the wallet opens and when its balance is checked, and a deposit counts if it's seen within a day of arriving. Conversions between a wallet's own balances, swap proceeds and refunds don't count. `get_balance` shows what a wallet has earned and when it can earn again.
+
+The cashback is paid from Bitdrum's own cashback wallet, which the server spends from without asking anyone, so keep only a few dollars in it. Run `node scripts/cashback-wallet.mjs` in your own terminal: it writes a new recovery phrase to `src/.env` and prints only the address. Copy the phrase into your host's environment, then send USDT on Celo to that address. Its network fees come out of the same USDT, at most half a cent each. The totals page shows how much was paid and what the wallet still holds. The same phrase opens the wallet in MetaMask.
+
 **Private totals page.** Set `BITDRUM_ADMIN_KEY` and open `https://your.domain/admin/`. Your browser asks for a user name, which can be anything, and a password, which is the key. The page shows the dollar value of everything sent through Bitdrum, plus wallets, swaps, payouts and fees, added up across everyone by day, route and network. It lists no individual wallet, opens records read-only and needs no passkey.
 
 ## Configuration
@@ -276,6 +280,11 @@ With `BITDRUM_PUBLIC_URL` set, other hosts (like `*.onrender.com`) redirect to y
 | `BITDRUM_NAIRA_FEE_MAX_NGN` | `500` | The most that fee can be, in Naira |
 | `BITDRUM_NAIRA_FEE_ADDRESS` | off | Turns the fee on and receives it, in cNGN on BNB Smart Chain or in USDT on the Paycrest route |
 | `BITDRUM_PAYCREST` | off | `on`, or a comma list of wallet addresses, turns on USDT payouts through Paycrest. Needs `PAYCREST_API_KEY` and `BITDRUM_NAIRA_PAYOUTS=on` |
+| `BITDRUM_CASHBACK_SEED` | off | Hosted mode: the cashback wallet's recovery phrase, which turns on cashback on deposits. Needs mainnet and `celo` in `BITDRUM_EVM_CHAINS` |
+| `BITDRUM_CASHBACK_USD` | `0.01` | Cashback per deposit, in USDT |
+| `BITDRUM_CASHBACK_MIN_DEPOSIT_USD` | `1` | The smallest deposit that earns it, in dollars |
+| `BITDRUM_CASHBACK_EVERY_HOURS` | `24` | How often one wallet can earn it |
+| `BITDRUM_CASHBACK_DAILY_USD` | `5` | The most paid in any 24 hours, across every wallet |
 | `PAYCREST_API_KEY` | | Paycrest Sender API key. Server only |
 | `PAYCREST_API_SECRET` | | Verifies Paycrest's webhooks. Without it the webhook is off, and Bitdrum still checks open payouts with Paycrest every minute |
 | `GASFREE_API_KEY` / `GASFREE_API_SECRET` | — | Turn on the Tron USD₮ balance; set both or neither. On regtest, `TESTNET_`-prefixed (Tron Nile) |

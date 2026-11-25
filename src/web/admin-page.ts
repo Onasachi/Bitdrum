@@ -240,7 +240,42 @@ const STYLE = `
   }
 `;
 
-export function renderTotals(t: Totals): string {
+/** What the cashback program reports for the page: counts and sums only. */
+export interface CashbackTotals {
+  wallet: string;
+  wallet_usdt: number | null;
+  paused: boolean;
+  rules: { usd: number; min_deposit_usd: number; daily_usd: number; every_hours: number };
+  paid_24h: { count: number; usd: number };
+  paid_7d: { count: number; usd: number };
+  paid_all: { count: number; usd: number };
+  sending: number;
+  failed: number;
+}
+
+function cashbackSection(c: CashbackTotals): string {
+  const usdt = (n: number) => `${Number(n.toFixed(6))} USDT`;
+  const r = c.rules;
+  const low = c.wallet_usdt !== null && c.wallet_usdt < r.usd * 10;
+  return `
+  <section aria-labelledby="cashback">
+    <h2 id="cashback">Cashback</h2>
+    <div class="card">${table(
+      ["Measure", "24 hours", "7 days", "All time"],
+      [
+        ["Cashbacks paid", count(c.paid_24h.count), count(c.paid_7d.count), count(c.paid_all.count)],
+        ["USDT paid", usdt(c.paid_24h.usd), usdt(c.paid_7d.usd), usdt(c.paid_all.usd)],
+      ],
+    )}</div>
+    <ul class="notes">
+      <li>The cashback wallet <code>${c.wallet}</code> holds ${c.wallet_usdt === null ? "an unknown amount of" : usdt(c.wallet_usdt)} on Celo${low || c.paused ? ". <strong>Top it up: cashback stops when it runs out.</strong>" : "."} Its network fees come out of the same USDT.</li>
+      <li>Each deposit of $${r.min_deposit_usd} or more earns ${r.usd} USDT, once every ${r.every_hours} hours per wallet, and at most $${r.daily_usd} is paid in any 24 hours.</li>
+      ${c.sending || c.failed ? `<li>${plural(c.sending, "cashback")} still being sent, ${plural(c.failed, "cashback")} failed on Celo.</li>` : ""}
+    </ul>
+  </section>`;
+}
+
+export function renderTotals(t: Totals, cashback?: CashbackTotals): string {
   const all = t.periods.all;
   const stamp = new Intl.DateTimeFormat("en-GB", { timeZone: "Africa/Lagos", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(t.at * 1000));
   const problems = [
@@ -329,6 +364,8 @@ export function renderTotals(t: Totals): string {
       )}</div>
     </div>
   </section>
+
+  ${cashback ? cashbackSection(cashback) : ""}
 
   <section aria-labelledby="reading">
     <h2 id="reading">How to read this</h2>

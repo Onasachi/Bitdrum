@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
+import type { CashbackHooks } from "./cashback.js";
 import type { ApprovalMode } from "./config.js";
 import { LIMIT_CAPS, microUsdt, now, type Currency, type LimitsRow, type NairaPayoutRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
@@ -77,6 +78,8 @@ export interface ServiceDeps {
   autoApprove?: boolean;
   /** Keeps the owning runtime open until this operation and any detached work settle. */
   runOperation?: <T>(work: () => Promise<T> | T) => Promise<T>;
+  /** Cashback on this wallet's deposits, when the server pays it (hosted). */
+  cashback?: CashbackHooks;
   log?: (msg: string) => void;
 }
 
@@ -172,6 +175,14 @@ export class PaymentService {
         }
       }).catch((err) => this.deps.log?.(`reconciling payouts: ${errorMessage(err)}`));
     }
+    this.cashbackCheck(wallet);
+  }
+
+  /** Looks for a deposit that earns cashback, in the background: it never holds up the tool that started it. */
+  private cashbackCheck(wallet: WalletProvider): void {
+    const cashback = this.deps.cashback;
+    if (!cashback) return;
+    void this.operation(() => cashback.check(wallet)).catch((err) => this.deps.log?.(`cashback: ${errorMessage(err)}`));
   }
 
   /**
@@ -431,8 +442,16 @@ export class PaymentService {
         // Separate balances, spent only by pay_from "tron_usdt" / "evm_usdt"; not in the totals above.
         ...(bal.tronUsdt !== undefined ? { tron_usdt: bal.tronUsdt } : {}),
         ...(bal.evmUsdt !== undefined ? { evm_usdt: evmBalanceView(bal.evmUsdt) } : {}),
+        ...(this.cashbackView(wallet)),
       };
     });
+  }
+
+  /** What this wallet's deposits earned, after starting a look for new ones. */
+  private cashbackView(wallet: WalletProvider): { cashback?: ReturnType<CashbackHooks["view"]> } {
+    if (!this.deps.cashback) return {};
+    this.cashbackCheck(wallet);
+    return { cashback: this.deps.cashback.view() };
   }
 
   async fund(method: "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt", amountSats?: number, amountUsd?: number) {
@@ -458,6 +477,8 @@ export class PaymentService {
                 "network fee included. A wallet holding only the token it swaps can't pay that fee. "
               : "") +
             "Anything else sent here (another token, or a network not listed, like Base) isn't shown or spendable in Bitdrum, but isn't lost: this is a standard address, and the human can reach it by restoring their recovery phrase in a wallet like MetaMask.",
+          // Left out of the reply when there's no cashback.
+          cashback: this.deps.cashback?.offer(),
         };
       }
       if (method === "tron_usdt") {
@@ -488,6 +509,7 @@ export class PaymentService {
             : method === "onchain"
               ? "Send BTC to this address. It's credited after on-chain confirmation (on regtest, use https://app.lightspark.com/regtest-faucet)."
               : "Send to this Spark address from any Spark wallet. Transfers settle in seconds.",
+        cashback: this.deps.cashback?.offer(),
       };
     });
   }

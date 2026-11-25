@@ -382,6 +382,23 @@ export interface WalletPaymentUpdate {
 
 export type FundingMethod = "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt";
 
+/** Money that came into the wallet from outside: a deposit, never a conversion between its own balances. */
+export interface IncomingPayment {
+  /** Unique and stable, e.g. "spark:<payment id>" or "evm:celo:<tx hash>:<log index>". */
+  key: string;
+  via: "lightning" | "spark" | "bitcoin" | "evm";
+  /** EVM deposits: the chain, by Bitdrum name. */
+  chain?: string;
+  /** "sats", "USDB", or a token symbol. */
+  asset: string;
+  /** In `asset`'s whole units (sats for sats). */
+  amount: number;
+  /** What it was worth in dollars when it came in, or null when Bitdrum can't tell. */
+  usd: number | null;
+  /** Unix seconds. */
+  at: number;
+}
+
 /** An on-chain deposit the wallet hasn't claimed into its balance yet. */
 export interface PendingDeposit {
   txid: string;
@@ -443,5 +460,7 @@ export interface WalletProvider {
   /** Claims paying at most `maxFeeSats`. Returns whether it settled or was only submitted. */
   claimDeposit(txid: string, vout: number, maxFeeSats: number): Promise<"settled" | "submitted" | "deferred">;
   onPaymentUpdate(listener: (update: WalletPaymentUpdate) => void): void;
+  /** Lightning, Spark and on-chain Bitcoin deposits since `since` (unix seconds), oldest first. Conversions to and from Bitcoin USD aren't deposits. */
+  receivedSince?(since: number): Promise<IncomingPayment[]>;
   close(): Promise<void>;
 }

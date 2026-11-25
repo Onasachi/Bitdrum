@@ -21,6 +21,7 @@ import type {
   Balance,
   DepositClaimQuote,
   FundingMethod,
+  IncomingPayment,
   PendingDeposit,
   FundingRequest,
   ParsedDestination,
@@ -327,6 +328,25 @@ export class BreezWallet implements WalletProvider {
     });
     const lnAddress = method === "lightning" ? (await this.sdk.getLightningAddress())?.lightningAddress : undefined;
     return { method, paymentRequest: res.paymentRequest, feeSats: Number(res.fee), lightningAddress: lnAddress };
+  }
+
+  async receivedSince(since: number): Promise<IncomingPayment[]> {
+    const { payments } = await this.sdk.listPayments({ typeFilter: ["receive"], statusFilter: ["completed"], fromTimestamp: since, sortAscending: true, limit: 100 });
+    const rate = payments.length > 0 ? await this.btcUsdRate().catch(() => null) : null;
+    return payments.flatMap((p): IncomingPayment[] => {
+      // A leg of a conversion between this wallet's own balances (holding Bitcoin USD, or a payout's refund) isn't money coming in.
+      if (p.details && "conversionInfo" in p.details && p.details.conversionInfo) return [];
+      const at = Number(p.timestamp);
+      if (p.method === "token") {
+        if (p.details?.type !== "token" || p.details.metadata.identifier !== USDB.tokenIdentifier) return [];
+        const usd = Number(p.amount) / 10 ** p.details.metadata.decimals;
+        return [{ key: `spark:${p.id}`, via: "spark", asset: "USDB", amount: usd, usd, at }];
+      }
+      const via = p.method === "lightning" ? "lightning" : p.method === "spark" ? "spark" : p.method === "deposit" ? "bitcoin" : undefined;
+      if (!via) return [];
+      const sats = Number(p.amount);
+      return [{ key: `spark:${p.id}`, via, asset: "sats", amount: sats, usd: rate === null ? null : (sats * rate) / 1e8, at }];
+    });
   }
 
   async setStableBalance(enabled: boolean): Promise<void> {

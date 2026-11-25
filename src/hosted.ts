@@ -8,6 +8,7 @@ import { UserError, errorMessage } from "./errors.js";
 import { PasskeyBridge, type Prompt } from "./passkey/bridge.js";
 import { PasskeyKeys, approvalKeyHash, checkApproval, identifyPasskey, olderRecoveryParams, readPasskeyRecord, recoveryParams, recoveryRecord, sameApprovalKey, updatePasskeyRecord, type PasskeyIdentity } from "./passkey/index.js";
 import type { RecoverySource } from "./passkey/recovery.js";
+import type { CashbackProgram } from "./cashback.js";
 import { createRuntime, log, type Runtime } from "./runtime.js";
 import type { WalletSource } from "./totals.js";
 import { passkeyDerivation } from "./wallet/index.js";
@@ -125,6 +126,8 @@ export interface HubOptions {
   maxActive: number;
   /** Close a wallet after this long without use. */
   idleMs: number;
+  /** Cashback on users' deposits. The operator's own wallet doesn't earn it. */
+  cashback?: CashbackProgram;
 }
 
 interface Active {
@@ -200,7 +203,8 @@ export class Hub {
     if (this.slots >= this.opts.maxActive) throw new Error("Bitdrum is at capacity right now. Try again in a few minutes.");
     this.slots++;
     try {
-      const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id), hostedUser: id }, { origin: this.opts.origin, signup });
+      const cashback = id === OWNER_ID ? undefined : this.opts.cashback;
+      const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id), hostedUser: id }, { origin: this.opts.origin, signup, ...(cashback ? { cashback } : {}) });
       if (rt.passkeys) this.bridges.set(rt.passkeys.bridge.sessionToken, rt.passkeys.bridge);
       this.active.set(id, { rt, lastUsed: Date.now(), onEvict: new Set() });
       return rt;

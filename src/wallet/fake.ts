@@ -6,6 +6,7 @@ import type {
   Balance,
   FundingMethod,
   FundingRequest,
+  IncomingPayment,
   DepositClaimQuote,
   ParsedDestination,
   PayoutRoute,
@@ -48,6 +49,8 @@ export interface FakeWalletOptions {
 export class FakeWallet implements WalletProvider {
   readonly name = "fake";
   sats: number;
+  /** Deposits the wallet has seen, for tests: `receivedSince` returns those at or after its time. */
+  received: IncomingPayment[] = [];
   stableUsd = 0;
   stableActive = false;
   rate: number;
@@ -154,6 +157,10 @@ export class FakeWallet implements WalletProvider {
   async findPayment(ref: PaymentRef): Promise<SentPayment | undefined> {
     if (this.lookupFails) throw new Error("wallet unreachable");
     return this.byKey.get(ref.idempotencyKey);
+  }
+
+  async receivedSince(since: number): Promise<IncomingPayment[]> {
+    return this.received.filter((p) => p.at >= since).sort((a, b) => a.at - b.at);
   }
 
   async receive(method: FundingMethod, amountSats?: number): Promise<FundingRequest> {

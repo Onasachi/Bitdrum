@@ -6,6 +6,7 @@ import type {
   Balance,
   FundingMethod,
   FundingRequest,
+  IncomingPayment,
   ParsedDestination,
   PaymentRef,
   PayoutRoute,
@@ -118,6 +119,10 @@ export class WithTronUsdt implements WalletProvider {
     // Refused before submission: it didn't leave, which is what undefined means here.
     if (s.status === "failed" && !s.txHash && this.tron.notSent(key)) return undefined;
     return toSent(key, s);
+  }
+
+  receivedSince(since: number): Promise<IncomingPayment[]> {
+    return this.base.receivedSince ? this.base.receivedSince(since) : Promise.resolve([]);
   }
 
   receive(method: FundingMethod, amountSats?: number, description?: string): Promise<FundingRequest> {
