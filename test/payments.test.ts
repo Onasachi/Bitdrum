@@ -392,7 +392,8 @@ describe("cross-chain stablecoin payouts", () => {
     expect(payee.payout).toEqual({ chain: "base", asset: "USDC" });
 
     const quote = await t.service.quote({ payee: "Kofi", amount: 20, currency: "usd" });
-    expect(quote.amount_sats).toBe(20_000);
+    // Funded from sats, so a Bitcoin payment: quoted in sats.
+    expect(quote).toMatchObject({ amount_sats: 20_000 });
     expect(quote.payout).toMatchObject({ chain: "base", asset: "USDC", estimated_out: 19.84, service_fee: 0.16, partner_fee_pct: 0.5 });
     expect(quote.summary).toContain("Recipient gets: ≈ 19.84 USDC on base");
 

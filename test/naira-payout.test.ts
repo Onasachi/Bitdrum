@@ -501,7 +501,10 @@ describe("a Naira payout", () => {
   it("counts against the hard spending limits, at quote and again at send", async () => {
     const over = await setup();
     over.store.db.prepare("UPDATE limits SET per_tx_sats = 1000, daily_sats = 1000, require_confirm_above_sats = 0").run();
-    await expect(over.svc.quoteNairaPayout(REQ)).rejects.toThrow(/per-payment limit/);
+    // A payout moves cNGN, not sats: the refusal reads in dollars.
+    const refused = await over.svc.quoteNairaPayout(REQ).then(() => "", (err: Error) => err.message);
+    expect(refused).toMatch(/^blocked by policy: about \$[\d,.]+ is over the per-payment limit of about \$[\d,.]+\./);
+    expect(refused).not.toContain("sats");
 
     const s = await setup();
     await start(s);
@@ -511,7 +514,8 @@ describe("a Naira payout", () => {
     s.store.db.prepare("UPDATE limits SET daily_sats = ?, per_tx_sats = ?, require_confirm_above_sats = 0").run(spent, spent);
     const out = (await s.svc.nairaPayout(next.payout_id)) as unknown as View;
     expect(out.status).toBe("failed");
-    expect(out.error).toMatch(/daily limit/);
+    expect(out.error).toMatch(/^blocked by policy: daily limit is about \$[\d,.]+, about \$[\d,.]+ left today, this payment needs about \$[\d,.]+ including fees/);
+    expect(out.error).not.toContain("sats");
     expect(s.chain.sent).toHaveLength(1);
   });
 

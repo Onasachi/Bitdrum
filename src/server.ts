@@ -400,7 +400,8 @@ export function createServer(rt: Runtime): McpServer {
 
   tool(
     "quote_payment",
-    "Price a payment before sending: resolves the destination, converts USD to sats, estimates fees (and, for stablecoin payouts, what the recipient receives) and checks spending limits. Moves no money.",
+    "Price a payment before sending: resolves the destination, converts USD to sats, estimates fees (and, for stablecoin payouts, what the recipient receives) and checks spending limits. Moves no money. " +
+      "A payment from the EVM or Tron USDT balance is quoted in USDT, with its share of the limits in dollars and nothing in sats.",
     {
       payee: z.string().optional().describe("Saved payee id or name"),
       destination: z.string().optional().describe("Lightning address, BOLT11 invoice, LNURL, Spark address or stablecoin address (instead of payee)"),

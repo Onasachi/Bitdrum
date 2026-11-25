@@ -7,7 +7,7 @@ import { UserError, errorMessage } from "./errors.js";
 import type { NairaSender } from "./naira-sender.js";
 import type { PageReply, Prompt, PromptRow } from "./passkey/bridge.js";
 import { NO_ID_DAILY_CAP, evaluatePayment, loosensLimits } from "./policy.js";
-import { fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
+import { SATS_PER_BTC, fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
@@ -986,8 +986,10 @@ export class PaymentService {
       const sent = store.noIdSentSince(now() - 86_400);
       if (sent + microUsdt(q.route.totalUnits, q.route.decimals) > NO_ID_DAILY_CAP) throw new UserError(overNoIdCap(sent));
     }
-    const amountSats = Math.max(1, usdToSats(q.amountUsd, await wallet.btcUsdRate()));
-    const decision = evaluatePayment({ amountSats, feeSats: 0, spentLast24h: store.spentSince(now() - 86_400), isApprovedPayee: false, limits: this.limits() });
+    const rate = await wallet.btcUsdRate();
+    const amountSats = Math.max(1, usdToSats(q.amountUsd, rate));
+    // A payout moves cNGN or USDT, so its limits read in dollars.
+    const decision = evaluatePayment({ amountSats, feeSats: 0, spentLast24h: store.spentSince(now() - 86_400), isApprovedPayee: false, limits: this.limits(), fmt: rate > 0 ? inDollars(rate) : undefined });
     if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent. Only the human can raise limits (set_limits needs their approval).`);
     const at = now();
     const row: NairaPayoutRow = {
@@ -1070,7 +1072,7 @@ export class PaymentService {
         throw new UserError("This approval came too late. Nothing was sent. Quote again.");
       }
       // Limits again at send time: other payments may have gone out while this one waited.
-      const decision = evaluatePayment({ amountSats: row.amount_sats, feeSats: 0, spentLast24h: store.spentSince(now() - 86_400, row.id), isApprovedPayee: false, limits: this.limits() });
+      const decision = evaluatePayment({ amountSats: row.amount_sats, feeSats: 0, spentLast24h: store.spentSince(now() - 86_400, row.id), isApprovedPayee: false, limits: this.limits(), fmt: nairaLimitFmt(row) });
       if (!decision.allowed) {
         if (store.transitionNairaPayout(row.id, "awaiting_approval", "failed")) store.updateNairaPayout(row.id, { error: `${decision.reason}. Nothing was sent.` });
         return this.nairaPayoutView(store.getNairaPayout(row.id)!);
@@ -1263,6 +1265,7 @@ export class PaymentService {
         isApprovedPayee: savedPayee?.approved_at != null && savedPayee.destination === dest.value &&
           (dest.type !== "crosschain_address" || (savedPayee.payout_chain === prepared.payout?.chain && savedPayee.payout_asset === prepared.payout?.asset)),
         limits: this.limits(),
+        fmt: (fromTron || fromEvm) && rate ? inDollars(rate) : undefined,
       });
       if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent. Only the human can raise limits (set_limits needs their approval).`);
 
@@ -1283,6 +1286,25 @@ export class PaymentService {
         status: "open",
       };
       store.insertQuote(row);
+      const ledger = ledgerOf(row);
+      if (ledger !== "bitcoin") {
+        // From a USDT balance: the USDT, its network and fee, and the limits in dollars. Sats are the Bitcoin balance's alone.
+        const limitsUsd = limitUsd(row);
+        return {
+          quote_id: row.id,
+          balance: ledger,
+          payee: savedPayee ? { payee_id: savedPayee.id, name: savedPayee.name } : null,
+          to: row.destination,
+          network: ledger === "evm" ? chainName(row.payout_chain) : "Tron",
+          amount: `${row.payout_estimated_out} USDT`,
+          network_fee: usdtFee(null, row, ledger),
+          ...(limitsUsd === null ? {} : { counts_toward_limits: `≈ ${fmtUsd(limitsUsd)}` }),
+          payout: this.payoutView(row),
+          expires_at: iso(row.expires_at),
+          needs_human_approval: decision.needsConfirmation,
+          summary: this.describe(row, savedPayee?.name),
+        };
+      }
       return {
         quote_id: row.id,
         payee: savedPayee ? { payee_id: savedPayee.id, name: savedPayee.name } : null,
@@ -1320,6 +1342,7 @@ export class PaymentService {
         spentLast24h: store.spentSince(now() - 86_400),
         isApprovedPayee: this.isApprovedPayee(quote),
         limits: this.limits(),
+        fmt: limitFmt(quote),
       });
       if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent.`);
 
@@ -1459,7 +1482,7 @@ export class PaymentService {
     const title = `Bitdrum ${LEDGER_NAMES[ledger]} receipt`;
     const network = ledger === "evm" ? chainName(q.payout_chain) : "Tron";
     const amount = p.payout_delivered ?? q.payout_estimated_out;
-    const fee = usdtFee(p, q, ledger);
+    const fee = usdtFee(p.payout_fee_paid, q, ledger);
     const lines = [
       title,
       "-".repeat(title.length),
@@ -1718,6 +1741,7 @@ export class PaymentService {
         spentLast24h: store.spentSince(now() - 86_400, paymentId),
         isApprovedPayee: this.isApprovedPayee(quote),
         limits: this.limits(),
+        fmt: limitFmt(quote),
       });
       if (!decision.allowed) return fail(decision.reason);
 
@@ -1876,7 +1900,7 @@ export class PaymentService {
           label: "Network fee",
           value: `at most ${fmtGas(q.payout_service_fee)} ${q.payout_fee_asset}${usd === null ? "" : usd < 0.01 ? " (under $0.01)" : ` (≈ ${fmtUsd(usd)})`}, paid from the same address`,
         },
-        { label: "Counts toward limits", value: `≈ ${fmtSats(q.amount_sats + q.fee_sats)}` },
+        ...countsToward(q),
         ...(note ? [{ label: "Note", value: note }] : []),
         ...(q.memo ? [{ label: "Memo", value: q.memo }] : []),
       ];
@@ -1887,7 +1911,7 @@ export class PaymentService {
         { label: "To", value: payeeName ? `${payeeName} (saved payee)` : "Not a saved payee" },
         { label: "Address", value: `${q.destination} (Tron)` },
         { label: "Network fee", value: `${q.payout_service_fee} USDT (GasFree, at most this)` },
-        { label: "Counts toward limits", value: `≈ ${fmtSats(q.amount_sats + q.fee_sats)}` },
+        ...countsToward(q),
         ...(q.memo ? [{ label: "Memo", value: q.memo }] : []),
       ];
     }
@@ -2069,14 +2093,38 @@ function ledgerOf(q: QuoteRow): Ledger {
   return own === "evm_usdt" ? "evm" : own === "tron_usdt" ? "tron" : "bitcoin";
 }
 
+/** Limit figures in dollars, at a quote's BTC price. Limits are kept in sats, which only the Bitcoin balance shows. */
+const inDollars = (rate: number) => (sats: number) => `about ${fmtUsd(satsToUsd(sats, rate))}`;
+
+/** How a payment's limit figures read: in sats from the Bitcoin balance, in dollars from a USDT balance. */
+function limitFmt(q: QuoteRow): ((sats: number) => string) | undefined {
+  return ownSource(q) && q.btc_usd_rate ? inDollars(q.btc_usd_rate) : undefined;
+}
+
+/** What a payment counts toward the spending limits, fees included, in dollars at its quote's BTC price. */
+function limitUsd(q: QuoteRow): number | null {
+  return q.btc_usd_rate ? satsToUsd(q.amount_sats + q.fee_sats, q.btc_usd_rate) : null;
+}
+
+/** A Naira payout's limit figures, in dollars at the BTC price it was quoted at. */
+function nairaLimitFmt(r: NairaPayoutRow): ((sats: number) => string) | undefined {
+  return r.amount_usd !== null && r.amount_usd > 0 && r.amount_sats > 0 ? inDollars((r.amount_usd * SATS_PER_BTC) / r.amount_sats) : undefined;
+}
+
+/** The approval row for a payment from a USDT balance: its share of the limits, in dollars. */
+function countsToward(q: QuoteRow): PromptRow[] {
+  const usd = limitUsd(q);
+  return usd === null ? [] : [{ label: "Counts toward limits", value: `≈ ${fmtUsd(usd)}` }];
+}
+
 function approvedBy(p: PaymentRow): string {
   return p.approval === "auto" ? "policy (saved payee under auto-approve threshold)" : `human (${p.approval})`;
 }
 
-/** What a USDT payment's network fee cost, or the approved ceiling until the chain reports it. */
-function usdtFee(p: PaymentRow, q: QuoteRow, ledger: UsdtLedger): string {
+/** What a USDT payment's network fee cost (`paid`, in wei), or the approved ceiling until the chain reports it. */
+function usdtFee(paid: string | null, q: QuoteRow, ledger: UsdtLedger): string {
   if (ledger === "tron") return `${q.payout_service_fee} USDT (GasFree)`;
-  if (p.payout_fee_paid !== null) return `${fmtGas(Number(BigInt(p.payout_fee_paid)) / 1e18)} ${q.payout_fee_asset}`;
+  if (paid !== null) return `${fmtGas(Number(BigInt(paid)) / 1e18)} ${q.payout_fee_asset}`;
   return `at most ${fmtGas(q.payout_service_fee)} ${q.payout_fee_asset}`;
 }
 
@@ -2105,7 +2153,7 @@ function usdtListItem(p: PaymentRow, q: QuoteRow, payee: string | null, ledger: 
     to: q.destination,
     network: ledger === "evm" ? chainName(q.payout_chain) : "Tron",
     amount: `${p.payout_delivered ?? q.payout_estimated_out} USDT`,
-    network_fee: usdtFee(p, q, ledger),
+    network_fee: usdtFee(p.payout_fee_paid, q, ledger),
     tx_hash: p.payout_tx_hash,
     memo: q.memo,
     created_at: iso(p.created_at),

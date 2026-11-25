@@ -15,6 +15,8 @@ export interface PolicyInput {
   /** Destination is a saved payee the human approved to be paid without asking. */
   isApprovedPayee: boolean;
   limits: LimitsRow;
+  /** How a reason writes amounts. Sats by default; a payment from a USDT balance reads its limits in dollars. */
+  fmt?: (sats: number) => string;
 }
 
 export type PolicyDecision =
@@ -27,7 +29,7 @@ export type PolicyDecision =
  * the agent can save payees, so being saved alone earns no trust.
  */
 export function evaluatePayment(input: PolicyInput): PolicyDecision {
-  const { amountSats, feeSats, spentLast24h, isApprovedPayee, limits } = input;
+  const { amountSats, feeSats, spentLast24h, isApprovedPayee, limits, fmt = fmtSats } = input;
   const total = amountSats + feeSats;
   // Comparisons with NaN, or a negative fee from a malformed provider
   // response, must never turn a hard spending limit into an allowance.
@@ -42,14 +44,14 @@ export function evaluatePayment(input: PolicyInput): PolicyDecision {
   if (amountSats > limits.per_tx_sats) {
     return {
       allowed: false,
-      reason: `blocked by policy: ${fmtSats(amountSats)} is over the per-payment limit of ${fmtSats(limits.per_tx_sats)}`,
+      reason: `blocked by policy: ${fmt(amountSats)} is over the per-payment limit of ${fmt(limits.per_tx_sats)}`,
     };
   }
   if (spentLast24h + total > limits.daily_sats) {
     const left = Math.max(0, limits.daily_sats - spentLast24h);
     return {
       allowed: false,
-      reason: `blocked by policy: daily limit is ${fmtSats(limits.daily_sats)}, ${fmtSats(left)} left today, this payment needs ${fmtSats(total)} including fees`,
+      reason: `blocked by policy: daily limit is ${fmt(limits.daily_sats)}, ${fmt(left)} left today, this payment needs ${fmt(total)} including fees`,
     };
   }
   if (isApprovedPayee && amountSats <= limits.require_confirm_above_sats) {
@@ -59,7 +61,7 @@ export function evaluatePayment(input: PolicyInput): PolicyDecision {
     allowed: true,
     needsConfirmation: true,
     reason: isApprovedPayee
-      ? `amount is above the auto-approve threshold of ${fmtSats(limits.require_confirm_above_sats)}`
+      ? `amount is above the auto-approve threshold of ${fmt(limits.require_confirm_above_sats)}`
       : "destination is not a payee the human approved for payments without asking",
   };
 }

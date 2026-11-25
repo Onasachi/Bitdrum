@@ -192,7 +192,9 @@ describe("paying from the Tron USDT balance", () => {
     expect(routes.routes[0]).toMatchObject({ chain: "tron", asset: "USDT", provider: TRON_USDT_PROVIDER, pay_from: "tron_usdt" });
 
     const quote = await service.quote({ destination: TO, amount: 20, currency: "usd", pay_from: "tron_usdt" });
-    expect(quote.amount_sats).toBe(20_000);
+    // The 1 USDT fee counts toward the limits too, in dollars like the rest: nothing in sats.
+    expect(quote).toMatchObject({ balance: "tron", network: "Tron", amount: "20 USDT", network_fee: "1 USDT (GasFree)", counts_toward_limits: "≈ $21.00" });
+    expect(JSON.stringify(quote)).not.toContain("sats");
     expect(quote.payout).toMatchObject({ estimated_out: 20, service_fee: 1, service_fee_asset: "USDT", partner_fee_pct: 0, paid_from: "tron_usdt" });
     expect(quote.summary).toContain("Amount: 20 USDT from your Tron USDT balance");
     expect(quote.summary).toContain("Network fee: 1 USDT (GasFree, at most this)");

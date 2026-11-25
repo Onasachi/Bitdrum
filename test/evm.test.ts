@@ -11,6 +11,7 @@ import { FakeWallet } from "../src/wallet/fake.js";
 import { EVM_CHAINS, EVM_CHAIN_IDS, EVM_USDT_PROVIDER, withVariants, type EvmChain } from "../src/wallet/evm-chains.js";
 import { CIP64_TYPE, cip64Serialized, parseCip64, type SignedCip64 } from "../src/wallet/celo-tx.js";
 import { UserError } from "../src/errors.js";
+import type { Prompt } from "../src/passkey/bridge.js";
 import { EvmUsdt, RpcError, evmMasterSeed, feeChoice, gasToWei, roundUpFee, usdtUnits, wdkSigner, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
 import { WithEvmUsdt } from "../src/wallet/with-evm.js";
 
@@ -658,7 +659,9 @@ describe("paying from the EVM USDT balance", () => {
     expect(routes.note).toContain('pay_from "evm_usdt"');
 
     const quote = await service.quote({ destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "plasma" });
-    expect(quote.amount_sats).toBe(5_000);
+    // Quoted in USDT, as its receipt is: its share of the limits in dollars, and nothing in sats.
+    expect(quote).toMatchObject({ balance: "evm", to: TO, network: "Plasma", amount: "5 USDT", network_fee: "at most 0.000137 XPL", counts_toward_limits: "≈ $5.00" });
+    expect(JSON.stringify(quote)).not.toContain("sats");
     expect(quote.payout).toMatchObject({ chain: "plasma", estimated_out: 5, service_fee: 0.000137, service_fee_asset: "XPL", partner_fee_pct: 0, paid_from: "evm_usdt" });
     expect(quote.summary).toContain("Amount: 5 USDT from your EVM USDT balance on Plasma");
     expect(quote.summary).toContain("Network fee: at most 0.000137 XPL (under $0.01), paid from the same address");
@@ -666,6 +669,8 @@ describe("paying from the EVM USDT balance", () => {
     // The sats balance is 0: this payment doesn't need it.
     const pending = await service.pay(quote.quote_id);
     expect(channel.body).toContain("5 USDT from your EVM USDT balance on Plasma");
+    expect(channel.body).toContain("Counts toward limits: ≈ $5.00");
+    expect(channel.body).not.toContain("sats");
     const sent = await service.confirm(pending.payment_id, channel.last!);
     expect(sent.status).toBe("pending");
     expect(chain.mempool.size).toBe(1);
@@ -712,6 +717,25 @@ describe("paying from the EVM USDT balance", () => {
     expect(svc.receipt(usdt.payment_id).text).toMatch(/^Bitdrum EVM receipt/);
     expect(svc.receipt(usdt.payment_id).text).not.toContain("sats");
     expect(svc.hasPayments()).toBe(true);
+  });
+
+  it("puts no sats on the approval page, or in a limit refusal at quote or send time", async () => {
+    const pay = { destination: TO, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "plasma" } as const;
+    const prompts: Prompt[] = [];
+    const passkey = { approve: async (p: Prompt) => { prompts.push(p); throw new UserError("The human declined the payment."); } };
+    const onPage = new PaymentService({ store, wallet: async () => wallet, approvalMode: "auto", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [], passkey });
+    onPage.attachWallet(wallet);
+    await expect(onPage.pay((await onPage.quote(pay)).quote_id)).rejects.toThrow(/declined/);
+    expect(prompts[0]!.rows).toContainEqual({ label: "Counts toward limits", value: "≈ $5.00" });
+    expect(JSON.stringify(prompts[0])).not.toContain("sats");
+
+    // Limits are kept in sats; a USDT payment reads them in dollars. 1,000 sats is $1 at $100,000 a bitcoin.
+    const pending = await service.pay((await service.quote(pay)).quote_id);
+    store.db.prepare("UPDATE limits SET per_tx_sats = 1000, daily_sats = 1000, require_confirm_above_sats = 0").run();
+    const sent = await service.confirm(pending.payment_id, channel.last!);
+    expect(sent).toMatchObject({ status: "failed", error: "blocked by policy: about $5.00 is over the per-payment limit of about $1.00" });
+    await expect(service.quote(pay)).rejects.toThrow(/^blocked by policy: about \$5\.00 is over the per-payment limit of about \$1\.00\. Nothing was sent/);
+    expect(chain.broadcasts).toBe(0);
   });
 
   it("needs a dollar amount, an EVM address and a chain it pays on", async () => {
