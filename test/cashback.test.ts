@@ -310,6 +310,29 @@ describe("cashback on token deposits", () => {
     expect(chain.searches.every(([a, b]) => b - a + 1 <= 5_000)).toBe(true);
   });
 
+  it("searches smaller ranges when the node refuses one, and gives up on other errors", async () => {
+    const { program, payer, chain, clock, log } = setup({ chain: true });
+    clock.now += 8_000;
+    chain.head += 8_000;
+    // This node answers 1,000 blocks at most, not the 5,000 configured.
+    chain.range = 1_000;
+    chain.transfer({ token: CELO_USDT, from: EXCHANGE, to: ME, units: 3_000_000n, ago: 2_000 });
+    await program.check("u1", wallet(ME));
+    expect(payer.paid).toHaveLength(1);
+    expect(chain.searches.every(([a, b]) => b - a + 1 <= 1_000)).toBe(true);
+
+    const other = setup({ chain: true });
+    other.clock.now += 600;
+    other.chain.head += 600;
+    other.chain.transfersTo = async () => {
+      throw new Error("fetch failed");
+    };
+    await other.program.check("u1", wallet(ME));
+    expect(other.payer.paid).toHaveLength(0);
+    expect(other.log.join("\n")).toContain("cashback: searching celo: fetch failed");
+    expect(log.join("\n")).not.toContain("searching celo");
+  });
+
   it("values other tokens at the market price", async () => {
     const prices: Record<string, number> = { cNGN: 1 / 1_430, G$: 0.000114 };
     const { program, payer, chain, clock } = setup({ chain: true, price: async (_c, symbol) => prices[symbol]! });

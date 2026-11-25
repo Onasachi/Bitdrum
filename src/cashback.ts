@@ -41,6 +41,8 @@ const PAUSE_SECS = 30 * 60;
 const SETTLE_EVERY_MS = 60_000;
 /** A reservation with nothing signed for it this long after is dropped: the process stopped before paying. */
 const UNSIGNED_AFTER_SECS = 600;
+/** The narrowest search, in blocks, before a node's refusal is given up on. */
+const MIN_RANGE = 50;
 const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 /** Worth a dollar each. Other tokens are valued at the independent market price. */
 const DOLLARS = new Set(["USDT", "USDC", "USAT"]);
@@ -425,9 +427,20 @@ export class CashbackProgram {
     const atSince = head.number - Math.ceil(((head.timestamp - since) / c.scan.blockSecs) * 1.1) - 10;
     const cursor = this.cursor(userId, chain);
     let from = Math.max(0, atSince, cursor === undefined ? 0 : cursor + 1);
+    let range = c.scan.range;
     while (from <= head.number) {
-      const until = Math.min(from + c.scan.range - 1, head.number);
-      const logs = await c.reader.transfersTo(tokens.map((t) => t.address), to, from, until);
+      const until = Math.min(from + range - 1, head.number);
+      let logs: TransferLog[];
+      try {
+        logs = await c.reader.transfersTo(tokens.map((t) => t.address), to, from, until);
+      } catch (err) {
+        // A node refusing the span, or the number of results (publicnode stops at 20,000), answers for a smaller one.
+        if (err instanceof RpcError && range > MIN_RANGE) {
+          range = Math.max(MIN_RANGE, Math.floor(range / 2));
+          continue;
+        }
+        throw err;
+      }
       for (const log of logs.sort((a, b) => a.block - b.block || a.index - b.index)) {
         const deposit = await this.evmDeposit(chain, c.reader, log, to, byAddress, since);
         if (deposit) {
