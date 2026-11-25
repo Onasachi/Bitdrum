@@ -100,4 +100,13 @@ describe("the supported swaps page", () => {
     expect(off).not.toContain("Naira");
     expect(off).not.toContain("<!--naira-->");
   });
+
+  it("reads cleanly whichever of swaps and payouts are on", async () => {
+    for (const [swaps, naira] of [[true, true], [true, false], [false, true], [false, false]] as const) {
+      const html = await (await fetch(`${await site(swaps, naira)}/`)).text();
+      const text = html.replace(/<(script|style)>[\s\S]*?<\/\1>/g, " ").replace(/<[^>]+>/g, " ");
+      expect(text).not.toMatch(/[a-z0-9%)]\.[A-Z]/); // no sentences run together where a block was taken out
+      if (!swaps) expect(text).not.toMatch(/\bswaps?\b/i);
+    }
+  });
 });

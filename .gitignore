@@ -8,7 +8,6 @@ coverage/
 !.env.example
 # local wallet data (never commit seeds)
 .bitdrum/
-<<<<<<< HEAD
 
 # Remotion intro video: keep the finished film, not the project that builds it.
 # `video/*` rather than `video/`, so the negations below can still match.
@@ -20,7 +19,6 @@ video/out/*
 !video/out/bitdrum-intro.mp4
 !video/out/bitdrum-poster.png
 !video/out/bitdrum-intro.srt
-=======
+
 # rendered marketing videos (large; re-render with node marketing/videos/render.mjs)
 marketing/videos/out/
->>>>>>> 83aa31b2696c61f307dc8d6471922172a6414b04
