@@ -1,0 +1,612 @@
+<!doctype html>
+<!--
+  Source of bitdrum-kyc-policy.pdf. To render it again from the repo root:
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --disable-gpu \
+    --allow-file-access-from-files --no-pdf-header-footer --generate-pdf-document-outline \
+    --user-data-dir="$(mktemp -d)" --print-to-pdf=output/compliance/bitdrum-kyc-policy.pdf \
+    "file://$PWD/output/compliance/bitdrum-kyc-policy.html"
+  Keep it in step with src/web/privacy.html and with what the code does.
+-->
+<html lang="en-NG">
+<head>
+<meta charset="utf-8">
+<title>Bitdrum KYC Policy · Cracked Studios</title>
+<meta name="author" content="Cracked Studios">
+<meta name="description" content="Know Your Customer (KYC) Policy for Bitdrum, a product of Cracked Studios">
+<style>
+  @font-face {
+    font-family: Archivo;
+    font-style: normal;
+    font-weight: 100 900;
+    font-stretch: 62% 125%;
+    src: url("../../src/web/assets/archivo-latin.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: Archivo;
+    font-style: italic;
+    font-weight: 100 900;
+    font-stretch: 62% 125%;
+    src: url("../../src/web/assets/archivo-latin-italic.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: "JetBrains Mono";
+    font-style: normal;
+    font-weight: 400 700;
+    src: url("../../src/web/assets/jetbrains-mono-latin.woff2") format("woff2");
+  }
+
+  :root {
+    --ink: #17140f;
+    --body: #35302a;
+    --muted: #6b6358;
+    --line: #ddd6cb;
+    --paper: #f5f2ec;
+    --raised: #faf8f4;
+    --gold: #f7931a;
+    --accent: #c45f08;
+    --sans: Archivo, "Helvetica Neue", Arial, sans-serif;
+    --mono: "JetBrains Mono", Menlo, monospace;
+  }
+
+  @page {
+    size: A4;
+    margin: 24mm 20mm 20mm 20mm;
+    @top-left {
+      content: "Bitdrum · Know Your Customer (KYC) Policy";
+      font: 500 7.5pt/1 Archivo, sans-serif;
+      color: #6b6358;
+      vertical-align: bottom;
+      padding-bottom: 5mm;
+    }
+    @top-right {
+      content: "Cracked Studios · crackedstudios.xyz";
+      font: 500 7.5pt/1 Archivo, sans-serif;
+      color: #6b6358;
+      vertical-align: bottom;
+      padding-bottom: 5mm;
+    }
+    @bottom-left {
+      content: "Version 1.0 · 26 November 2026";
+      font: 500 7.5pt/1 Archivo, sans-serif;
+      color: #6b6358;
+      vertical-align: top;
+      padding-top: 5mm;
+    }
+    @bottom-right {
+      content: "Page " counter(page) " of " counter(pages);
+      font: 500 7.5pt/1 Archivo, sans-serif;
+      color: #6b6358;
+      vertical-align: top;
+      padding-top: 5mm;
+    }
+  }
+  @page :first {
+    margin-top: 16mm;
+    @top-left { content: none; }
+    @top-right { content: none; }
+  }
+
+  * { box-sizing: border-box; }
+  html {
+    font-family: var(--sans);
+    font-size: 9.6pt;
+    line-height: 1.5;
+    color: var(--body);
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+    text-rendering: optimizeLegibility;
+  }
+  body { margin: 0; }
+  p { margin: 0; }
+  strong { color: var(--ink); font-weight: 650; }
+  a { color: inherit; text-decoration: none; }
+
+  /* Cover */
+  .brandrow {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 10pt;
+    border-bottom: 2.5pt solid var(--gold);
+  }
+  .lockup { display: flex; align-items: center; gap: 7pt; color: var(--ink); }
+  .lockup img { width: 22pt; height: 22pt; display: block; }
+  .wordmark {
+    font-size: 17pt;
+    font-weight: 850;
+    font-style: italic;
+    font-stretch: 125%;
+    letter-spacing: -0.055em;
+    line-height: 1;
+  }
+  .parent { text-align: right; font-size: 8.4pt; line-height: 1.35; color: var(--muted); }
+  .parent strong { font-weight: 700; }
+  .eyebrow {
+    margin-top: 26pt;
+    font-family: var(--mono);
+    font-size: 7.6pt;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  h1 {
+    margin: 6pt 0 10pt;
+    font-size: 29pt;
+    font-weight: 820;
+    font-stretch: 112%;
+    letter-spacing: -0.03em;
+    line-height: 1.02;
+    color: var(--ink);
+  }
+  .lede { max-width: 33em; font-size: 11.2pt; line-height: 1.45; color: var(--body); }
+
+  .control {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    margin: 20pt 0 0;
+    border-top: 0.75pt solid var(--line);
+    border-left: 0.75pt solid var(--line);
+  }
+  .control div {
+    padding: 6pt 8pt 7pt;
+    border-right: 0.75pt solid var(--line);
+    border-bottom: 0.75pt solid var(--line);
+  }
+  .control dt {
+    font-family: var(--mono);
+    font-size: 6.6pt;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .control dd { margin: 2pt 0 0; font-size: 8.6pt; line-height: 1.35; color: var(--ink); }
+
+  .glance {
+    margin: 18pt 0 6pt;
+    padding: 11pt 14pt 12pt;
+    background: var(--paper);
+    border-left: 3pt solid var(--gold);
+    break-inside: avoid;
+  }
+  .glance h2 { margin: 0 0 5pt; font-size: 11pt; }
+  .glance ul { margin: 0; }
+
+  /* Sections */
+  h2 {
+    margin: 20pt 0 7pt;
+    font-size: 13pt;
+    font-weight: 760;
+    font-stretch: 110%;
+    letter-spacing: -0.015em;
+    line-height: 1.15;
+    color: var(--ink);
+    break-after: avoid;
+  }
+  h2 .num {
+    display: inline-block;
+    min-width: 25pt;
+    font-family: var(--mono);
+    font-size: 9.6pt;
+    font-weight: 600;
+    letter-spacing: 0;
+    color: var(--accent);
+  }
+  .cl {
+    display: grid;
+    grid-template-columns: 25pt 1fr;
+    margin: 0 0 6pt;
+    break-inside: avoid;
+  }
+  /* A table stays on one page with the clause that introduces it, and the
+     approval section stays whole. */
+  .keep, .approval { break-inside: avoid; }
+  .cl > .n {
+    font-family: var(--mono);
+    font-size: 8pt;
+    line-height: 1.85;
+    color: var(--muted);
+  }
+  .lead { color: var(--ink); font-weight: 650; }
+  ul, ol { margin: 4pt 0 0; padding-left: 13pt; }
+  li { margin: 2.5pt 0; padding-left: 1pt; }
+  ul li::marker { color: var(--gold); }
+  ol.alpha { list-style: lower-alpha; }
+  ol.alpha li::marker { color: var(--muted); font-family: var(--mono); font-size: 8pt; }
+  .note { margin: 2pt 0 0 25pt; font-size: 8.2pt; color: var(--muted); }
+
+  /* Tables */
+  .caption {
+    margin: 9pt 0 4pt;
+    font-family: var(--mono);
+    font-size: 7pt;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--muted);
+    break-after: avoid;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0 0 10pt;
+    font-size: 8.5pt;
+    line-height: 1.42;
+  }
+  thead { display: table-header-group; }
+  th {
+    padding: 5pt 6pt;
+    text-align: left;
+    vertical-align: bottom;
+    font-weight: 680;
+    color: var(--ink);
+    background: var(--paper);
+    border-top: 0.75pt solid var(--line);
+    border-bottom: 0.75pt solid var(--line);
+  }
+  td {
+    padding: 5pt 6pt 6pt;
+    vertical-align: top;
+    border-bottom: 0.6pt solid var(--line);
+  }
+  tr { break-inside: avoid; }
+  td:first-child { color: var(--ink); font-weight: 560; }
+  td p + p { margin-top: 2pt; }
+  .facts tr:first-child td { border-top: 0.75pt solid var(--line); }
+  .facts td:first-child { width: 28%; color: var(--muted); font-weight: 500; }
+  .facts td { color: var(--ink); }
+  .risk {
+    display: inline-block;
+    padding: 0.5pt 6pt 1pt;
+    border: 0.75pt solid var(--line);
+    border-radius: 8pt;
+    font-size: 7.8pt;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .mono { font-family: var(--mono); font-size: 0.92em; }
+
+  /* Approval */
+  .sign {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18pt;
+    margin-top: 10pt;
+    break-inside: avoid;
+  }
+  .signbox { padding: 11pt 13pt 4pt; border: 0.75pt solid var(--line); }
+  .signbox .role { margin-bottom: 4pt; font-weight: 700; color: var(--ink); }
+  .field { display: flex; align-items: flex-end; gap: 6pt; height: 25pt; border-bottom: 0.75pt solid var(--muted); }
+  .field span {
+    padding-bottom: 2pt;
+    font-family: var(--mono);
+    font-size: 6.8pt;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .field + .field { margin-top: 3pt; }
+  .end { margin-top: 14pt; font-size: 8.2pt; color: var(--muted); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brandrow">
+    <div class="lockup">
+      <img src="../../src/web/assets/bitdrum-mark.png" alt="">
+      <span class="wordmark">bitdrum</span>
+    </div>
+    <p class="parent">A product of <strong>Cracked Studios</strong><br>crackedstudios.xyz</p>
+  </div>
+  <p class="eyebrow">Compliance policy</p>
+  <h1>Know Your Customer (KYC) Policy</h1>
+  <p class="lede">How Cracked Studios, the parent company of Bitdrum, knows who uses Bitdrum, what it checks for each kind of payment, and what it does when something looks wrong.</p>
+  <dl class="control">
+    <div><dt>Company</dt><dd>Cracked Studios, Kaduna, Nigeria<br>crackedstudios.xyz</dd></div>
+    <div><dt>Product</dt><dd>Bitdrum<br>bitdrum.xyz</dd></div>
+    <div><dt>Version</dt><dd>1.0</dd></div>
+    <div><dt>Date</dt><dd>26 November 2026</dd></div>
+    <div><dt>Policy owner</dt><dd>Compliance Officer</dd></div>
+    <div><dt>Approved by</dt><dd>Management of Cracked Studios (section 15)</dd></div>
+    <div><dt>Next review</dt><dd>By 26 November 2027</dd></div>
+    <div><dt>Contact</dt><dd>supports@crackedstudios.xyz</dd></div>
+  </dl>
+</header>
+
+<section class="glance">
+  <h2>At a glance</h2>
+  <ul>
+    <li>Bitdrum is a product of Cracked Studios, a software company in Kaduna, Nigeria, which runs it and is responsible for this policy.</li>
+    <li>On the hosted service, every payment needs its owner’s passkey approval, apart from small payments the owner has allowed to payees they approved. Every wallet has spending limits, per payment and per 24 hours.</li>
+    <li>To pay a Nigerian bank account, a sender either passes Busha’s ID check or uses the no-ID route, which is capped at 1,000 USDT per wallet in any 24 hours.</li>
+    <li>Bitdrum keeps no identity documents and never saves bank details. The partners that pay banks keep what they need.</li>
+    <li>Warning signs go to the Compliance Officer, who can stop serving a wallet, tell the partner involved and report to the NFIU as the law requires.</li>
+  </ul>
+</section>
+
+<section>
+  <h2><span class="num">1</span>About this policy</h2>
+  <div class="cl"><span class="n">1.1</span><div>This policy sets out how Cracked Studios knows who uses Bitdrum, what it checks for each kind of payment, and what it does when something looks wrong.</div></div>
+  <div class="cl"><span class="n">1.2</span><div>It has three aims:
+    <ul>
+      <li>to keep Bitdrum from being used for money laundering, terrorist financing, fraud or getting around sanctions;</li>
+      <li>to meet the requirements of the partners that pay Nigerian bank accounts for Bitdrum’s users; and</li>
+      <li>to collect no more personal data than each check needs.</li>
+    </ul>
+  </div></div>
+  <div class="cl"><span class="n">1.3</span><div>It applies to the hosted Bitdrum service at bitdrum.xyz and to everyone who works on it for Cracked Studios, including staff and contractors. It does not apply to people who run the open-source Bitdrum software on their own computers. Cracked Studios does not operate those wallets and receives none of their data.</div></div>
+  <div class="cl"><span class="n">1.4</span><div>It works alongside the Bitdrum Privacy Policy at bitdrum.xyz/privacy, which explains what personal data Bitdrum handles, who receives it and how long it is kept.</div></div>
+</section>
+
+<section>
+  <h2><span class="num">2</span>Cracked Studios and Bitdrum</h2>
+  <div class="cl"><span class="n">2.1</span><div>Cracked Studios is the parent company of Bitdrum. It is a software product company in Kaduna, Nigeria, that builds and operates software across consumer products, games, financial infrastructure, business software and AI.</div></div>
+  <div class="cl"><span class="n">2.2</span><div>Cracked Studios builds and operates Bitdrum. It is the data controller for the hosted service, and it is responsible for this policy and for how Bitdrum applies it.</div></div>
+  <table class="facts">
+    <tbody>
+      <tr><td>Parent company</td><td>Cracked Studios · https://crackedstudios.xyz</td></tr>
+      <tr><td>Location</td><td>Kaduna, Nigeria</td></tr>
+      <tr><td>Product</td><td>Bitdrum · https://bitdrum.xyz</td></tr>
+      <tr><td>Contact</td><td>supports@crackedstudios.xyz</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2><span class="num">3</span>What Bitdrum does</h2>
+  <div class="cl"><span class="n">3.1</span><div>Bitdrum is a wallet for Bitcoin and US-dollar stablecoins that people use through AI apps such as Claude. A person asks their AI app to pay someone, Bitdrum prepares the payment, the person approves it, and Bitdrum sends it.</div></div>
+  <div class="cl"><span class="n">3.2</span><div>With Bitdrum, a person can:
+    <ul>
+      <li>hold, send and receive Bitcoin over the Lightning and Spark networks, including a US-dollar balance on Spark called Bitcoin USD;</li>
+      <li>hold, send and receive USDT on supported networks such as BNB Smart Chain, Celo and Tron, and pay USDC or USDT to addresses on other blockchains;</li>
+      <li>swap between stablecoins inside their own wallet, for example between USDT and cNGN; and</li>
+      <li>send Naira to a Nigerian bank account through one of two payout routes that partners run (section 7).</li>
+    </ul>
+  </div></div>
+  <div class="cl"><span class="n">3.3</span><div><span class="lead">Keys and custody.</span> Each wallet’s key comes from its owner’s passkey and is never saved. While a wallet is unlocked, Bitdrum’s server holds the key in memory so it can sign the payments the owner approves. Idle wallets close after 20 minutes. Each wallet has its own addresses and its own recovery phrase, which Bitdrum shows only in the owner’s browser. Cracked Studios does not pool users’ money, and no Naira passes through its accounts.</div></div>
+  <div class="cl"><span class="n">3.4</span><div><span class="lead">Who pays the bank.</span> Bitdrum never pays a bank account itself. On the verified route, Busha Digital Limited pays the bank, and Textile provides the swap and books the payout with Busha. On the no-ID route, Paycrest passes the order to a payout provider in its network, which pays the bank.</div></div>
+  <div class="cl"><span class="n">3.5</span><div><span class="lead">Approval.</span> On the hosted service, every payment needs its owner’s approval with their passkey on the Bitdrum page. The AI app cannot approve a payment. An owner can choose to let payments to payees they have approved go through without asking, up to a threshold they set, which Bitdrum caps at 0.001 BTC (about US$60). New wallets have no such threshold, so every payment asks. Naira payouts always ask.</div></div>
+  <div class="cl"><span class="n">3.6</span><div><span class="lead">Spending limits.</span> Every wallet has a limit per payment and a limit for any 24 hours, which counts fees. Both cover every kind of payment, Naira payouts included. New wallets start at 0.017 BTC (about US$1,000) per payment and per 24 hours. Only the owner can raise a limit, by approving the change with their passkey, and never above 0.1 BTC (about US$6,000). Bitdrum checks the limits when it quotes a payment and again just before it sends it.</div></div>
+  <p class="note">Limits are set in bitcoin. The US-dollar figures in this policy are at late-November 2026 prices.</p>
+</section>
+
+<section>
+  <h2><span class="num">4</span>Laws and standards</h2>
+  <div class="cl"><span class="n">4.1</span><div>This policy takes account of:
+    <ul>
+      <li>the Money Laundering (Prevention and Prohibition) Act 2022;</li>
+      <li>the Terrorism (Prevention and Prohibition) Act 2022, and the Nigeria Sanctions List kept under it;</li>
+      <li>the Investments and Securities Act 2025, which brings virtual and digital assets under the Securities and Exchange Commission, and the Commission’s rules;</li>
+      <li>the Nigeria Data Protection Act 2023;</li>
+      <li>the Recommendations of the Financial Action Task Force (FATF), in particular Recommendations 10 (customer due diligence), 15 (new technologies, including virtual assets) and 16 (wire transfers and payment transparency); and</li>
+      <li>the terms and requirements of Bitdrum’s payout partners.</li>
+    </ul>
+  </div></div>
+  <div class="cl"><span class="n">4.2</span><div>The Compliance Officer follows changes to these laws and standards, including any registration or licence they require of Cracked Studios, and updates this policy to match.</div></div>
+</section>
+
+<section>
+  <h2><span class="num">5</span>Roles and responsibilities</h2>
+  <div class="cl"><span class="n">5.1</span><div><span class="lead">Management.</span> The management of Cracked Studios approves this policy and every change to it, appoints the Compliance Officer, and gives them the time, access and authority the role needs.</div></div>
+  <div class="cl"><span class="n">5.2</span><div><span class="lead">Compliance Officer.</span> The Compliance Officer named in section 15 owns this policy. They:
+    <ul>
+      <li>review warning signs, reports from partners and requests from authorities;</li>
+      <li>decide what to do about a wallet, and record each decision with its reasons;</li>
+      <li>make any report the law requires to the Nigerian Financial Intelligence Unit (NFIU) or another authority;</li>
+      <li>answer partners’ questions about payouts;</li>
+      <li>train everyone who works on Bitdrum; and</li>
+      <li>review this policy at least once a year.</li>
+    </ul>
+  </div></div>
+  <div class="cl"><span class="n">5.3</span><div><span class="lead">Everyone who works on Bitdrum.</span> They follow this policy and tell the Compliance Officer straight away about anything that worries them. No one may:
+    <ul>
+      <li>ask a user to send an ID document, a selfie, a recovery phrase or bank details by email or chat;</li>
+      <li>help a user get around a check, a limit or the no-ID cap; or</li>
+      <li>tell a user, or anyone outside this process, that a report has been made or is being considered.</li>
+    </ul>
+  </div></div>
+</section>
+
+<section>
+  <h2><span class="num">6</span>A risk-based approach</h2>
+  <div class="cl"><span class="n">6.1</span><div>Cracked Studios matches its checks to the risk of each activity. It judges the activity and the route, not the person: Bitdrum does not profile or score its users.</div></div>
+  <div class="cl"><span class="n">6.2</span><div>Risk rises when money leaves digital assets for a bank account, when amounts are larger or more frequent, when the sender has not been identified, and when a partner or an authority raises a concern.</div></div>
+  <div class="keep">
+  <div class="cl"><span class="n">6.3</span><div>Table 1 sets out the checks for each activity.</div></div>
+  <p class="caption">Table 1 · Checks by activity</p>
+  <table>
+    <colgroup><col style="width:25%"><col style="width:39%"><col style="width:24%"><col style="width:12%"></colgroup>
+    <thead><tr><th>Activity</th><th>What Bitdrum checks</th><th>Who verifies identity</th><th>Risk</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>Wallet use: holding, sending and receiving Bitcoin and stablecoins, swaps inside the wallet, and payments to blockchain addresses</td>
+        <td>Passkey sign-in. The owner’s approval of each payment. Spending limits.</td>
+        <td>No one. Bitdrum asks for no identity documents for wallet use.</td>
+        <td><span class="risk">Lower</span></td>
+      </tr>
+      <tr>
+        <td>Naira payout, verified route (Busha)</td>
+        <td>The sender’s details. Busha’s ID check, passed before any quote. The account holder’s name, shown before approval. Passkey approval. Spending limits.</td>
+        <td>Busha Digital Limited, on its own verification page run by Sumsub</td>
+        <td><span class="risk">Medium</span></td>
+      </tr>
+      <tr>
+        <td>Naira payout, no-ID route (Paycrest)</td>
+        <td>A cap of 1,000 USDT per wallet in any 24 hours, fees included, that no approval can raise. The account holder’s name, shown before approval. Passkey approval. Spending limits.</td>
+        <td>No one</td>
+        <td><span class="risk">Higher</span></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section>
+  <h2><span class="num">7</span>Customer due diligence</h2>
+  <div class="cl"><span class="n">7.1</span><div><span class="lead">Who the customer is.</span> A Bitdrum customer is the person who creates a wallet with their passkey and approves its payments. Bitdrum is only for people aged 18 or over. Each payment is recorded against the wallet that made it and how it was approved.</div></div>
+  <div class="cl"><span class="n">7.2</span><div><span class="lead">What Bitdrum keeps for every wallet.</span> Its passkey’s ID and public key, one-way fingerprints of its approval key, wallet and connection tokens, when it joined and was last used, its payment records and limits, and a log of what the AI app asked it to do (section 12).</div></div>
+  <div class="cl"><span class="n">7.3</span><div><span class="lead">Wallet use.</span> Bitdrum asks for no identity documents to open or use a wallet. The controls are the owner’s approval of each payment, the spending limits and the records in 7.2.</div></div>
+  <div class="cl"><span class="n">7.4</span><div><span class="lead">Verified route (Busha).</span> Before a sender’s first payout on this route:
+    <ol class="alpha">
+      <li><strong>Sender’s details.</strong> The sender enters their first and last name, email, phone number, date of birth and home address in a form on the Bitdrum page, never in chat, and confirms them with their passkey. Bitdrum passes them to Textile and Busha and keeps none of them. The AI app never sees them.</li>
+      <li><strong>ID check.</strong> The sender gives a government-issued ID and a selfie on Busha’s verification page, run by Busha’s identity provider, Sumsub. Bitdrum never receives the ID or the selfie, and only reads whether the check has passed.</li>
+      <li><strong>No check, no quote.</strong> Bitdrum gives no quote on this route until Busha reports the sender as verified. If Busha asks for more or refuses, the payout stops and nothing is sent.</li>
+    </ol>
+  </div></div>
+  <div class="cl"><span class="n">7.5</span><div><span class="lead">No-ID route (Paycrest).</span> Paycrest does not ask Bitdrum for the sender’s identity, and Bitdrum does not collect it on this route. Instead:
+    <ol class="alpha">
+      <li>A wallet can send at most 1,000 USDT through this route in any 24 hours, fees included. No approval can raise this cap. Bitdrum checks it when it quotes a payout and again just before the payout starts.</li>
+      <li>Each payout also counts toward the wallet’s spending limits.</li>
+      <li>A sender who needs to send more must use the verified route.</li>
+    </ol>
+  </div></div>
+  <div class="cl"><span class="n">7.6</span><div><span class="lead">Both routes.</span>
+    <ol class="alpha">
+      <li><strong>Recipient.</strong> Before the sender approves, Bitdrum looks up the account holder’s name with the bank, through the partner, and shows it with the bank, the amount and the fees. Bitdrum never saves the recipient’s bank details.</li>
+      <li><strong>Approval.</strong> Each payout must be approved with the sender’s passkey on the Bitdrum page. Approval codes and automatic approval are never accepted for payouts.</li>
+    </ol>
+  </div></div>
+</section>
+
+<section>
+  <h2><span class="num">8</span>Sanctions</h2>
+  <div class="cl"><span class="n">8.1</span><div>Bitdrum must not be used by, or to pay, any person or organisation named on the Nigeria Sanctions List, the United Nations Security Council Consolidated List, or the Specially Designated Nationals and Blocked Persons List of the US Office of Foreign Assets Control (OFAC).</div></div>
+  <div class="cl"><span class="n">8.2</span><div>Bitdrum does not hold its users’ names, so it does not check names against these lists itself. On the verified route, Busha verifies the sender’s identity before any payout.</div></div>
+  <div class="cl"><span class="n">8.3</span><div>When Cracked Studios learns that a wallet, an address or a person using Bitdrum is on one of these lists, whether from a partner, an authority, a stablecoin issuer freezing an address or the published lists, the Compliance Officer stops Bitdrum serving that wallet, records why, tells the partner involved and makes any report the law requires.</div></div>
+</section>
+
+<section>
+  <h2><span class="num">9</span>Ongoing monitoring</h2>
+  <div class="cl"><span class="n">9.1</span><div><span class="lead">Automatic controls.</span> On every wallet, Bitdrum enforces:
+    <ul>
+      <li>the owner’s approval of each payment;</li>
+      <li>the spending limits, at the quote and again before sending; and</li>
+      <li>the no-ID cap on the Paycrest route.</li>
+    </ul>
+  </div></div>
+  <div class="cl"><span class="n">9.2</span><div><span class="lead">Reviews.</span> The Compliance Officer reviews:
+    <ul>
+      <li>at least once a week, Bitdrum’s private totals page, which shows each day’s payments, payouts by route and swaps, for changes in volume that need explaining; and</li>
+      <li>every report from a partner, an authority or a user about a wallet or a payment, as soon as it arrives.</li>
+    </ul>
+  </div></div>
+  <div class="cl"><span class="n">9.3</span><div><span class="lead">Warning signs.</span> Each of these starts a review:
+    <ul>
+      <li>a partner flags, holds or refuses a payout, or asks about a sender or a payment;</li>
+      <li>a request from the NFIU, the police, the Economic and Financial Crimes Commission (EFCC), a court or another authority;</li>
+      <li>a report that a payment came from fraud, a scam, stolen funds or a hacked account;</li>
+      <li>information that a wallet, an address or a person using Bitdrum is on a sanctions list or linked to crime;</li>
+      <li>a user who asks how to get around a check, a limit or the no-ID cap, or who seems to be acting for someone who is directing them; and</li>
+      <li>a rise in payouts, especially on the no-ID route, with no clear explanation.</li>
+    </ul>
+  </div></div>
+  <div class="cl"><span class="n">9.4</span><div>In a review, the Compliance Officer looks at the wallet’s payment and payout records and its activity log, and at what the partner involved can share. Bitdrum keeps no identity documents or bank details, so on the verified route the Compliance Officer asks Busha, through Textile, about the sender.</div></div>
+</section>
+
+<section>
+  <h2><span class="num">10</span>Acting on a warning sign</h2>
+  <div class="cl"><span class="n">10.1</span><div>Anyone who notices a warning sign tells the Compliance Officer at once and does not discuss it with the user.</div></div>
+  <div class="cl"><span class="n">10.2</span><div>The Compliance Officer reviews it within two working days, or sooner if money may still be moving. When the law requires a report to the NFIU, they make it within the time the law sets.</div></div>
+  <div class="cl"><span class="n">10.3</span><div>Each outcome is recorded with its reasons. The outcomes are:
+    <ul>
+      <li>no further action, when the concern has been explained;</li>
+      <li>asking the user for information, without revealing any review or report;</li>
+      <li>stopping Bitdrum’s service to the wallet;</li>
+      <li>telling the partner involved, so it can act on its side; and</li>
+      <li>reporting to the NFIU or another authority, as the law requires.</li>
+    </ul>
+  </div></div>
+  <div class="cl"><span class="n">10.4</span><div>Cracked Studios cannot freeze or seize a wallet’s funds. Each wallet’s key comes from its owner’s passkey, and the owner can restore the wallet in other software with its recovery phrase. Stopping service ends Bitdrum’s part in that wallet’s payments.</div></div>
+  <div class="cl"><span class="n">10.5</span><div><span class="lead">Lawful requests.</span> Cracked Studios answers lawful requests from authorities and courts with the records it holds, after checking that each request is genuine, and shares only what the request requires.</div></div>
+</section>
+
+<section>
+  <h2><span class="num">11</span>Partners</h2>
+  <div class="keep">
+  <div class="cl"><span class="n">11.1</span><div>Bitdrum relies on partners for the parts of a payment that touch banks or other networks. Table 2 lists them.</div></div>
+  <p class="caption">Table 2 · Partners</p>
+  <table>
+    <colgroup><col style="width:24%"><col style="width:36%"><col style="width:40%"></colgroup>
+    <thead><tr><th>Partner</th><th>Role</th><th>What it receives from Bitdrum</th></tr></thead>
+    <tbody>
+      <tr><td>Busha Digital Limited (Nigeria)</td><td>Verifies the sender’s identity and pays the bank on the verified route</td><td>The sender’s details and the recipient’s bank details. The sender gives the ID and selfie on Busha’s own page.</td></tr>
+      <tr><td>Textile</td><td>Provides swaps and books payouts with Busha</td><td>The wallet address, the amounts, the sender’s details and the recipient’s bank details</td></tr>
+      <tr><td>Paycrest</td><td>Passes no-ID payouts to a payout provider that pays the bank</td><td>The amount, the wallet address and the recipient’s bank details</td></tr>
+      <tr><td>Breez and its partners</td><td>Move Bitcoin and cross-chain payments</td><td>Amounts, destinations and wallet identifiers</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <div class="cl"><span class="n">11.2</span><div>On the verified route, Cracked Studios relies on Busha’s ID check and does not repeat it.</div></div>
+  <div class="cl"><span class="n">11.3</span><div>Before Bitdrum adds a payout route or a partner, the Compliance Officer checks what the partner verifies against this policy, and the policy is updated before the route opens to users.</div></div>
+  <div class="cl"><span class="n">11.4</span><div>Cracked Studios follows each partner’s terms, and answers its questions about a payout with the records Bitdrum holds, within what the Privacy Policy allows.</div></div>
+</section>
+
+<section>
+  <h2><span class="num">12</span>Records</h2>
+  <div class="keep">
+  <div class="cl"><span class="n">12.1</span><div>Table 3 shows what Bitdrum keeps, and for how long.</div></div>
+  <p class="caption">Table 3 · Records</p>
+  <table>
+    <colgroup><col style="width:52%"><col style="width:48%"></colgroup>
+    <thead><tr><th>Record</th><th>How long it is kept</th></tr></thead>
+    <tbody>
+      <tr><td>Wallet records: passkey ID and public key, approval-key fingerprints, tokens and dates</td><td>Until the user asks for their account to be deleted</td></tr>
+      <tr><td>Payment, swap and payout records: amounts, fees, rates, status, destinations, references, transaction hashes and how each was approved</td><td>Until the user asks for their account to be deleted. Quotes that were never used are deleted after 7 days.</td></tr>
+      <tr><td>Activity log, with approval codes, page links and bank details removed</td><td>The newest 20,000 entries for each wallet</td></tr>
+      <tr><td>Sender’s details, ID documents and selfies</td><td>Not kept by Bitdrum. Textile keeps the name, email and phone. The date of birth, address, ID and selfie go to Busha, under its own privacy policy.</td></tr>
+      <tr><td>Recipients’ bank details</td><td>Never saved. Held in memory for that payout only.</td></tr>
+      <tr><td>Compliance records: warning signs, reviews, decisions and reports</td><td>Five years from the decision</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <div class="cl"><span class="n">12.2</span><div>If a wallet is under review or has been reported, Cracked Studios keeps its records for as long as the law requires, even if the user asks for them to be deleted.</div></div>
+  <div class="cl"><span class="n">12.3</span><div>Payments recorded on public blockchains and payment networks are permanent, and no one can delete them.</div></div>
+  <div class="cl"><span class="n">12.4</span><div>Only people who need records for their work can see them. Compliance records are kept apart from Bitdrum’s service data, and only the Compliance Officer and management can see them. Personal data is handled under the Nigeria Data Protection Act 2023 and the Privacy Policy.</div></div>
+</section>
+
+<section>
+  <h2><span class="num">13</span>Training</h2>
+  <div class="cl"><span class="n">13.1</span><div>Everyone who works on Bitdrum reads this policy when they start and confirms in writing that they have.</div></div>
+  <div class="cl"><span class="n">13.2</span><div>The Compliance Officer gives a refresher at least once a year and whenever this policy changes. It covers the warning signs, how to raise them, and the rule against tipping off.</div></div>
+</section>
+
+<section>
+  <h2><span class="num">14</span>Review</h2>
+  <div class="keep">
+  <div class="cl"><span class="n">14.1</span><div>The Compliance Officer reviews this policy at least once a year, and whenever Bitdrum adds or changes a payout route, a partner, a limit or the no-ID cap, or the law changes. Management approves each new version.</div></div>
+  <p class="caption">Table 4 · Version history</p>
+  <table>
+    <colgroup><col style="width:16%"><col style="width:30%"><col style="width:54%"></colgroup>
+    <thead><tr><th>Version</th><th>Date</th><th>Change</th></tr></thead>
+    <tbody>
+      <tr><td>1.0</td><td>26 November 2026</td><td>First version</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="approval">
+  <h2><span class="num">15</span>Approval</h2>
+  <div class="cl"><span class="n">15.1</span><div>Management of Cracked Studios approves this policy, and the Compliance Officer accepts responsibility for it, by signing below.</div></div>
+  <div class="sign">
+    <div class="signbox">
+      <p class="role">Approved for Cracked Studios</p>
+      <div class="field"><span>Name</span></div>
+      <div class="field"><span>Role</span></div>
+      <div class="field"><span>Signature</span></div>
+      <div class="field"><span>Date</span></div>
+    </div>
+    <div class="signbox">
+      <p class="role">Compliance Officer</p>
+      <div class="field"><span>Name</span></div>
+      <div class="field"><span>Email</span></div>
+      <div class="field"><span>Signature</span></div>
+      <div class="field"><span>Date</span></div>
+    </div>
+  </div>
+  <p class="end">Cracked Studios · Kaduna, Nigeria · crackedstudios.xyz · supports@crackedstudios.xyz</p>
+</section>
+
+</body>
+</html>
