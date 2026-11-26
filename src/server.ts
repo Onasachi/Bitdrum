@@ -287,7 +287,7 @@ export function createServer(rt: Runtime): McpServer {
     tool(
       "quote_bridge",
       "Price moving this wallet's own USDT between Celo (celo) and BNB Smart Chain (bsc), through Layerswap. Moves nothing. The USDT arrives at this same wallet's address on the other network, usually within a minute. " +
-        "Use it when the human wants a Naira payout through Busha from USDT on Celo: Busha's route runs from BNB Smart Chain. When the wallet holds too little BNB for network fees there, part of the amount (about 0.50 USDT) arrives as BNB. " +
+        "For a Naira payout, don't move it first: quote_naira_payout with amount_usdt and chain celo moves it as part of the payout, under one approval. When the wallet holds too little BNB for network fees there, part of the amount (about 0.50 USDT) arrives as BNB. " +
         "Returns a bridge_id to start with `bridge`.",
       {
         from: z.enum(["celo", "bsc"]).describe("The network holding the USDT now"),
@@ -335,14 +335,26 @@ export function createServer(rt: Runtime): McpServer {
     );
     tool(
       "quote_naira_payout",
-      "Prepare a payout from this wallet's cNGN on BNB Smart Chain to a Nigerian bank account. Checks the account and the balance. Books nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
+      "Prepare a payout through Busha to a Nigerian bank account: from this wallet's USDT on BNB Smart Chain or Celo (amount_usdt and chain), or from its cNGN on BNB Smart Chain (amount_cngn). " +
+        "From USDT the human approves once, and Bitdrum then moves the USDT to BNB Smart Chain if it's on Celo, swaps it to cNGN and pays the bank by itself, in a few minutes. " +
+        "Checks the account and the balance. Books nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
       {
-        amount_cngn: z.number().positive().describe("cNGN to send, to two decimals"),
+        amount_usdt: z.number().positive().optional().describe("USDT leaving the wallet in total, every fee included. Needs chain"),
+        chain: z.enum(["celo", "bsc"]).optional().describe("With amount_usdt: the network holding the USDT"),
+        amount_cngn: z.number().positive().optional().describe("Instead of amount_usdt: cNGN to send, to two decimals"),
         bank_code: z.string().regex(/^\d{3,6}$/, "a bank code from find_naira_bank").describe("From find_naira_bank"),
         account_number: z.string().regex(/^\d{6,12}$/, "6 to 12 digits").describe("The recipient's account number"),
-        min_naira: z.number().positive().optional().describe("The least the bank account may receive. Defaults to 97% of the amount. Only lower it if the human agreed to a specific amount"),
+        min_naira: z.number().positive().optional().describe("The least the bank account may receive. By default 97% of a cNGN amount, or from USDT what Busha pays for the least the swap may buy. Only change it if the human agreed to a specific amount"),
       },
-      (a) => s.quoteNairaPayout({ amount: a.amount_cngn, bankCode: a.bank_code, accountNumber: a.account_number, ...(a.min_naira === undefined ? {} : { minNaira: a.min_naira }) }),
+      (a) => {
+        const min = a.min_naira === undefined ? {} : { minNaira: a.min_naira };
+        if ((a.amount_usdt === undefined) === (a.amount_cngn === undefined)) throw new UserError("Give exactly one amount: amount_usdt with chain, or amount_cngn.");
+        if (a.amount_usdt !== undefined) {
+          if (!a.chain) throw new UserError("With amount_usdt, say which network holds the USDT: chain celo or bsc.");
+          return s.quoteNairaRoute({ amount: a.amount_usdt, chain: a.chain, bankCode: a.bank_code, accountNumber: a.account_number, ...min });
+        }
+        return s.quoteNairaPayout({ amount: a.amount_cngn!, bankCode: a.bank_code, accountNumber: a.account_number, ...min });
+      },
       { readOnlyHint: true },
     );
     if (rt.config.paycrest) {
@@ -372,8 +384,8 @@ export function createServer(rt: Runtime): McpServer {
         "compare_naira_routes",
         rt.config.paycrest
           ? "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what each route would pay for the same USDT, with every fee, so the human can choose: Busha, which needs a one-time ID check, or Paycrest, which doesn't and is limited to 1,000 USDT per wallet in any 24 hours. " +
-              "From Celo, the Busha route first moves the USDT to BNB Smart Chain. Books nothing and moves nothing. Show them both options and let them pick."
-          : "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what the Busha route would pay, with every fee, and its steps. Busha needs a one-time ID check. From Celo, the USDT first moves to BNB Smart Chain. Books nothing and moves nothing.",
+              "From Celo, the Busha route first moves the USDT to BNB Smart Chain, within its one approval. Books nothing and moves nothing. Show them both options and let them pick."
+          : "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what the Busha route would pay, with every fee, and its steps, and gives a payout_id once it's ready. Busha needs a one-time ID check. From Celo, the USDT first moves to BNB Smart Chain, within the payout's one approval. Books nothing and moves nothing.",
         {
           amount_usdt: z.number().positive().describe("USDT leaving the wallet in total, to two decimals. Every fee comes out of this"),
           chain: z.enum(["celo", "bsc"]).describe("The network holding the USDT"),
@@ -386,8 +398,9 @@ export function createServer(rt: Runtime): McpServer {
     }
     tool(
       "naira_payout",
-      `Start a quoted Naira payout. The human always approves it, seeing the account holder's name, the amount, any Bitdrum fee and the least the bank receives. On a cNGN payout they also accept Busha's terms. ${SAFETY}`,
-      { payout_id: z.string().describe("From quote_naira_payout") },
+      `Start a quoted Naira payout. The human always approves it, seeing the account holder's name, the amount, any Bitdrum fee and the least the bank receives. On a Busha payout they also accept Busha's terms. ` +
+        `A payout from USDT then runs its move, swap and payout by itself, which takes a few minutes: follow it with naira_payout_status. ${SAFETY}`,
+      { payout_id: z.string().describe("From quote_naira_payout or compare_naira_routes") },
       (a) => s.nairaPayout(a.payout_id, ctx()),
       { destructiveHint: true },
     );

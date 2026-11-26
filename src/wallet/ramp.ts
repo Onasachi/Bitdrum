@@ -1,4 +1,4 @@
-import { Interface, ZeroAddress, getAddress } from "ethers";
+import { Interface, ZeroAddress, formatUnits, getAddress } from "ethers";
 import { UserError } from "../errors.js";
 import type { NairaSender } from "../naira-sender.js";
 import type { PageReply } from "../passkey/bridge.js";
@@ -6,7 +6,7 @@ import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson, type MarketPrices } from "./market.js";
 import { SWAP_VENUES, swapToken, type SwapToken, type SwapVenue } from "./swap-pairs.js";
-import type { NairaBank, NairaFeePolicy, NairaIdentityState, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient, NairaRoutePrice } from "./types.js";
+import type { NairaBank, NairaFeePolicy, NairaIdentityState, NairaPayoutApi, NairaPayoutInput, NairaPayoutPlan, NairaPayoutProgress, NairaPayoutQuote, NairaRecipient, NairaRouteInput, NairaRoutePrice, NairaRouteQuote } from "./types.js";
 
 /**
  * cNGN to a Nigerian bank account, through Textile's ramp and Busha.
@@ -41,6 +41,12 @@ const LIMITS_TTL_MS = 5 * 60_000;
 const TRANSFER_GAS = 120_000n;
 /** The least the bank may receive unless the human approves less: 97% of the cNGN's face value. */
 const DEFAULT_FLOOR_BPS = 9_700n;
+/**
+ * A payout from USDT is approved before its swap runs: the least the bank may
+ * receive is what Busha pays for the least the swap may buy, less this, so a
+ * kobo of rounding at Textile doesn't stop it.
+ */
+const ROUTE_MARGIN_BPS = 50n;
 /** Below this a quote is refused outright, whatever minimum was asked for. */
 const LOWEST_FLOOR_BPS = 5_000n;
 const DEPOSIT_WAIT_MS = 45_000;
@@ -131,7 +137,8 @@ const plainText = (v: unknown) => (typeof v === "string" ? v.replace(/\p{C}+/gu,
 
 const malformed = () => new UserError("Textile sent an answer Bitdrum couldn't read. Nothing was sent.");
 
-export const NEEDS_ID_CHECK = "Busha must verify the sender's identity before this payout. Call naira_verify_identity: the human does it on Busha's verification page. Never ask for ID details or photos in chat. Nothing was sent.";
+const NEEDS_SENDER = "Busha needs to know who is sending before the first payout from this wallet. Call naira_sender_details: the human fills in a short form on their Bitdrum page. Don't ask for these details in chat. Nothing was sent.";
+export const NEEDS_ID_CHECK ="Busha must verify the sender's identity before this payout. Call naira_verify_identity: the human does it on Busha's verification page. Never ask for ID details or photos in chat. Nothing was sent.";
 
 /** Fixed wording by error code: Textile's and Busha's own text never reaches the agent. */
 function refusal(status: number, code: unknown): RampError {
@@ -438,6 +445,15 @@ export function bushaBankKobo(cngnUnits: bigint, rate: string): bigint {
   return gross > BUSHA_TRANSFER_FEE_KOBO ? gross - BUSHA_TRANSFER_FEE_KOBO : 0n;
 }
 
+/** Busha's charges in words: its fixed transfer fee, and its rate's distance from face value. */
+function bushaFeeText(rate: string): string {
+  const spread = Math.round((1 - Number(rate)) * 10_000) / 100;
+  return `${naira(BUSHA_TRANSFER_FEE_KOBO)} transfer fee${spread > 0 ? ` and ${spread}% on the rate` : ""}`;
+}
+
+/** A gas-coin amount to 3 significant digits, with no exponent. */
+const gasText = (units: bigint) => new Intl.NumberFormat("en-US", { maximumSignificantDigits: 3, useGrouping: false, maximumFractionDigits: 20 }).format(Number(formatUnits(units, 18)));
+
 /** Bitdrum's fee on a payout worth this many kobo: the percentage, rounded down, held between the minimum and the cap. */
 export function nairaFeeKobo(fee: NairaFeePolicy, payoutKobo: bigint): bigint {
   const share = (payoutKobo * BigInt(fee.bps)) / 10_000n;
@@ -564,21 +580,95 @@ export class NairaPayouts implements NairaPayoutApi {
     return refused;
   }
 
+  /** Bitdrum's fee, unless this is the wallet that collects it: it doesn't pay itself. */
+  private charge(): NairaFeePolicy | undefined {
+    return this.bitdrumFee && getAddress(this.bitdrumFee.address) !== getAddress(this.evm.address) ? this.bitdrumFee : undefined;
+  }
+
   async priceFromCngn(cngnUnits: bigint): Promise<NairaRoutePrice> {
     const { chain } = this.place();
     const [rate, limits] = await Promise.all([this.bushaRate(), this.ramp.limits(chain.chainId)]);
-    const charge = this.bitdrumFee && getAddress(this.bitdrumFee.address) !== getAddress(this.evm.address) ? this.bitdrumFee : undefined;
-    const sendUnits = mostWithFee(cngnUnits, 10_000n, (u) => (charge ? feeInCngn(charge, u) : 0n));
+    const charge = this.charge();
+    const { sendUnits } = this.splitFee(cngnUnits);
     if (sendUnits < limits.min) throw new UserError(`After fees this is below Busha's smallest payout of ${amountText(limits.min)} cNGN.`);
     const bankKobo = bushaBankKobo(sendUnits, rate);
     if (bankKobo <= 0n) throw new UserError("Busha's transfer fee would take all of this payout.");
-    const spread = Math.round((1 - Number(rate)) * 10_000) / 100;
     return {
       sendUnits,
       sendAmount: Number(sendUnits) / 1e6,
       bankKobo,
-      providerFee: `${naira(BUSHA_TRANSFER_FEE_KOBO)} transfer fee${spread > 0 ? ` and ${spread}% on the rate` : ""}`,
+      providerFee: bushaFeeText(rate),
       bitdrumKobo: charge ? nairaFeeKobo(charge, sendUnits / 10_000n) : 0n,
+    };
+  }
+
+  async findBank(name: string): Promise<NairaBank> {
+    const asked = name.trim().toLowerCase().replace(/\s+/g, " ");
+    const matches = pickBanks(await this.ramp.banks(), name);
+    const exact = matches.find((b) => b.name.toLowerCase() === asked);
+    if (exact) return exact;
+    if (matches.length === 1) return matches[0]!;
+    throw new UserError(matches.length ? "Several banks match that name. Call find_naira_bank and use the full name." : "Busha doesn't list a bank by that name. Call find_naira_bank.");
+  }
+
+  splitFee(cngnUnits: bigint): { sendUnits: bigint; feeUnits: bigint } {
+    const charge = this.charge();
+    const sendUnits = mostWithFee(cngnUnits, 10_000n, (u) => (charge ? feeInCngn(charge, u) : 0n));
+    return { sendUnits, feeUnits: charge ? feeInCngn(charge, sendUnits) : 0n };
+  }
+
+  /**
+   * A payout whose cNGN a swap will buy: priced on what the swap should buy,
+   * with the least the bank may receive set by the least it may buy. The
+   * account and Busha's checks are the same as a payout's from cNGN.
+   */
+  async quoteRoute(input: NairaRouteInput): Promise<NairaRouteQuote> {
+    const { chain } = this.place();
+    if (!BANK_CODE.test(input.bankCode)) throw new UserError("That isn't a bank code. Call find_naira_bank to get one.");
+    if (!ACCOUNT_NUMBER.test(input.accountNumber)) throw new UserError("An account number is 6 to 12 digits.");
+    if (input.minCngnUnits <= 0n || input.minCngnUnits > input.cngnUnits) throw new UserError("The swap's price couldn't be read. Nothing was sent. Try again.");
+    const expected = this.splitFee(input.cngnUnits);
+    const least = this.splitFee(input.minCngnUnits);
+    const [rate, limits] = await Promise.all([this.bushaRate(), this.ramp.limits(chain.chainId)]);
+    if (least.sendUnits < limits.min) throw new UserError(`After fees this is below Busha's smallest payout of ${amountText(limits.min)} cNGN. Send more. Nothing was sent.`);
+    if (limits.max !== null && expected.sendUnits > limits.max) throw new UserError(`Busha pays out at most ${amountText(limits.max)} cNGN at a time. Send less. Nothing was sent.`);
+    const estimateKobo = bushaBankKobo(expected.sendUnits, rate);
+    let minKobo = (bushaBankKobo(least.sendUnits, rate) * (10_000n - ROUTE_MARGIN_BPS)) / 10_000n;
+    if (minKobo <= 0n) throw new UserError("Busha's transfer fee would take all of this payout. Send more. Nothing was sent.");
+    if (input.minNaira !== undefined) {
+      minKobo = BigInt(Math.round(input.minNaira * 100));
+      if (minKobo > estimateKobo) throw new UserError(`The minimum can't be more than the ${naira(estimateKobo)} the bank should get.`);
+      if (minKobo * 10_000n < (least.sendUnits / 10_000n) * LOWEST_FLOOR_BPS) throw new UserError("That minimum is too low: Bitdrum won't approve a payout worth under half its face value.");
+    }
+
+    // The wallet is checked before the bank, so an unfunded wallet can't be used to look up people's names.
+    const me = this.evm.address;
+    const transfers = expected.feeUnits > 0n ? 2n : 1n;
+    const [native, fee] = await Promise.all([this.evm.rpcFor(chain).balance(me), this.evm.gasBudget(chain.id, TRANSFER_GAS, "native")]);
+    const needed = input.gasBefore + fee.maxFee * transfers;
+    if (native + input.gasArriving < needed) {
+      throw new UserError(
+        `Not enough ${chain.gas} on ${chain.name} for the network fees: the swap and the payout can cost up to ${gasText(needed)} ${chain.gas}` +
+          `${input.gasArriving > 0n ? `, and the move brings about ${gasText(input.gasArriving)} ${chain.gas}` : ""}. Send a little ${chain.gas} to ${me} on ${chain.name}. Nothing was sent.`,
+      );
+    }
+    if (!(await this.senderRegistered())) throw new UserError(NEEDS_SENDER);
+    if ((await this.identityState()) !== "verified") throw new UserError(NEEDS_ID_CHECK);
+    const bank = (await this.ramp.banks()).find((b) => b.code === input.bankCode);
+    if (!bank) throw new UserError("Busha doesn't list that bank code. Call find_naira_bank to get one.");
+    const accountName = await this.ramp.resolve(bank.code, input.accountNumber);
+    const charge = this.charge();
+    return {
+      chain: chain.id,
+      sendUnits: expected.sendUnits,
+      feeUnits: expected.feeUnits,
+      estimateKobo,
+      minKobo,
+      maxFee: fee.maxFee,
+      feeAsset: fee.feeAsset,
+      providerFee: bushaFeeText(rate),
+      bitdrumKobo: charge ? nairaFeeKobo(charge, expected.sendUnits / 10_000n) : 0n,
+      recipient: { bankCode: bank.code, bankName: bank.name, accountNumber: input.accountNumber, accountName },
     };
   }
 
@@ -622,7 +712,7 @@ export class NairaPayouts implements NairaPayoutApi {
     const rpc = this.evm.rpcFor(chain);
     const me = this.evm.address;
     // The wallet that collects the fee doesn't pay it to itself.
-    const charge = this.bitdrumFee && getAddress(this.bitdrumFee.address) !== getAddress(me) ? this.bitdrumFee : undefined;
+    const charge = this.charge();
     const feeUnits = charge ? feeInCngn(charge, sendUnits) : 0n;
     const [held, native] = await Promise.all([rpc.tokenBalance(cngn.address, me), rpc.balance(me)]);
     if (held < sendUnits + feeUnits) {
@@ -632,9 +722,7 @@ export class NairaPayouts implements NairaPayoutApi {
     const fee = await this.evm.gasBudget(chain.id, TRANSFER_GAS, "native");
     // The fee is its own transaction, so it needs its own gas.
     if (native < fee.maxFee * (feeUnits > 0n ? 2n : 1n)) throw new UserError(`Not enough ${chain.gas} on ${chain.name} for the network fee. Send a little to ${me}.`);
-    if (!(await this.senderRegistered())) {
-      throw new UserError("Busha needs to know who is sending before the first payout from this wallet. Call naira_sender_details: the human fills in a short form on their Bitdrum page. Don't ask for these details in chat. Nothing was sent.");
-    }
+    if (!(await this.senderRegistered())) throw new UserError(NEEDS_SENDER);
     if ((await this.identityState()) !== "verified") throw new UserError(NEEDS_ID_CHECK);
 
     const bank = (await this.ramp.banks()).find((b) => b.code === input.bankCode);

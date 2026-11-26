@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
 import type { CashbackHooks } from "./cashback.js";
 import type { ApprovalMode } from "./config.js";
-import { LIMIT_CAPS, microUsdt, now, type BridgeRow, type Currency, type LimitsRow, type NairaPayoutRow, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
+import { LIMIT_CAPS, microUsdt, now, type BridgeRow, type Currency, type LimitsRow, type NairaPayoutRow, type NairaPayoutStatus, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import type { NairaSender } from "./naira-sender.js";
 import type { PageReply, Prompt, PromptRow } from "./passkey/bridge.js";
@@ -11,7 +11,7 @@ import { SATS_PER_BTC, fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from ".
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
-import type { Balance, BridgeApi, BridgePlan, BridgePreview, BridgeQuoteInput, FeeChoice, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaRoutePrice, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, SwapQuoteResult, SwapShortfall, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import type { Balance, BridgeApi, BridgePlan, BridgePreview, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaRoutePrice, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, SwapQuoteResult, SwapShortfall, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -40,6 +40,16 @@ const NAIRA_QUOTE_SECS = 300;
 const NAIRA_FEE_WINDOW_SECS = 86_400;
 /** A claimed fee with no transaction after this long belongs to a run that died. */
 const NAIRA_FEE_CLAIM_SECS = 120;
+/** A payout from USDT still moving or swapping, with neither it nor that step touched for this long, was interrupted. */
+const ROUTE_STALE_SECS = 300;
+/** How often a payout from USDT checks on its move and its swap. */
+const ROUTE_POLL_MS = 3_000;
+/** Layerswap usually delivers within a minute. Past this the payout stops, and the USDT still arrives on its own. */
+const ROUTE_MOVE_WAIT_MS = 15 * 60_000;
+/** A swap settles in one transaction. One unconfirmed this long stops the payout, which leaves the outcome to swap_status. */
+const ROUTE_SWAP_WAIT_MS = 5 * 60_000;
+/** The BNB a move buys comes in its own transaction, which can land after the USDT. The swap waits this long for it. */
+const ROUTE_GAS_WAIT_MS = 2 * 60_000;
 
 export type ElicitResult = "accept" | "decline" | "unsupported";
 
@@ -84,6 +94,8 @@ export interface ServiceDeps {
   runOperation?: <T>(work: () => Promise<T> | T) => Promise<T>;
   /** Cashback on this wallet's deposits, when the server pays it (hosted). */
   cashback?: CashbackHooks;
+  /** A Naira payout from USDT: how often it checks its move and swap, and how long it waits for each. */
+  routeTiming?: { pollMs?: number; moveWaitMs?: number; swapWaitMs?: number; gasWaitMs?: number };
   log?: (msg: string) => void;
 }
 
@@ -1031,6 +1043,134 @@ export class PaymentService {
     });
   }
 
+  /**
+   * A payout through Busha from USDT on Celo or BNB Smart Chain. The human
+   * approves it once: then Bitdrum moves the USDT to BNB Smart Chain if it's on
+   * Celo, swaps it to cNGN and pays the bank, holding each step to what they
+   * approved. Books nothing and moves nothing.
+   */
+  async quoteNairaRoute(input: NairaRouteRequest) {
+    return this.operation(async () => (await this.routeQuote(await this.deps.wallet(), input)).view);
+  }
+
+  private async routeQuote(wallet: WalletProvider, input: NairaRouteRequest) {
+    const { store } = this.deps;
+    const payouts = wallet.nairaPayouts;
+    const swaps = wallet.swaps;
+    if (!payouts || !swaps) throw new UserError("Naira payouts from USDT aren't enabled on this wallet.");
+    const chain = input.chain.trim().toLowerCase();
+    if (chain !== "celo" && chain !== "bsc") throw new UserError("A Naira payout from USDT starts on Celo (celo) or BNB Smart Chain (bsc).");
+    if (!Number.isFinite(input.amount) || input.amount <= 0) throw new UserError("A payout amount must be positive.");
+    const bsc = EVM_CHAINS.bsc!;
+    let move: BridgeQuoteResult | undefined;
+    let swap: SwapQuoteResult;
+    // Each step's own quote checks the wallet holds what it spends, before Busha is asked whose account this is.
+    if (chain === "celo") {
+      if (!wallet.bridges) throw new UserError("Busha pays out from BNB Smart Chain, and Bitdrum can't move USDT there from Celo on this server. Nothing was sent.");
+      move = await wallet.bridges.quote({ from: "celo", to: "bsc", amount: input.amount });
+      swap = await swaps.plan({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: microAmount(move.receiveUnits, bsc.decimals) });
+    } else {
+      try {
+        swap = await swaps.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: input.amount });
+      } catch (err) {
+        const s = shortfallOf(err);
+        if (!s) throw err;
+        throw new UserError(shortfallText(s));
+      }
+    }
+    const sourceUnits = move ? move.sendUnits : swap.sellUnits;
+    // The least the swap may buy, scaled to the least the move may deliver.
+    const leastCngn = (swap.minBuyUnits * (move ? move.minReceiveUnits : swap.sellUnits)) / swap.sellUnits;
+    const amountSats = await this.nairaAmountSats(wallet, input.amount);
+    const q = await payouts.quoteRoute({
+      cngnUnits: swap.buyUnits,
+      minCngnUnits: leastCngn,
+      bankCode: input.bankCode,
+      accountNumber: input.accountNumber,
+      ...(input.minNaira === undefined ? {} : { minNaira: input.minNaira }),
+      gasBefore: swap.maxFee,
+      gasArriving: move?.refuel ? (move.refuelUnits ?? 0n) : 0n,
+    });
+    const terms: RouteTerms = {
+      ...(move
+        ? {
+            move: {
+              minReceiveUnits: move.minReceiveUnits,
+              quotedReceiveUnits: move.receiveUnits,
+              layerswapFeeUnits: move.layerswapFeeUnits,
+              refuel: move.refuel,
+              ...(move.refuelUnits !== undefined ? { refuelUnits: move.refuelUnits } : {}),
+              ...(move.refuelCostUnits !== undefined ? { refuelCostUnits: move.refuelCostUnits } : {}),
+              maxFee: move.maxFee,
+              feeIn: move.feeIn,
+            },
+          }
+        : {}),
+      swap: { sellUnits: swap.sellUnits, buyUnits: swap.buyUnits, minBuyUnits: swap.minBuyUnits, textileFeeUnits: swap.textileFeeUnits, maxFee: swap.maxFee },
+      estimateKobo: q.estimateKobo,
+      providerFee: q.providerFee,
+      bitdrumKobo: q.bitdrumKobo,
+    };
+    const at = now();
+    const row: NairaPayoutRow = {
+      // Also Textile's idempotency key, which must be 12 to 64 characters.
+      id: `po_${crypto.randomUUID()}`,
+      chain: q.chain,
+      send_units: q.sendUnits.toString(),
+      min_kobo: q.minKobo.toString(),
+      amount_sats: amountSats,
+      max_fee: q.maxFee.toString(),
+      status: "quoted",
+      approval: null,
+      textile_id: null,
+      target_kobo: null,
+      deposit_tx: null,
+      fee_paid: null,
+      bitdrum_fee: q.feeUnits.toString(),
+      bitdrum_fee_status: q.feeUnits > 0n ? "due" : null,
+      bitdrum_fee_tx: null,
+      provider: "busha",
+      asset: "cNGN",
+      asset_decimals: 6,
+      total_units: null,
+      gas_asset: null,
+      amount_usd: input.amount,
+      error: null,
+      created_at: at,
+      expires_at: at + NAIRA_QUOTE_SECS,
+      updated_at: at,
+      source_chain: chain,
+      source_units: sourceUnits.toString(),
+      route_plan: routeJson(terms),
+      bridge_id: null,
+      swap_id: null,
+    };
+    store.insertNairaPayout(row);
+    for (const [id, r] of this.nairaRecipients) if (r.until < at) this.nairaRecipients.delete(id);
+    this.nairaRecipients.set(row.id, { to: q.recipient, until: row.expires_at + APPROVAL_WINDOW_SECS, estimateKobo: q.estimateKobo });
+    return {
+      row,
+      estimateKobo: q.estimateKobo,
+      view: {
+        ...this.nairaPayoutView(row),
+        bank: q.recipient.bankName,
+        account_ending: q.recipient.accountNumber.slice(-4),
+        needs_human_approval: true,
+        next: "Call naira_payout with this payout_id. The human approves once, seeing the account holder's name, the least the bank receives and every fee. Bitdrum then moves, swaps and pays by itself, which takes a few minutes: follow it with naira_payout_status.",
+      },
+    };
+  }
+
+  /** A payout's dollar value in sats for the spending limits, refused if it doesn't fit them. */
+  private async nairaAmountSats(wallet: WalletProvider, amountUsd: number): Promise<number> {
+    const rate = await wallet.btcUsdRate();
+    const amountSats = Math.max(1, usdToSats(amountUsd, rate));
+    // A payout moves cNGN or USDT, so its limits read in dollars.
+    const decision = evaluatePayment({ amountSats, feeSats: 0, spentLast24h: this.deps.store.spentSince(now() - 86_400), isApprovedPayee: false, limits: this.limits(), fmt: rate > 0 ? inDollars(rate) : undefined });
+    if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent. Only the human can raise limits (set_limits needs their approval).`);
+    return amountSats;
+  }
+
   /** The same from USDT through Paycrest. Creates no order and moves nothing. */
   async quoteUsdtNairaPayout(input: UsdtNairaInput) {
     return this.operation(async () => {
@@ -1136,7 +1276,9 @@ export class PaymentService {
       provider_fee: price.providerFee,
       ...(moved ? { move_fee: `${fmtToken(moved.layerswapFeeUnits, celo)} USDT (Layerswap)` } : {}),
       ...(price.bitdrumKobo > 0n ? { bitdrum_fee: fmtNaira(price.bitdrumKobo.toString()) } : {}),
-      steps: moved ? "Three approvals: the move to BNB Smart Chain, a swap, then the payout." : "Two approvals: a swap, then the payout.",
+      steps: moved
+        ? "One approval. Bitdrum then moves the USDT to BNB Smart Chain, swaps it to cNGN and pays the bank by itself, in a few minutes."
+        : "One approval. Bitdrum then swaps the USDT to cNGN and pays the bank by itself.",
       ready: false,
     };
     if (input.chain !== "bsc" && !moving) return { ...shown, needs: "This route runs from BNB Smart Chain, and Bitdrum can't move USDT there from this network." };
@@ -1147,18 +1289,14 @@ export class PaymentService {
       if (err instanceof UserError) return { ...shown, needs: "Busha's verification status isn't available right now." };
       throw err;
     }
-    const least = ((price.bankKobo * 99n) / 100n).toString();
-    if (moved) {
-      // Each step's result is only known once it has run, so each step uses what the one before delivered.
-      return {
-        ...shown,
-        id_check: "done",
-        how:
-          `Call quote_bridge (from celo, to bsc, amount ${input.amount}), then bridge. When bridge_status says completed, call quote_swap (chain bsc, sell USDT, buy cNGN) ` +
-          `with the USDT it received, about ${swapAmount}, then swap. Then call find_naira_bank, and quote_naira_payout with the cNGN the swap gave, about ${price.sendAmount}, then naira_payout.`,
-      };
+    try {
+      const bank = await engine.findBank(input.bank);
+      const q = await this.routeQuote(wallet, { amount: input.amount, chain: input.chain, bankCode: bank.code, accountNumber: input.accountNumber });
+      return { ...shown, id_check: "done", bankKobo: q.estimateKobo, ready: true, payout_id: q.row.id, bank: bank.name };
+    } catch (err) {
+      if (err instanceof UserError) return { ...shown, id_check: "done", needs: err.message };
+      throw err;
     }
-    return { ...shown, id_check: "done", how: `Call quote_swap (chain bsc, sell USDT, buy cNGN, amount ${input.amount}), then swap. Then call find_naira_bank, and quote_naira_payout with amount_cngn ${price.sendAmount} and min_naira ${Number(least) / 100}, then naira_payout.` };
   }
 
   private async recordNairaQuote(wallet: WalletProvider, q: NairaPayoutQuote) {
@@ -1168,11 +1306,7 @@ export class PaymentService {
       const sent = store.noIdSentSince(now() - 86_400);
       if (sent + microUsdt(q.route.totalUnits, q.route.decimals) > NO_ID_DAILY_CAP) throw new UserError(overNoIdCap(sent));
     }
-    const rate = await wallet.btcUsdRate();
-    const amountSats = Math.max(1, usdToSats(q.amountUsd, rate));
-    // A payout moves cNGN or USDT, so its limits read in dollars.
-    const decision = evaluatePayment({ amountSats, feeSats: 0, spentLast24h: store.spentSince(now() - 86_400), isApprovedPayee: false, limits: this.limits(), fmt: rate > 0 ? inDollars(rate) : undefined });
-    if (!decision.allowed) throw new UserError(`${decision.reason}. Nothing was sent. Only the human can raise limits (set_limits needs their approval).`);
+    const amountSats = await this.nairaAmountSats(wallet, q.amountUsd);
     const at = now();
     const row: NairaPayoutRow = {
       // Also Textile's idempotency key, which must be 12 to 64 characters.
@@ -1227,20 +1361,28 @@ export class PaymentService {
         this.nairaRecipients.delete(id);
         throw new UserError("This payout quote expired. Call quote_naira_payout again.");
       }
-      const payouts = nairaEngine(await this.deps.wallet(), row);
+      const wallet = await this.deps.wallet();
+      const payouts = nairaEngine(wallet, row);
       if (!payouts) throw new UserError("Naira payouts aren't enabled on this wallet.");
       const saved = this.nairaRecipients.get(id);
       if (!saved) throw new UserError("Bitdrum doesn't keep bank details, and this quote's are gone. Call quote_naira_payout again.");
       // A code goes out through a notification channel or a log, which would carry the person's bank details.
       if ((await this.pickMethod(ctx)) === "code") throw new UserError("A Naira payout needs a passkey or passphrase approval on the Bitdrum page. Nothing was sent.");
       // What runs is this copy, as the human saw it, not whatever the database says later (audit H6).
+      const terms = row.source_chain ? routeTerms(row) : undefined;
+      if (terms && (!wallet.swaps || (terms.move && !wallet.bridges))) throw new UserError("Naira payouts from USDT aren't enabled on this wallet. Nothing was sent.");
       const plan = nairaPlan(row);
       if (!store.transitionNairaPayout(id, "quoted", "awaiting_approval")) return { ...this.nairaPayoutView(store.getNairaPayout(id)!), note: "This payout was already started." };
       try {
-        return await this.approveThen(ctx, nairaPrompt(row, saved.to, saved.estimateKobo), "call naira_payout_status", (approvedBy) => this.runNairaPayout(payouts, row, plan, saved.to, approvedBy));
+        return await this.approveThen(
+          ctx,
+          terms ? routePrompt(row, terms, saved.to) : nairaPrompt(row, saved.to, saved.estimateKobo),
+          "call naira_payout_status",
+          (approvedBy) => (terms ? this.beginRoute(wallet, row, terms, saved.to, approvedBy) : this.runNairaPayout(payouts, row, plan, saved.to, approvedBy)),
+        );
       } catch (err) {
         this.nairaRecipients.delete(id);
-        if (store.transitionNairaPayout(id, "awaiting_approval", "failed")) store.updateNairaPayout(id, { error: `It wasn't approved, so your ${row.asset} didn't move.` });
+        if (store.transitionNairaPayout(id, "awaiting_approval", "failed")) store.updateNairaPayout(id, { error: `It wasn't approved, so your ${row.source_chain ? "USDT" : row.asset} didn't move.` });
         throw err;
       }
     });
@@ -1271,22 +1413,286 @@ export class PaymentService {
       }
       if (started !== "started") throw new UserError("This payout was already started.");
       store.updateNairaPayout(row.id, { approval: approvedBy });
-      this.activeNairaPayouts.add(row.id);
-      try {
-        store.updateNairaPayout(row.id, await payouts.execute(row.id, plan, to, (p) => store.updateNairaPayout(row.id, p)));
-      } catch (err) {
-        // If the cNGN transaction exists its outcome is on-chain, whatever went wrong around it.
-        const onChain = await payouts.settle(row.id, plan, store.getNairaPayout(row.id)?.textile_id ?? null).catch(() => undefined);
-        if (!(err instanceof UserError)) this.deps.log?.(`payout ${row.id}: ${errorMessage(err)}`);
-        store.updateNairaPayout(row.id, onChain ?? { status: "failed", error: err instanceof UserError ? err.message : `The payout stopped before any ${row.asset} left the wallet.` });
-      } finally {
-        this.activeNairaPayouts.delete(row.id);
-      }
+      await this.sendNaira(payouts, row, plan, to);
       await this.collectNairaFee(row.id, payouts);
       return this.nairaPayoutView(store.getNairaPayout(row.id)!);
     } finally {
       this.nairaRecipients.delete(row.id);
     }
+  }
+
+  /** Books an approved payout and sends it, then records where it stands. */
+  private async sendNaira(payouts: NairaSettlementApi, row: NairaPayoutRow, plan: NairaPayoutPlan, to: NairaRecipient): Promise<void> {
+    const { store } = this.deps;
+    const mine = !this.activeNairaPayouts.has(row.id);
+    this.activeNairaPayouts.add(row.id);
+    try {
+      store.updateNairaPayout(row.id, await payouts.execute(row.id, plan, to, (p) => store.updateNairaPayout(row.id, p)));
+    } catch (err) {
+      // If the cNGN transaction exists its outcome is on-chain, whatever went wrong around it.
+      const onChain = await payouts.settle(row.id, plan, store.getNairaPayout(row.id)?.textile_id ?? null).catch(() => undefined);
+      if (!(err instanceof UserError)) this.deps.log?.(`payout ${row.id}: ${errorMessage(err)}`);
+      store.updateNairaPayout(row.id, onChain ?? { status: "failed", error: err instanceof UserError ? err.message : `The payout stopped before any ${row.asset} left the wallet.` });
+    } finally {
+      if (mine) this.activeNairaPayouts.delete(row.id);
+    }
+  }
+
+  // ---- Naira payouts from USDT ----
+
+  /** Starts an approved payout from USDT. Its steps take minutes, so it runs on after this returns. */
+  private beginRoute(wallet: WalletProvider, row: NairaPayoutRow, terms: RouteTerms, to: NairaRecipient, approvedBy: string): Record<string, unknown> {
+    const { store } = this.deps;
+    if (now() > row.expires_at + APPROVAL_WINDOW_SECS) {
+      store.transitionNairaPayout(row.id, "awaiting_approval", "expired");
+      this.nairaRecipients.delete(row.id);
+      throw new UserError("This approval came too late. Nothing was sent. Quote again.");
+    }
+    // Limits again at the start: other payments may have gone out while this one waited.
+    const decision = evaluatePayment({ amountSats: row.amount_sats, feeSats: 0, spentLast24h: store.spentSince(now() - 86_400, row.id), isApprovedPayee: false, limits: this.limits(), fmt: nairaLimitFmt(row) });
+    if (!decision.allowed) {
+      this.nairaRecipients.delete(row.id);
+      if (store.transitionNairaPayout(row.id, "awaiting_approval", "failed")) store.updateNairaPayout(row.id, { error: `${decision.reason}. Nothing was sent.` });
+      return this.nairaPayoutView(store.getNairaPayout(row.id)!);
+    }
+    if (!store.transitionNairaPayout(row.id, "awaiting_approval", terms.move ? "moving" : "swapping")) throw new UserError("This payout was already started.");
+    store.updateNairaPayout(row.id, { approval: approvedBy });
+    this.activeNairaPayouts.add(row.id);
+    void this.operation(() => this.runRoute(wallet, row, terms, to, approvedBy))
+      .catch((err) => this.deps.log?.(`payout ${row.id}: ${errorMessage(err)}`))
+      .finally(() => {
+        this.activeNairaPayouts.delete(row.id);
+        this.nairaRecipients.delete(row.id);
+      });
+    return {
+      ...this.nairaPayoutView(store.getNairaPayout(row.id)!),
+      next: `It's running: ${terms.move ? "the move, the swap and the payout take" : "the swap and the payout take"} a few minutes. Follow it with naira_payout_status.`,
+    };
+  }
+
+  /**
+   * The approved steps in order, each held to the approval: the move (from
+   * Celo), the swap of what arrived, and the payout of what the swap bought.
+   * One that can't meet it stops the payout, and the rest stays in the wallet.
+   */
+  private async runRoute(wallet: WalletProvider, row: NairaPayoutRow, terms: RouteTerms, to: NairaRecipient, approvedBy: string): Promise<void> {
+    const { store } = this.deps;
+    const id = row.id;
+    const timing = this.deps.routeTiming ?? {};
+    const pollMs = timing.pollMs ?? ROUTE_POLL_MS;
+    const bsc = EVM_CHAINS.bsc!;
+    let stage: NairaPayoutStatus = terms.move ? "moving" : "swapping";
+    const stop = (why: string) => {
+      if (store.transitionNairaPayout(id, stage, "failed")) store.updateNairaPayout(id, { error: why });
+    };
+    // Also marks it alive. False once anything else has changed its status: then it isn't this run's any more.
+    const alive = () => store.transitionNairaPayout(id, stage, stage);
+    try {
+      let sellUnits = terms.swap.sellUnits;
+      if (terms.move) {
+        if (!wallet.bridges) return stop("Moving USDT between networks was turned off on this server, so your USDT didn't move. The bank wasn't paid.");
+        const b = await this.routeMove(wallet.bridges, row, terms.move, approvedBy, pollMs, timing.moveWaitMs ?? ROUTE_MOVE_WAIT_MS, alive);
+        if (!b) return;
+        if (b.status !== "completed" || b.received_units === null) return stop(moveStopText(b));
+        const received = BigInt(b.received_units);
+        if (received < terms.move.minReceiveUnits) {
+          return stop(`The move delivered ${fmtToken(received, bsc.decimals)} USDT, less than the ${fmtToken(terms.move.minReceiveUnits, bsc.decimals)} you approved, so Bitdrum stopped before the swap. That USDT is in this wallet on BNB Smart Chain. The bank wasn't paid.`);
+        }
+        sellUnits = received;
+        if (terms.move.refuel) {
+          // The swap's network fee comes from the BNB the move bought, which lands in a transaction of its own.
+          const until = Date.now() + (timing.gasWaitMs ?? ROUTE_GAS_WAIT_MS);
+          while ((await wallet.bridges.gasOn("bsc").catch(() => 0n)) < terms.swap.maxFee) {
+            if (Date.now() >= until) {
+              return stop(`The BNB the move bought for network fees hasn't arrived on BNB Smart Chain yet, so Bitdrum stopped before the swap. Your ${fmtToken(received, bsc.decimals)} USDT is in this wallet on BNB Smart Chain. The bank wasn't paid.`);
+            }
+            if (!alive()) return;
+            await sleep(pollMs);
+          }
+        }
+        if (!store.transitionNairaPayout(id, "moving", "swapping")) return;
+        stage = "swapping";
+      }
+      const left = `Your ${fmtToken(sellUnits, bsc.decimals)} USDT is in this wallet on BNB Smart Chain. The bank wasn't paid.`;
+      const swaps = wallet.swaps;
+      const payouts = wallet.nairaPayouts;
+      if (!swaps || !payouts) return stop(`Naira payouts were turned off on this server, so Bitdrum stopped before the swap. ${left}`);
+      const s = await this.routeSwap(swaps, row, terms, sellUnits, approvedBy, pollMs, timing.swapWaitMs ?? ROUTE_SWAP_WAIT_MS, alive);
+      if (!s) return;
+      if (s.status === "approving" || s.status === "swapping") {
+        return stop(`The swap to cNGN hasn't confirmed yet, so Bitdrum stopped before the payout. Follow it with swap_status ${s.id}: what it bought, or the USDT, stays in this wallet on BNB Smart Chain. The bank wasn't paid.`);
+      }
+      if (s.status !== "completed" || s.bought_units === null) return stop(`The swap to cNGN didn't go through. ${s.error ?? ""} ${left}`.replace(/\s+/g, " "));
+      const bought = BigInt(s.bought_units);
+      const split = payouts.splitFee(bought);
+      // The real amounts first, then the step: a run that dies between them leaves a swapping payout, which says where the cNGN is.
+      store.updateNairaPayout(id, { send_units: split.sendUnits.toString(), bitdrum_fee: split.feeUnits.toString(), bitdrum_fee_status: split.feeUnits > 0n ? "due" : null });
+      if (!store.transitionNairaPayout(id, "swapping", "booking")) return;
+      stage = "booking";
+      // The least the bank may receive and the gas, as the human approved them.
+      await this.sendNaira(payouts, row, { sendUnits: split.sendUnits, minKobo: BigInt(row.min_kobo), maxFee: BigInt(row.max_fee), feeUnits: split.feeUnits }, to);
+      const after = store.getNairaPayout(id)!;
+      if (after.status === "failed" && !after.deposit_tx) store.updateNairaPayout(id, { error: `${after.error ?? "The payout stopped."} The ${fmtToken(bought, 6, 2)} cNGN from the swap is in this wallet on BNB Smart Chain.` });
+      await this.collectNairaFee(id, payouts);
+    } catch (err) {
+      if (!(err instanceof UserError)) this.deps.log?.(`payout ${id}: ${errorMessage(err)}`);
+      const said = err instanceof UserError ? err.message : "The payout stopped unexpectedly.";
+      if (stage !== "booking") stop(`${said} ${this.routeLeftover(store.getNairaPayout(id)!)} The bank wasn't paid.`);
+    }
+  }
+
+  /** Runs the approved move and follows it until it ends or has been waited on long enough. Undefined: the payout was stopped elsewhere. */
+  private async routeMove(bridges: BridgeApi, row: NairaPayoutRow, m: RouteMove, approvedBy: string, pollMs: number, waitMs: number, alive: () => boolean): Promise<BridgeRow | undefined> {
+    const { store } = this.deps;
+    const at = now();
+    const id = `br_${shortId()}`;
+    store.insertBridge({
+      id,
+      from_chain: "celo",
+      to_chain: "bsc",
+      send_units: row.source_units!,
+      quoted_receive_units: m.quotedReceiveUnits.toString(),
+      min_receive_units: m.minReceiveUnits.toString(),
+      layerswap_fee_units: m.layerswapFeeUnits.toString(),
+      refuel: m.refuel ? 1 : 0,
+      refuel_units: m.refuelUnits?.toString() ?? null,
+      refuel_cost_units: m.refuelCostUnits?.toString() ?? null,
+      max_fee: m.maxFee.toString(),
+      fee_in: m.feeIn,
+      status: "starting",
+      approval: approvedBy,
+      layerswap_id: null,
+      deposit_tx: null,
+      output_tx: null,
+      refuel_tx: null,
+      refund_tx: null,
+      received_units: null,
+      refunded_units: null,
+      fee_paid: null,
+      error: null,
+      created_at: at,
+      expires_at: row.expires_at,
+      updated_at: at,
+    });
+    store.updateNairaPayout(row.id, { bridge_id: id });
+    const plan: BridgePlan = { from: "celo", to: "bsc", sendUnits: BigInt(row.source_units!), minReceiveUnits: m.minReceiveUnits, refuel: m.refuel, maxFee: m.maxFee, feeIn: m.feeIn };
+    this.activeBridges.add(id);
+    try {
+      try {
+        store.updateBridge(id, await bridges.execute(id, plan, (p) => store.updateBridge(id, p)));
+      } catch (err) {
+        // If the deposit exists its outcome is on-chain, whatever went wrong around it.
+        const onChain = await bridges.settle(id, plan, store.getBridge(id)?.layerswap_id ?? null).catch(() => undefined);
+        if (!(err instanceof UserError)) this.deps.log?.(`move ${id}: ${errorMessage(err)}`);
+        store.updateBridge(id, onChain ?? { status: "failed", error: err instanceof UserError ? err.message : "The move stopped before any USDT went out, so it didn't move." });
+      }
+      const until = Date.now() + waitMs;
+      for (;;) {
+        const b = store.getBridge(id)!;
+        if (!MOVE_RUNNING.has(b.status) || Date.now() >= until) return b;
+        if (!alive()) return undefined;
+        await sleep(pollMs);
+        const p = await bridges.settle(id, plan, b.layerswap_id).catch(() => undefined);
+        if (p) store.updateBridge(id, p);
+      }
+    } finally {
+      this.activeBridges.delete(id);
+    }
+  }
+
+  /**
+   * Swaps what the move delivered, or what was quoted on BNB Smart Chain. It's
+   * priced again on that amount, and the firm price is held to the better of
+   * that and the floor the human approved. Undefined: the payout was stopped elsewhere.
+   */
+  private async routeSwap(swaps: SwapApi, row: NairaPayoutRow, terms: RouteTerms, sellUnits: bigint, approvedBy: string, pollMs: number, waitMs: number, alive: () => boolean): Promise<SwapRow | undefined> {
+    const { store } = this.deps;
+    const bsc = EVM_CHAINS.bsc!;
+    const fresh = await swaps.plan({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: microAmount(sellUnits, bsc.decimals) });
+    const approved = (terms.swap.minBuyUnits * fresh.sellUnits) / terms.swap.sellUnits;
+    const plan: SwapPlan = {
+      chain: "bsc",
+      sell: "USDT",
+      buy: "cNGN",
+      sellUnits: fresh.sellUnits,
+      minBuyUnits: fresh.minBuyUnits > approved ? fresh.minBuyUnits : approved,
+      maxFee: terms.swap.maxFee,
+      feeIn: "native",
+      ...(fresh.venue === "uniswap" ? { venue: "uniswap" as const, ...(fresh.route ? { route: fresh.route } : {}) } : {}),
+    };
+    await swaps.marketCheck(plan);
+    const at = now();
+    const id = `sw_${shortId()}`;
+    store.insertSwap({
+      id,
+      chain: "bsc",
+      sell_symbol: "USDT",
+      buy_symbol: "cNGN",
+      sell_units: plan.sellUnits.toString(),
+      quoted_buy_units: fresh.buyUnits.toString(),
+      min_buy_units: plan.minBuyUnits.toString(),
+      textile_fee_units: fresh.textileFeeUnits.toString(),
+      max_fee: plan.maxFee.toString(),
+      fee_asset: bsc.gas,
+      fee_in: "native",
+      status: "approving",
+      approval: approvedBy,
+      rfq_id: null,
+      approve_tx: null,
+      swap_tx: null,
+      sold_units: null,
+      bought_units: null,
+      fee_paid: null,
+      error: null,
+      created_at: at,
+      expires_at: row.expires_at,
+      updated_at: at,
+      venue: fresh.venue,
+      route: fresh.route ?? null,
+    });
+    store.updateNairaPayout(row.id, { swap_id: id });
+    this.activeSwaps.add(id);
+    try {
+      try {
+        store.updateSwap(id, await swaps.execute(id, plan, (p) => store.updateSwap(id, p)));
+      } catch (err) {
+        // If the swap transaction exists its outcome is on-chain, whatever went wrong around it.
+        const onChain = await swaps.settle(id, plan).catch(() => undefined);
+        if (!(err instanceof UserError)) this.deps.log?.(`swap ${id}: ${errorMessage(err)}`);
+        store.updateSwap(id, onChain ?? { status: "failed", error: err instanceof UserError ? err.message : "The swap stopped before it went out, so your tokens didn't move." });
+      }
+      const until = Date.now() + waitMs;
+      for (;;) {
+        const s = store.getSwap(id)!;
+        if ((s.status !== "approving" && s.status !== "swapping") || Date.now() >= until) return s;
+        if (!alive()) return undefined;
+        await sleep(pollMs);
+        const p = await swaps.settle(id, plan).catch(() => undefined);
+        if (p) store.updateSwap(id, p);
+      }
+    } finally {
+      this.activeSwaps.delete(id);
+    }
+  }
+
+  /** Where a stopped payout from USDT left the money, from its steps' own records. */
+  private routeLeftover(r: NairaPayoutRow): string {
+    const { store } = this.deps;
+    const bsc = EVM_CHAINS.bsc!;
+    const swap = r.swap_id ? store.getSwap(r.swap_id) : undefined;
+    if (swap) {
+      if (swap.status === "completed" && swap.bought_units) return `The ${fmtToken(BigInt(swap.bought_units), 6, 2)} cNGN from the swap is in this wallet on BNB Smart Chain.`;
+      if (swap.status === "approving" || swap.status === "swapping") return `See swap_status ${swap.id}: what it bought, or the USDT, is in this wallet on BNB Smart Chain.`;
+      return "The USDT is in this wallet on BNB Smart Chain.";
+    }
+    const move = r.bridge_id ? store.getBridge(r.bridge_id) : undefined;
+    if (move) {
+      if (move.status === "completed" && move.received_units) return `The ${fmtToken(BigInt(move.received_units), bsc.decimals)} USDT that arrived is in this wallet on BNB Smart Chain.`;
+      if (MOVE_RUNNING.has(move.status)) return `The USDT is on its way to this wallet on BNB Smart Chain: follow it with bridge_status ${move.id}.`;
+      if (move.status === "refunded" || move.status === "refund_pending") return `Layerswap is returning the USDT to this wallet on Celo: see bridge_status ${move.id}.`;
+      if (move.status === "stuck") return `Layerswap has the USDT: see bridge_status ${move.id}.`;
+    }
+    return "Your USDT didn't move.";
   }
 
   /** One payout's status, or the most recent ones. */
@@ -1296,7 +1702,7 @@ export class PaymentService {
       if (!id) return { payouts: store.listNairaPayouts(20).map((r) => this.nairaPayoutView(r)) };
       const row = store.getNairaPayout(id);
       if (!row) throw new UserError(`No payout ${id}.`);
-      if (["awaiting_approval", "booking", "sending", "processing", "refund_pending"].includes(row.status) || nairaFeeOpen(row)) {
+      if (["awaiting_approval", "moving", "swapping", "booking", "sending", "processing", "refund_pending"].includes(row.status) || nairaFeeOpen(row)) {
         const payouts = nairaEngine(await this.deps.wallet(), row);
         if (payouts) await this.reconcileNairaPayout(row, payouts).catch((err) => this.deps.log?.(`reconciling payout ${id}: ${errorMessage(err)}`));
       }
@@ -1309,6 +1715,16 @@ export class PaymentService {
     if (this.activeNairaPayouts.has(row.id)) return;
     if (row.status === "awaiting_approval") {
       if (row.expires_at + APPROVAL_WINDOW_SECS < now() && store.transitionNairaPayout(row.id, "awaiting_approval", "expired")) this.nairaRecipients.delete(row.id);
+      return;
+    }
+    if (row.status === "moving" || row.status === "swapping") {
+      // The bank details lived only in the run's memory, so an interrupted payout from USDT can't go on: it says where the money is.
+      const step = row.status === "moving" ? (row.bridge_id ? store.getBridge(row.bridge_id) : undefined) : row.swap_id ? store.getSwap(row.swap_id) : undefined;
+      if (Math.max(row.updated_at, step?.updated_at ?? 0) >= now() - ROUTE_STALE_SECS) return;
+      if (store.transitionNairaPayout(row.id, row.status, "failed")) {
+        this.nairaRecipients.delete(row.id);
+        store.updateNairaPayout(row.id, { error: `Bitdrum was interrupted before this payout finished, so the bank wasn't paid. ${this.routeLeftover(row)} To finish, ask for the payout again.` });
+      }
       return;
     }
     if (row.status !== "completed") {
@@ -1346,6 +1762,7 @@ export class PaymentService {
       payout_id: r.id,
       status: r.status,
       you_send: nairaToken(r, r.total_units ?? r.send_units),
+      ...(r.source_chain ? routeView(r) : {}),
       ...(r.provider === "paycrest" ? { converted: nairaToken(r, r.send_units), paycrest_fee: nairaToken(r, paycrestFee(r)) } : {}),
       bank_gets_at_least: fmtNaira(r.min_kobo),
       // Only while it's still what the bank gets: the error says what a stopped payout was offered.
@@ -1357,9 +1774,9 @@ export class PaymentService {
             ...(r.bitdrum_fee_tx ? { bitdrum_fee_tx: r.bitdrum_fee_tx } : {}),
           }
         : {}),
-      network_fee_at_most: `${fmtGas(nairaGasCap(r))} ${nairaGasAsset(r)}`,
+      network_fee_at_most: r.source_chain ? routeGasText(r) : `${fmtGas(nairaGasCap(r))} ${nairaGasAsset(r)}`,
       ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
-      ...(r.fee_paid !== null ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${nairaGasAsset(r)}` } : {}),
+      ...(r.fee_paid !== null ? { [r.source_chain ? "payout_network_fee_paid" : "network_fee_paid"]: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${nairaGasAsset(r)}` } : {}),
       ...(r.deposit_tx ? { tx_hash: r.deposit_tx } : {}),
       ...(r.textile_id ? { [r.provider === "paycrest" ? "paycrest_order_id" : "textile_transfer_id"]: r.textile_id } : {}),
       ...(r.error ? { error: r.error } : {}),
@@ -2478,6 +2895,196 @@ function nairaPlan(r: NairaPayoutRow): NairaPayoutPlan {
   };
 }
 
+export interface NairaRouteRequest {
+  /** USDT leaving the wallet, every fee included. */
+  amount: number;
+  /** Where it is now: celo or bsc. */
+  chain: string;
+  bankCode: string;
+  accountNumber: string;
+  minNaira?: number;
+}
+
+/** A payout from Celo's move to BNB Smart Chain, as approved. Amounts are base units: what's sent in Celo's USDT, what arrives in BNB Smart Chain's. */
+interface RouteMove {
+  minReceiveUnits: bigint;
+  quotedReceiveUnits: bigint;
+  layerswapFeeUnits: bigint;
+  refuel: boolean;
+  /** BNB arriving with it for the fees there, in 18-decimal units, and the Celo USDT that buys it. */
+  refuelUnits?: bigint;
+  refuelCostUnits?: bigint;
+  /** The deposit's network fee cap on Celo, in 18-decimal units of what pays it. */
+  maxFee: bigint;
+  feeIn: FeeChoice;
+}
+
+/** A Naira payout from USDT, as the human approves it. It runs from this copy, never from the record. */
+interface RouteTerms {
+  /** From Celo only. */
+  move?: RouteMove;
+  /** The swap as priced: `sellUnits` of BNB Smart Chain's USDT should buy `buyUnits` cNGN and may buy no less than `minBuyUnits`. Its gas cap is in BNB. */
+  swap: { sellUnits: bigint; buyUnits: bigint; minBuyUnits: bigint; textileFeeUnits: bigint; maxFee: bigint };
+  /** What the bank should get, in kobo, with Busha's and Bitdrum's charges for it. */
+  estimateKobo: bigint;
+  providerFee: string;
+  bitdrumKobo: bigint;
+}
+
+/** A move that hasn't ended yet. */
+const MOVE_RUNNING = new Set(["starting", "sending", "bridging"]);
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Base units of a USDT with `decimals` as whole USDT, cut to six decimals: what a swap quote takes. */
+const microAmount = (units: bigint, decimals: number) => Number(units / 10n ** BigInt(decimals - 6)) / 1e6;
+
+const routeJson = (t: RouteTerms) => JSON.stringify(t, (_key, v: unknown) => (typeof v === "bigint" ? v.toString() : v));
+
+/** Busha's charges, as Bitdrum writes them. A stored plan saying anything else isn't shown to the human. */
+const PROVIDER_FEE = /^₦[\d,]+(\.\d{2})? transfer fee( and \d{1,2}(\.\d{1,2})?% on the rate)?$/;
+
+const UNITS = /^\d{1,78}$/;
+
+/** A payout's approved route, read back from its record. One that isn't whole is refused, never run on a guess. */
+function routeTerms(r: NairaPayoutRow): RouteTerms {
+  const bad = () => new UserError("This payout's record can't be read. Nothing was sent. Quote again.");
+  const units = (v: unknown): bigint => {
+    if (typeof v !== "string" || !UNITS.test(v)) throw bad();
+    return BigInt(v);
+  };
+  const maybe = (v: unknown) => (v === undefined || v === null ? undefined : units(v));
+  let raw: Record<string, any>;
+  try {
+    raw = JSON.parse(r.route_plan ?? "") as Record<string, any>;
+  } catch {
+    throw bad();
+  }
+  if (!raw || typeof raw !== "object" || !raw.swap || typeof raw.swap !== "object") throw bad();
+  if (units(r.source_units) === 0n) throw bad();
+  const m = raw.move as Record<string, unknown> | undefined;
+  if ((r.source_chain === "celo") !== Boolean(m)) throw bad();
+  const s = raw.swap as Record<string, unknown>;
+  const sellUnits = units(s.sellUnits);
+  if (sellUnits === 0n) throw bad();
+  let move: RouteMove | undefined;
+  if (m) {
+    const refuelUnits = maybe(m.refuelUnits);
+    const refuelCostUnits = maybe(m.refuelCostUnits);
+    move = {
+      minReceiveUnits: units(m.minReceiveUnits),
+      quotedReceiveUnits: units(m.quotedReceiveUnits),
+      layerswapFeeUnits: units(m.layerswapFeeUnits),
+      refuel: m.refuel === true,
+      ...(refuelUnits !== undefined ? { refuelUnits } : {}),
+      ...(refuelCostUnits !== undefined ? { refuelCostUnits } : {}),
+      maxFee: units(m.maxFee),
+      feeIn: m.feeIn === "usdt" ? "usdt" : "native",
+    };
+  }
+  return {
+    ...(move ? { move } : {}),
+    swap: { sellUnits, buyUnits: units(s.buyUnits), minBuyUnits: units(s.minBuyUnits), textileFeeUnits: units(s.textileFeeUnits), maxFee: units(s.maxFee) },
+    estimateKobo: units(raw.estimateKobo),
+    providerFee: typeof raw.providerFee === "string" && PROVIDER_FEE.test(raw.providerFee) ? raw.providerFee : "Busha's own fee, inside its rate",
+    bitdrumKobo: units(raw.bitdrumKobo),
+  };
+}
+
+/** The most a payout from USDT may spend on network fees: the move's on Celo, the swap's and the payout's on BNB Smart Chain. */
+function routeGasText(r: NairaPayoutRow, t?: RouteTerms): string {
+  let terms = t;
+  if (!terms) {
+    try {
+      terms = routeTerms(r);
+    } catch {
+      return `${fmtGas(nairaGasCap(r))} BNB`;
+    }
+  }
+  const bnb = Number(terms.swap.maxFee + BigInt(r.max_fee) * (BigInt(r.bitdrum_fee) > 0n ? 2n : 1n)) / 1e18;
+  const onBsc = `${fmtGas(bnb)} BNB on BNB Smart Chain`;
+  if (!terms.move) return onBsc;
+  return `${fmtGas(Number(terms.move.maxFee) / 1e18)} ${terms.move.feeIn === "usdt" ? "USDT" : EVM_CHAINS.celo!.gas} on Celo and ${onBsc}`;
+}
+
+/** The BNB a move from Celo buys for the steps after it, and what that costs. */
+function routeRefuelText(m: RouteMove): string {
+  const coin = m.refuelUnits ? `about ${fmtGas(Number(m.refuelUnits) / 1e18)} BNB` : "some BNB";
+  const cost = m.refuelCostUnits ? `, bought with ${fmtToken(m.refuelCostUnits, EVM_CHAINS.celo!.decimals)} USDT of the amount` : ", bought with part of the amount";
+  return `${coin}${cost}, for the network fees of the swap and the payout`;
+}
+
+/** The one approval for a payout from USDT: each step, the account holder's name and the least the bank receives. Every value here is computed by Bitdrum. */
+function routePrompt(r: NairaPayoutRow, t: RouteTerms, to: NairaRecipient): Prompt {
+  const src = EVM_CHAINS[r.source_chain!]!;
+  const bsc = EVM_CHAINS.bsc!;
+  const fee = BigInt(r.bitdrum_fee);
+  const perUsdt = (t.swap.minBuyUnits * 10n ** BigInt(bsc.decimals)) / t.swap.sellUnits;
+  return {
+    title: "Send Naira to this bank account?",
+    rows: [
+      { label: "You send", value: `${fmtToken(BigInt(r.source_units!), src.decimals)} USDT on ${src.name}` },
+      { label: "Account holder", value: to.accountName },
+      { label: "Bank", value: to.bankName },
+      { label: "Account number", value: to.accountNumber },
+      { label: "Bank receives", value: `about ${fmtNaira(t.estimateKobo.toString())}, at least ${fmtNaira(r.min_kobo)}` },
+      ...(t.move
+        ? [
+            { label: "Move", value: `to BNB Smart Chain through Layerswap: at least ${fmtToken(t.move.minReceiveUnits, bsc.decimals)} USDT arrives, its ${fmtToken(t.move.layerswapFeeUnits, src.decimals)} USDT fee included` },
+            ...(t.move.refuel ? [{ label: "BNB for fees", value: routeRefuelText(t.move) }] : []),
+          ]
+        : []),
+      { label: "Swap", value: `USDT to cNGN through Textile, at least ${fmtToken(perUsdt, 6, 2)} cNGN per USDT, its fee included` },
+      { label: "Busha fee", value: t.providerFee },
+      ...(fee > 0n ? [{ label: "Bitdrum fee", value: `about ${fmtNaira(t.bitdrumKobo.toString())} in cNGN, only after the bank is paid` }] : []),
+      { label: "Network fees", value: `at most ${routeGasText(r, t)}, paid from this wallet` },
+    ],
+    detail: [
+      "Check the name. A bank transfer can't be pulled back once it lands.",
+      "After this one approval Bitdrum runs each step by itself, held to what you approve here. If a step would give less, it stops there, and the rest stays in this wallet as USDT or cNGN.",
+      `${t.move ? "Layerswap moves the USDT, Textile swaps it and Busha pays the bank." : "Textile swaps the USDT and Busha pays the bank."} If Busha can't deliver, it returns the cNGN to this wallet.`,
+      "By approving you accept Busha's terms: https://busha.io/terms-of-use",
+    ],
+    action: "Approve with passkey",
+    tone: "pay",
+  };
+}
+
+/** What a payout from USDT adds to its view: where it started, its steps, and the ids to follow them by. */
+function routeView(r: NairaPayoutRow) {
+  const src = EVM_CHAINS[r.source_chain!];
+  const sent = r.source_units && UNITS.test(r.source_units) ? fmtToken(BigInt(r.source_units), src?.decimals ?? 6) : "?";
+  let estimate: bigint | undefined;
+  try {
+    estimate = routeTerms(r).estimateKobo;
+  } catch {
+    estimate = undefined;
+  }
+  const swapped = r.deposit_tx !== null || ["booking", "sending", "processing", "completed", "refund_pending", "refunded", "cancelled"].includes(r.status);
+  return {
+    you_send: `${sent} USDT on ${chainName(r.source_chain!)}`,
+    steps: r.source_chain === "celo" ? "moves the USDT to BNB Smart Chain, swaps it to cNGN, then Busha pays the bank" : "swaps the USDT to cNGN, then Busha pays the bank",
+    ...(estimate !== undefined && (r.status === "quoted" || r.status === "awaiting_approval") ? { bank_gets_about: fmtNaira(estimate.toString()) } : {}),
+    ...(swapped ? { cngn_to_bank: `${fmtToken(BigInt(r.send_units), 6, 2)} cNGN` } : {}),
+    ...(r.bridge_id ? { bridge_id: r.bridge_id } : {}),
+    ...(r.swap_id ? { swap_id: r.swap_id } : {}),
+  };
+}
+
+/** Why a payout from Celo stopped at its move, in Bitdrum's own words. */
+function moveStopText(b: BridgeRow): string {
+  if (MOVE_RUNNING.has(b.status)) {
+    return `The move to BNB Smart Chain is taking longer than usual, so Bitdrum stopped before the swap. The USDT should still arrive in this wallet on BNB Smart Chain: follow it with bridge_status ${b.id}, then ask for the payout again from there. The bank wasn't paid.`;
+  }
+  const why = b.error ?? (b.status === "failed" ? "The move to BNB Smart Chain didn't go through, so your USDT didn't move." : "The move to BNB Smart Chain didn't finish.");
+  return `${why}${["stuck", "refund_pending", "refunded"].includes(b.status) ? ` See bridge_status ${b.id}.` : ""} The bank wasn't paid.`;
+}
+
+/** Why a payout from USDT on BNB Smart Chain can't start: what's missing, as quote_swap lists it. */
+function shortfallText(s: SwapShortfall): string {
+  return `This wallet can't pay this out from ${s.chainName} yet. It needs ${notReadyView(s).missing.join("; and ")}. Send that to ${s.address} on ${s.chainName}, then ask again. Nothing was sent.`;
+}
+
 export interface NairaCompareInput {
   /** USDT leaving the wallet, all fees included. */
   amount: number;
@@ -2501,7 +3108,6 @@ interface NairaRouteOption {
   ready?: boolean;
   payout_id?: string;
   bank?: string;
-  how?: string;
   needs?: string;
 }
 

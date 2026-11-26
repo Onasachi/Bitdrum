@@ -383,6 +383,33 @@ export class SwapEngine implements SwapApi {
     throw new NoPrice(`No one is pricing ${sell.symbol} to ${buy.symbol} on ${chain.name} right now: Textile's market makers aren't quoting it${tried ? ", and no Uniswap pool route prices it" : ""}. Nothing was swapped.`);
   }
 
+  /**
+   * A swap whose tokens are still on their way, as a Naira payout from Celo
+   * moves them first: the same price and market check as a quote, with the
+   * network fee sized for an approval and the swap, payable in the gas coin.
+   */
+  async plan(input: SwapQuoteInput): Promise<SwapQuoteResult> {
+    const { venue, chain } = this.place(input.chain);
+    const { sell, buy } = this.tokens(venue, chain, input.sell, input.buy);
+    const sellUnits = swapUnits(input.amount, sell);
+    const priced = await this.price(venue, chain, sell, buy, sellUnits);
+    const fee = await this.evm.gasBudget(chain.id, APPROVE_GAS + (priced.venue === "uniswap" ? UNISWAP_SWAP_GAS : SWAP_GAS), "native");
+    return {
+      chain: chain.id,
+      chainName: chain.name,
+      sell: sell.symbol,
+      buy: buy.symbol,
+      sellUnits,
+      buyUnits: priced.buyUnits,
+      minBuyUnits: (priced.buyUnits * (10_000n - SLIPPAGE_BPS)) / 10_000n,
+      textileFeeUnits: priced.feeUnits,
+      feeIn: "native",
+      ...fee,
+      venue: priced.venue,
+      ...(priced.route ? { route: priced.route.path } : {}),
+    };
+  }
+
   async previewBuy(input: SwapQuoteInput): Promise<bigint> {
     const { venue, chain } = this.place(input.chain);
     const { sell, buy } = this.tokens(venue, chain, input.sell, input.buy);

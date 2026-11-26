@@ -80,7 +80,8 @@ export interface PaymentRow {
 
 export type SwapStatus = "quoted" | "awaiting_approval" | "approving" | "swapping" | "completed" | "failed" | "expired";
 
-export type NairaPayoutStatus = "quoted" | "awaiting_approval" | "booking" | "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed" | "expired";
+/** A payout from USDT is `moving` it to BNB Smart Chain, then `swapping` it to cNGN, before it books. */
+export type NairaPayoutStatus = "quoted" | "awaiting_approval" | "moving" | "swapping" | "booking" | "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed" | "expired";
 
 /** A payout from cNGN to a bank. It records amounts and references, and deliberately has no bank fields. */
 /** `due` until the bank is paid. `waived`: it was paid less than approved. `unpaid`: the wallet couldn't cover it. */
@@ -121,6 +122,14 @@ export interface NairaPayoutRow {
   created_at: number;
   expires_at: number;
   updated_at: number;
+  /** From USDT: the network it leaves from (celo or bsc), and how much, in that USDT's base units. Null on a payout from cNGN. */
+  source_chain?: string | null;
+  source_units?: string | null;
+  /** From USDT: the approved move, swap and price, as JSON. Amounts only. */
+  route_plan?: string | null;
+  /** From USDT: the move and the swap it ran, once each started. */
+  bridge_id?: string | null;
+  swap_id?: string | null;
 }
 
 /** A swap inside this wallet. Token amounts are base units as decimal strings: they don't fit a double. */
@@ -408,6 +417,11 @@ export class Store {
       ["total_units", "TEXT"],
       ["gas_asset", "TEXT"],
       ["amount_usd", "REAL"],
+      ["source_chain", "TEXT"],
+      ["source_units", "TEXT"],
+      ["route_plan", "TEXT"],
+      ["bridge_id", "TEXT"],
+      ["swap_id", "TEXT"],
     ] as const) {
       if (!nairaColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE naira_payouts ADD COLUMN ${name} ${type}`);
     }
@@ -632,7 +646,7 @@ export class Store {
   /** Payouts that haven't reached a final state, or were delivered with Bitdrum's fee still to take. */
   unsettledNairaPayouts(): NairaPayoutRow[] {
     return this.db
-      .prepare("SELECT * FROM naira_payouts WHERE status IN ('awaiting_approval', 'booking', 'sending', 'processing', 'refund_pending') OR (status = 'completed' AND bitdrum_fee_status IN ('due', 'sending'))")
+      .prepare("SELECT * FROM naira_payouts WHERE status IN ('awaiting_approval', 'moving', 'swapping', 'booking', 'sending', 'processing', 'refund_pending') OR (status = 'completed' AND bitdrum_fee_status IN ('due', 'sending'))")
       .all() as NairaPayoutRow[];
   }
 
@@ -735,7 +749,7 @@ export class Store {
     const payouts = this.db
       .prepare(
         `SELECT COALESCE(SUM(amount_sats), 0) AS total FROM naira_payouts
-         WHERE status IN ('booking', 'sending', 'processing', 'refund_pending', 'completed') AND created_at >= ? AND id != ?`,
+         WHERE status IN ('moving', 'swapping', 'booking', 'sending', 'processing', 'refund_pending', 'completed') AND created_at >= ? AND id != ?`,
       )
       .get(since, excludePaymentId) as { total: number };
     return row.total + payouts.total;

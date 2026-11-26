@@ -854,6 +854,85 @@ describe("Busha's price before anything is booked", () => {
   });
 });
 
+describe("a payout whose cNGN a swap will buy", () => {
+  const FEE: NairaFeePolicy = { bps: 25, minKobo: 1_000, maxKobo: 50_000, address: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" };
+  const ROUTE = { cngnUnits: CNGN(14_000n), minCngnUnits: CNGN(13_800n), bankCode: ACCESS, accountNumber: ACCOUNT, gasBefore: 0n, gasArriving: 0n };
+  const engine = async (o: Parameters<typeof setup>[0] = {}) => {
+    const s = await setup({ held: 0n, ...o });
+    return { s, e: new NairaPayouts(s.evm, new RampClient(API_KEY, s.ramp.fetchImpl, 1), market, { pollMs: 1, depositWaitMs: 5, bushaRate: async () => "0.9995", ...(o.fee ? { fee: o.fee } : {}) }) };
+  };
+
+  it("checks the account and Busha's checks before the wallet holds any cNGN", async () => {
+    const { s, e } = await engine();
+    const q = await e.quoteRoute(ROUTE);
+    expect(q).toEqual({
+      chain: "bsc",
+      sendUnits: CNGN(14_000n),
+      feeUnits: 0n,
+      estimateKobo: bushaBankKobo(CNGN(14_000n), "0.9995"),
+      minKobo: (bushaBankKobo(CNGN(13_800n), "0.9995") * 9_950n) / 10_000n,
+      maxFee: q.maxFee,
+      feeAsset: "BNB",
+      providerFee: "₦107.50 transfer fee and 0.05% on the rate",
+      bitdrumKobo: 0n,
+      recipient: { bankCode: ACCESS, bankName: "Access Bank", accountNumber: ACCOUNT, accountName: HOLDER },
+    });
+    expect(q.maxFee).toBeGreaterThan(0n);
+    expect(s.ramp.lookups()).toHaveLength(1);
+    expect(s.ramp.books()).toHaveLength(0);
+    expect(s.chain.sent).toHaveLength(0);
+  });
+
+  it("sets Bitdrum's fee aside from what the swap buys", async () => {
+    const { e } = await engine({ fee: FEE });
+    expect(e.splitFee(CNGN(10_000n))).toEqual({ sendUnits: 9_975_070_000n, feeUnits: 24_930_000n });
+    const q = await e.quoteRoute(ROUTE);
+    expect(q).toMatchObject({ ...e.splitFee(CNGN(14_000n)), bitdrumKobo: e.splitFee(CNGN(14_000n)).feeUnits / 10_000n });
+    expect(q.sendUnits + q.feeUnits).toBeLessThanOrEqual(CNGN(14_000n));
+  });
+
+  it("asks for the sender, then Busha's ID check, before looking up a name", async () => {
+    const a = await engine({ noSender: true });
+    await expect(a.e.quoteRoute(ROUTE)).rejects.toThrow(/naira_sender_details/);
+    expect(a.s.ramp.lookups()).toHaveLength(0);
+    const b = await engine({ kyc: "pending" });
+    await expect(b.e.quoteRoute(ROUTE)).rejects.toThrow(/naira_verify_identity/);
+    expect(b.s.ramp.lookups()).toHaveLength(0);
+  });
+
+  it("needs BNB for the swap and the payout, counting what the move brings", async () => {
+    const { s, e } = await engine({ coin: 0n });
+    await expect(e.quoteRoute({ ...ROUTE, gasBefore: 10n ** 15n })).rejects.toThrow(/^Not enough BNB on BNB Smart Chain for the network fees: the swap and the payout can cost up to [\d.]+ BNB\. Send a little BNB to 0x/);
+    await expect(e.quoteRoute({ ...ROUTE, gasBefore: 10n ** 15n, gasArriving: 10n ** 14n })).rejects.toThrow(/, and the move brings about 0\.0001 BNB\./);
+    expect(s.ramp.lookups()).toHaveLength(0);
+    await expect(e.quoteRoute({ ...ROUTE, gasBefore: 10n ** 15n, gasArriving: 10n ** 16n })).resolves.toMatchObject({ recipient: { accountName: HOLDER } });
+  });
+
+  it("refuses what Busha won't pay out, before asking about anyone", async () => {
+    const { s, e } = await engine();
+    await expect(e.quoteRoute({ ...ROUTE, cngnUnits: CNGN(250n), minCngnUnits: CNGN(150n) })).rejects.toThrow(/below Busha's smallest payout of 200 cNGN/);
+    await expect(e.quoteRoute({ ...ROUTE, bankCode: "12" })).rejects.toThrow(/isn't a bank code/);
+    await expect(e.quoteRoute({ ...ROUTE, minCngnUnits: CNGN(15_000n) })).rejects.toThrow(/couldn't be read/);
+    expect(s.ramp.lookups()).toHaveLength(0);
+  });
+
+  it("takes a minimum the human agreed to, within reason", async () => {
+    const { e } = await engine();
+    expect((await e.quoteRoute({ ...ROUTE, minNaira: 13_000 })).minKobo).toBe(1_300_000n);
+    await expect(e.quoteRoute({ ...ROUTE, minNaira: 20_000 })).rejects.toThrow(/can't be more than the ₦/);
+    await expect(e.quoteRoute({ ...ROUTE, minNaira: 1_000 })).rejects.toThrow(/too low/);
+  });
+
+  it("finds a bank by the names people use, and asks for a clearer one", async () => {
+    const { e } = await engine();
+    expect(await e.findBank("access bank")).toEqual({ code: ACCESS, name: "Access Bank" });
+    expect(await e.findBank("GTBank")).toEqual({ code: "000013", name: "Guaranty Trust Bank" });
+    expect(await e.findBank("Opay")).toEqual({ code: "100004", name: "Opay" });
+    await expect(e.findBank("bank")).rejects.toThrow(/Several banks match that name/);
+    await expect(e.findBank("Zenith")).rejects.toThrow(/doesn't list a bank by that name/);
+  });
+});
+
 describe("Busha's ID check", () => {
   for (const state of ["unverified", "pending", "rejected", "expired"]) {
     it(`won't quote or look up a name while the check is ${state}`, async () => {

@@ -572,6 +572,12 @@ export class LayerswapBridge implements BridgeApi {
     return (await this.settle(id, plan, created.swap.id, this.depositWaitMs)) ?? { status: "sending" };
   }
 
+  async gasOn(chain: string): Promise<bigint> {
+    const c = this.evm.chains.find((x) => x.id === chain.trim().toLowerCase() && NETWORKS[x.id]);
+    if (!c) throw new UserError("USDT moves between Celo (celo) and BNB Smart Chain (bsc).");
+    return this.evm.rpcFor(c).balance(this.evm.address);
+  }
+
   /** How much `token` a transaction on `chain` paid this wallet. Undefined: no receipt yet. Zero: it reverted or paid elsewhere. */
   private async paidHere(chain: EvmChain, hash: string): Promise<bigint | undefined> {
     const r = await this.evm.rpcFor(chain).receipt(hash).catch(() => null);

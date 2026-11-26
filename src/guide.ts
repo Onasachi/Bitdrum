@@ -62,8 +62,8 @@ const MENU: Record<string, MenuOption> = {
   },
   naira: {
     option: "Send Naira to a bank",
-    say: "Send 5,000 cNGN to my GTBank account",
-    what_happens: "The first time, you give Busha your details on your Bitdrum page and verify your ID on Busha's own page, where your agent can't see them. Then it checks the account, you see the account holder's name and any Bitdrum fee, and approve with Face ID. Bitdrum keeps the amounts and transaction hash, not your personal or bank details.",
+    say: "Send 10 USDT to my GTBank account as Naira",
+    what_happens: "The first time, you give Busha your details on your Bitdrum page and verify your ID on Busha's own page, where your agent can't see them. Then it checks the account, and you approve once with Face ID, seeing the account holder's name, the least the bank receives and every fee. Bitdrum then moves your USDT to BNB Smart Chain if it's on Celo, swaps it to cNGN and pays the bank by itself. It keeps the amounts and transaction hashes, not your personal or bank details.",
   },
   backup: {
     option: "Back up my wallet",

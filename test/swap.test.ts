@@ -639,6 +639,25 @@ describe("swapping through the engine", () => {
     await expect(noGas.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 })).rejects.toThrow(/Not enough BNB/);
   });
 
+  it("plans a swap whose tokens haven't arrived yet: a quote's price and floor, and gas for the approval and the swap", async () => {
+    const empty = await setup("bsc", { usdt: 0n, coin: 0n });
+    const funded = await setup("bsc");
+    const planned = await empty.engine.plan({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
+    const quoted = await funded.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
+    expect(plain(planned)).toEqual(plain(quoted));
+    expect(planned).toMatchObject({ buyUnits: quoted.buyUnits, minBuyUnits: (quoted.buyUnits * 99n) / 100n, textileFeeUnits: quoted.textileFeeUnits, feeIn: "native", feeAsset: "BNB", venue: "textile" });
+    expect(empty.chain.sent).toHaveLength(0);
+    // Once the tokens are there, it runs like any quote.
+    empty.chain.fund(empty.usdt.address, ME, USDT(20n));
+    empty.chain.coins.set(ME, 10n ** 18n);
+    expect((await empty.engine.execute("sw_planned", plain(planned), () => {})).status).toBe("completed");
+  });
+
+  it("holds a plan to the independent market rate, as a quote is", async () => {
+    const s = await setup("bsc", { usdt: 0n, rate: 720n, marketRate: 1440 });
+    await expect(s.engine.plan({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 })).rejects.toThrow(/worse than the independent market/);
+  });
+
   it("only swaps pinned pairs on pinned chains", async () => {
     const s = await setup();
     await expect(s.engine.quote({ chain: "polygon", sell: "USDT", buy: "cNGN", amount: 1 })).rejects.toThrow(/Swaps run on bsc/);

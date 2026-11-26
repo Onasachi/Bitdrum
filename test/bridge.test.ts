@@ -4,7 +4,7 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Interface, Transaction, getAddress, parseUnits, toBeHex, zeroPadValue } from "ethers";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalCodes } from "../src/approvals.js";
 import { checkEnvNames, loadConfig } from "../src/config.js";
 import { Store } from "../src/db/index.js";
@@ -19,6 +19,8 @@ import { EvmUsdt, RpcError, wdkSigner, type EvmReceipt, type EvmRpc, type EvmSig
 import { FakeWallet } from "../src/wallet/fake.js";
 import { createWallet } from "../src/wallet/index.js";
 import { LayerswapBridge, LayerswapClient } from "../src/wallet/layerswap.js";
+import { SwapNotReady } from "../src/wallet/swap.js";
+import type { NairaPayoutPlan, NairaPayoutProgress, NairaRecipient, NairaRouteInput, SwapPlan, SwapProgress } from "../src/wallet/types.js";
 import { bushaBankKobo } from "../src/wallet/ramp.js";
 import { WithEvmUsdt } from "../src/wallet/with-evm.js";
 
@@ -177,8 +179,14 @@ interface SetupOptions extends LsOptions {
   bscHeld?: string;
   wallets?: "all" | string[];
   decline?: boolean;
+  /** The approval waits for this. */
+  hold?: Promise<void>;
   busha?: Record<string, unknown>;
   swaps?: Record<string, unknown>;
+  /** How long a payout from USDT waits on its move, its swap, and the BNB the move buys. */
+  moveWaitMs?: number;
+  swapWaitMs?: number;
+  gasWaitMs?: number;
 }
 
 async function setup(o: SetupOptions = {}) {
@@ -198,7 +206,8 @@ async function setup(o: SetupOptions = {}) {
   const prompts: Prompt[] = [];
   const svc = new PaymentService({
     store, wallet: async () => wallet, approvalMode: "passkey", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [], autoApprove: true,
-    passkey: { approve: async (p: Prompt) => { prompts.push(p); if (o.decline) throw new UserError("The human declined."); } },
+    passkey: { approve: async (p: Prompt) => { prompts.push(p); await o.hold; if (o.decline) throw new UserError("The human declined."); } },
+    routeTiming: { pollMs: 2, moveWaitMs: o.moveWaitMs ?? 5_000, swapWaitMs: o.swapWaitMs ?? 5_000, gasWaitMs: o.gasWaitMs ?? 5_000 },
   });
   return { celo, bsc, evm, api, bridge, wallet, store, prompts, svc, dir };
 }
@@ -569,40 +578,459 @@ describe("following a move", () => {
   });
 });
 
-describe("the Busha route from Celo", () => {
-  const SWAP_RATE = 1446.17;
-  const asked: number[] = [];
-  const swaps = { previewBuy: async ({ amount }: { amount: number }) => { asked.push(amount); return BigInt(Math.round(amount * SWAP_RATE * 1e6)); } };
-  const busha = (o: { identity?: string } = {}) => ({
-    priceFromCngn: async (units: bigint) => ({ sendUnits: units, sendAmount: Number(units) / 1e6, bankKobo: bushaBankKobo(units, "0.9995"), providerFee: "₦107.50 transfer fee and 0.05% on the rate", bitdrumKobo: 0n }),
-    senderRegistered: async () => true,
-    identityState: async () => o.identity ?? "verified",
-  });
-  const compare = async (s: S) => (await s.svc.compareNairaRoutes({ amount: 10, chain: "celo", bank: "GTBank", accountNumber: "0123456789" })) as unknown as { options: View[] };
+describe("a Naira payout from USDT, with one approval", () => {
+  const HOLDER = "ADA OBI";
+  const ACCOUNT = "0123456789";
+  const GTB = "000013";
+  const SWAP_TX = `0x${"5a".repeat(32)}`;
+  const DEPOSIT_TX = `0x${"de".repeat(32)}`;
+  /** Textile's price: 1,446.17 cNGN per USDT, in cNGN base units per whole USDT. */
+  const RATE = 1_446_170_000n;
+  const buyFor = (sellUnits: bigint) => (sellUnits * RATE) / 10n ** 18n;
+  /** What the move delivers for 10 USDT from Celo, after Layerswap's fee and the BNB it buys. */
+  const ARRIVES = parseUnits("9.449531", 18);
+  const FUNDED = { bscHeld: "20", bscCoin: 10n ** 16n };
 
-  it("prices the move first, then the swap and the payout on what arrives", async () => {
-    asked.length = 0;
-    const s = await setup({ busha: busha(), swaps });
-    const out = await compare(s);
-    const b = out.options[0]!;
-    expect(b).toMatchObject({ route: "Busha", available: true, id_check: "done", ready: false, move_fee: "0.05 USDT (Layerswap)", steps: "Three approvals: the move to BNB Smart Chain, a swap, then the payout." });
-    expect(asked).toEqual([9.449531]);
-    expect(b.you_convert).toMatch(/^10 USDT moves from Celo to BNB Smart Chain, where about 9\.449531 USDT arrives \(0\.500469 USDT of it buys BNB/);
-    expect(b.how).toMatch(/quote_bridge \(from celo, to bsc, amount 10\), then bridge.*bridge_status says completed.*quote_swap.*quote_naira_payout/);
-    expect(b.bank_gets_about).toMatch(/^₦/);
-    expect(out.options[1]).toMatchObject({ route: "Paycrest", available: false });
-    expect(s.api.created()).toHaveLength(0);
-    expect(s.celo.sent).toHaveLength(0);
+  /** Textile's swaps on BNB Smart Chain as the payout uses them: a fixed price, and a swap that moves the balance. */
+  function fakeSwaps(o: { fail?: string; pays?: number; pending?: boolean } = {}) {
+    let chain: Chain | undefined;
+    const plans: SwapPlan[] = [];
+    const priced: number[] = [];
+    const result = (amount: number) => {
+      const sellUnits = parseUnits(amount.toFixed(6), 18);
+      const buyUnits = buyFor(sellUnits);
+      // Gas for an approval and the swap at 0.1 gwei, BNB Smart Chain's price in November 2026.
+      return { chain: "bsc", chainName: "BNB Smart Chain", sell: "USDT", buy: "cNGN", sellUnits, buyUnits, minBuyUnits: (buyUnits * 9_900n) / 10_000n, textileFeeUnits: sellUnits / 2_000n, maxFee: (720_000n * GWEI) / 10n, feeIn: "native" as const, feeAsset: "BNB", venue: "textile" as const };
+    };
+    const api = {
+      quote: async ({ amount }: { amount: number }) => {
+        const q = result(amount);
+        const held = chain!.bal(ME);
+        if (held < q.sellUnits) throw new SwapNotReady({ chain: "bsc", chainName: "BNB Smart Chain", sell: "USDT", buy: "cNGN", sellUnits: q.sellUnits, sellDecimals: 18, buyUnits: q.buyUnits, buyDecimals: 6, venue: "textile", heldUnits: held, address: ME });
+        return q;
+      },
+      plan: async ({ amount }: { amount: number }) => {
+        priced.push(amount);
+        return result(amount);
+      },
+      previewBuy: async ({ amount }: { amount: number }) => result(amount).buyUnits,
+      marketCheck: async (plan: SwapPlan) => ({ marketBuyUnits: buyFor(plan.sellUnits), sources: ["test"] }),
+      execute: async (_id: string, plan: SwapPlan, note: (p: SwapProgress) => void): Promise<SwapProgress> => {
+        plans.push(plan);
+        if (o.fail) throw new UserError(o.fail);
+        const bought = (buyFor(plan.sellUnits) * BigInt(Math.round((o.pays ?? 1) * 10_000))) / 10_000n;
+        if (bought < plan.minBuyUnits) throw new UserError("Textile's quote failed Bitdrum's check (it pays less than the minimum). Nothing was swapped.");
+        note({ rfq_id: "rfq_1", status: "swapping", swap_tx: SWAP_TX });
+        if (o.pending) return { status: "swapping", swap_tx: SWAP_TX };
+        chain!.held.set(getAddress(ME), chain!.bal(ME) - plan.sellUnits);
+        return { status: "completed", swap_tx: SWAP_TX, sold_units: plan.sellUnits.toString(), bought_units: bought.toString(), fee_paid: "1000" };
+      },
+      settle: async () => undefined,
+    };
+    return { api, plans, priced, bind: (c: Chain) => { chain = c; } };
+  }
+
+  /** Busha's side, through Textile: Busha's fixed rate, and a booking that records what it was asked to pay. */
+  function fakeBusha(o: { identity?: string; refuse?: string } = {}) {
+    const books: Array<{ id: string; plan: NairaPayoutPlan; to: NairaRecipient }> = [];
+    const routes: NairaRouteInput[] = [];
+    const split = (units: bigint) => ({ sendUnits: (units / 10_000n) * 10_000n, feeUnits: 0n });
+    const kobo = (units: bigint) => bushaBankKobo(units, "0.9995");
+    const api = {
+      banks: async () => [{ code: GTB, name: "Guaranty Trust Bank" }],
+      findBank: async () => ({ code: GTB, name: "Guaranty Trust Bank" }),
+      senderRegistered: async () => true,
+      identityState: async () => o.identity ?? "verified",
+      priceFromCngn: async (units: bigint) => ({ sendUnits: split(units).sendUnits, sendAmount: Number(split(units).sendUnits) / 1e6, bankKobo: kobo(split(units).sendUnits), providerFee: "₦107.50 transfer fee and 0.05% on the rate", bitdrumKobo: 0n }),
+      splitFee: split,
+      quoteRoute: async (i: NairaRouteInput) => {
+        routes.push(i);
+        if ((o.identity ?? "verified") !== "verified") throw new UserError("Busha must verify the sender's identity before this payout. Call naira_verify_identity. Nothing was sent.");
+        const send = split(i.cngnUnits).sendUnits;
+        return {
+          chain: "bsc", sendUnits: send, feeUnits: 0n, estimateKobo: kobo(send), minKobo: (kobo(split(i.minCngnUnits).sendUnits) * 9_950n) / 10_000n,
+          maxFee: 120_000n * 2n * GWEI, feeAsset: "BNB", providerFee: "₦107.50 transfer fee and 0.05% on the rate", bitdrumKobo: 0n,
+          recipient: { bankCode: i.bankCode, bankName: "Guaranty Trust Bank", accountNumber: i.accountNumber, accountName: HOLDER },
+        };
+      },
+      execute: async (id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress> => {
+        books.push({ id, plan, to });
+        if (o.refuse) throw new UserError(o.refuse);
+        note({ textile_id: "tr_1", target_kobo: kobo(plan.sendUnits).toString() });
+        return { status: "processing", deposit_tx: DEPOSIT_TX, target_kobo: kobo(plan.sendUnits).toString() };
+      },
+      settle: async (_id: string, _plan: NairaPayoutPlan, textileId: string | null) => (textileId ? { status: "processing" as const } : undefined),
+      collectFee: async () => ({ bitdrum_fee_status: "paid" as const }),
+    };
+    return { api, books, routes };
+  }
+
+  async function routeSetup(o: SetupOptions & { swapOpts?: Parameters<typeof fakeSwaps>[0]; bushaOpts?: Parameters<typeof fakeBusha>[0] } = {}) {
+    const sw = fakeSwaps(o.swapOpts);
+    const bu = fakeBusha(o.bushaOpts);
+    const s = await setup({ ...o, swaps: sw.api, busha: bu.api });
+    sw.bind(s.bsc);
+    return { ...s, sw, bu };
+  }
+  type R = Awaited<ReturnType<typeof routeSetup>>;
+  const quoteRoute = async (r: R, amount = 10, chain = "celo") => (await r.svc.quoteNairaRoute({ amount, chain, bankCode: GTB, accountNumber: ACCOUNT })) as unknown as View;
+  const payout = async (r: R, id: string) => (await r.svc.nairaPayoutStatus(id)) as unknown as View;
+  /** Waits for the payout, which runs on after its approval, to reach one of these. */
+  const reaches = async (r: R, id: string, ...statuses: string[]) => {
+    await vi.waitFor(async () => expect(statuses).toContain((await payout(r, id)).status), { timeout: 4_000, interval: 5 });
+    return payout(r, id);
+  };
+  /** Layerswap delivers on BNB Smart Chain once the deposit on Celo has gone out, with the BNB it bought unless told otherwise. */
+  const deliver = async (r: R, units: bigint, gas = true) => {
+    await vi.waitFor(() => expect(r.celo.sent).toHaveLength(1), { timeout: 4_000, interval: 2 });
+    r.bsc.paid(OUT_HASH, BSC.usdt, ME, units);
+    r.bsc.held.set(getAddress(ME), r.bsc.bal(ME) + units);
+    if (gas) r.bsc.coins.set(getAddress(ME), parseUnits("0.00090125", 18));
+    r.api.set({ status: "completed", transactions: [{ type: "output", status: "completed", transaction_hash: OUT_HASH }, { type: "refuel", status: "completed", transaction_hash: REFUEL_HASH }] });
+  };
+  const restarted = (r: R) => new PaymentService({ store: r.store, wallet: async () => r.wallet, approvalMode: "passkey", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [], passkey: { approve: async () => {} } });
+
+  it("from Celo: one approval, then the move, the swap of what arrived, and the payout", async () => {
+    const r = await routeSetup();
+    const q = await quoteRoute(r);
+    expect(q).toMatchObject({ status: "quoted", you_send: "10 USDT on Celo", steps: "moves the USDT to BNB Smart Chain, swaps it to cNGN, then Busha pays the bank", bank: "Guaranty Trust Bank", account_ending: "6789", needs_human_approval: true });
+    expect(q.bank_gets_about).toMatch(/^₦[\d,.]+$/);
+    expect(q.network_fee_at_most).toMatch(/ CELO on Celo and [\d.]+ BNB on BNB Smart Chain$/);
+    // Priced on what the move should deliver, and held to the least it may.
+    expect(r.sw.priced).toEqual([9.449531]);
+    expect(r.bu.routes[0]!.cngnUnits).toBe(buyFor(ARRIVES));
+    expect(r.bu.routes[0]!.minCngnUnits).toBe((((buyFor(ARRIVES) * 9_900n) / 10_000n) * parseUnits("9.402283", 18)) / ARRIVES);
+    // The BNB the move buys counts towards the fees after it.
+    expect(r.bu.routes[0]!.gasArriving).toBe(parseUnits("0.00090125", 18));
+    expect(r.api.created()).toHaveLength(0);
+    expect(r.celo.sent).toHaveLength(0);
+    expect(r.sw.plans).toHaveLength(0);
+    expect(r.bu.books).toHaveLength(0);
+
+    const started = (await r.svc.nairaPayout(q.payout_id)) as unknown as View;
+    expect(started).toMatchObject({ status: "moving", next: expect.stringMatching(/naira_payout_status/) });
+    expect(r.prompts).toHaveLength(1);
+    const shown = rows(r.prompts[0]!);
+    expect(shown["You send"]).toBe("10 USDT on Celo");
+    expect(shown["Account holder"]).toBe(HOLDER);
+    expect(shown["Account number"]).toBe(ACCOUNT);
+    expect(shown["Bank receives"]).toMatch(/^about ₦[\d,.]+, at least ₦[\d,.]+$/);
+    expect(shown["Move"]).toBe("to BNB Smart Chain through Layerswap: at least 9.402283 USDT arrives, its 0.05 USDT fee included");
+    expect(shown["BNB for fees"]).toMatch(/^about 0\.000901 BNB, bought with 0\.500469 USDT of the amount/);
+    expect(shown["Swap"]).toBe("USDT to cNGN through Textile, at least 1,431.7 cNGN per USDT, its fee included");
+    expect(shown["Network fees"]).toMatch(/^at most .* on Celo and .* BNB on BNB Smart Chain, paid from this wallet$/);
+    expect(r.prompts[0]!.detail!.join(" ")).toMatch(/stops there, and the rest stays in this wallet as USDT or cNGN.*https:\/\/busha\.io\/terms-of-use/);
+
+    await deliver(r, ARRIVES);
+    const done = await reaches(r, q.payout_id, "processing", "failed");
+    expect(done).toMatchObject({ status: "processing", tx_hash: DEPOSIT_TX, cngn_to_bank: expect.stringMatching(/ cNGN$/), bridge_id: expect.stringMatching(/^br_/), swap_id: expect.stringMatching(/^sw_/) });
+    expect(done.error).toBeUndefined();
+    expect(r.prompts).toHaveLength(1);
+    // One exact deposit on Celo, and the move recorded with the payout's approval.
+    expect(r.api.created()).toHaveLength(1);
+    expect(r.celo.sent).toHaveLength(1);
+    expect(r.store.getBridge(done.bridge_id)).toMatchObject({ status: "completed", approval: "passkey", received_units: ARRIVES.toString() });
+    // The swap sold exactly what arrived, at no less than the approved floor.
+    expect(r.sw.plans).toHaveLength(1);
+    expect(r.sw.plans[0]).toMatchObject({ chain: "bsc", sell: "USDT", buy: "cNGN", sellUnits: ARRIVES, minBuyUnits: (buyFor(ARRIVES) * 9_900n) / 10_000n, feeIn: "native" });
+    const swapped = r.store.getSwap(done.swap_id)!;
+    expect(swapped).toMatchObject({ status: "completed", approval: "passkey", bought_units: buyFor(ARRIVES).toString() });
+    // The payout sent all of it, to the account the human saw, at the least they approved.
+    const row = r.store.getNairaPayout(q.payout_id)!;
+    expect(r.bu.books).toHaveLength(1);
+    expect(r.bu.books[0]!.plan).toEqual({ sendUnits: (buyFor(ARRIVES) / 10_000n) * 10_000n, minKobo: BigInt(row.min_kobo), maxFee: BigInt(row.max_fee), feeUnits: 0n });
+    expect(r.bu.books[0]!.to).toEqual({ bankCode: GTB, bankName: "Guaranty Trust Bank", accountNumber: ACCOUNT, accountName: HOLDER });
+    // It counts once against the spending limits, as a payout.
+    expect(r.store.spentSince(0)).toBe(row.amount_sats);
   });
 
-  it("still says what Busha needs first", async () => {
-    const s = await setup({ busha: busha({ identity: "unverified" }), swaps });
-    expect((await compare(s)).options[0]!.needs).toMatch(/naira_verify_identity/);
+  it("from BNB Smart Chain: one approval, then the swap and the payout", async () => {
+    const r = await routeSetup(FUNDED);
+    const q = await quoteRoute(r, 10, "bsc");
+    expect(q).toMatchObject({ you_send: "10 USDT on BNB Smart Chain", steps: "swaps the USDT to cNGN, then Busha pays the bank" });
+    expect(q.network_fee_at_most).toMatch(/^[\d.]+ BNB on BNB Smart Chain$/);
+    expect(r.api.quotes()).toHaveLength(0);
+    await r.svc.nairaPayout(q.payout_id);
+    expect(rows(r.prompts[0]!)["Move"]).toBeUndefined();
+    const done = await reaches(r, q.payout_id, "processing", "failed");
+    expect(done.status).toBe("processing");
+    expect(done.bridge_id).toBeUndefined();
+    expect(r.sw.plans[0]!.sellUnits).toBe(parseUnits("10", 18));
+    expect(r.bu.books[0]!.plan.sendUnits).toBe((buyFor(parseUnits("10", 18)) / 10_000n) * 10_000n);
+    expect(r.prompts).toHaveLength(1);
   });
 
-  it("says why when the move can't be priced", async () => {
-    const s = await setup({ busha: busha(), swaps, wallets: [OTHER] });
-    expect((await compare(s)).options[0]).toMatchObject({ route: "Busha", available: false, needs: "Moving USDT between networks isn't available on this wallet yet." });
+  it("says what's missing on BNB Smart Chain, and looks up no name, before quoting anything", async () => {
+    const r = await routeSetup({ bscHeld: "3", bscCoin: 10n ** 16n });
+    await expect(quoteRoute(r, 10, "bsc")).rejects.toThrow(/can't pay this out from BNB Smart Chain yet\. It needs 7 more USDT: the wallet holds 3 of the 10 to swap/);
+    expect(r.bu.routes).toHaveLength(0);
+  });
+
+  it("needs enough USDT on Celo before Busha is asked anything", async () => {
+    const r = await routeSetup({ held: "4" });
+    await expect(quoteRoute(r)).rejects.toThrow(/Not enough USDT on Celo/);
+    expect(r.bu.routes).toHaveLength(0);
+  });
+
+  it("moves, swaps and books nothing when the human declines", async () => {
+    const r = await routeSetup({ decline: true });
+    const q = await quoteRoute(r);
+    await expect(r.svc.nairaPayout(q.payout_id)).rejects.toThrow(/declined/);
+    expect(r.api.created()).toHaveLength(0);
+    expect(r.celo.sent).toHaveLength(0);
+    expect(r.sw.plans).toHaveLength(0);
+    expect(r.bu.books).toHaveLength(0);
+    expect(r.store.getNairaPayout(q.payout_id)).toMatchObject({ status: "failed", error: "It wasn't approved, so your USDT didn't move." });
+  });
+
+  it("runs a quote once, however many times it's called", async () => {
+    const r = await routeSetup(FUNDED);
+    const q = await quoteRoute(r, 10, "bsc");
+    await r.svc.nairaPayout(q.payout_id);
+    expect(await r.svc.nairaPayout(q.payout_id)).toMatchObject({ note: "This payout was already started." });
+    await reaches(r, q.payout_id, "processing");
+    expect(r.prompts).toHaveLength(1);
+    expect(r.sw.plans).toHaveLength(1);
+    expect(r.bu.books).toHaveLength(1);
+  });
+
+  it("stops before the swap when Layerswap returns the USDT, and says where it is", async () => {
+    const r = await routeSetup();
+    const q = await quoteRoute(r);
+    await r.svc.nairaPayout(q.payout_id);
+    await vi.waitFor(() => expect(r.celo.sent).toHaveLength(1), { timeout: 4_000, interval: 2 });
+    r.api.set({ status: "pending_refund" });
+    const out = await reaches(r, q.payout_id, "failed");
+    expect(out.error).toMatch(/^Layerswap couldn't deliver this and is returning the USDT to this wallet on Celo\. See bridge_status br_[\w-]+\. The bank wasn't paid\.$/);
+    expect(r.sw.plans).toHaveLength(0);
+    expect(r.bu.books).toHaveLength(0);
+  });
+
+  it("stops before the swap when the move delivers less than approved", async () => {
+    const r = await routeSetup();
+    const q = await quoteRoute(r);
+    await r.svc.nairaPayout(q.payout_id);
+    await deliver(r, parseUnits("9", 18));
+    const out = await reaches(r, q.payout_id, "failed");
+    expect(out.error).toBe("The move delivered 9 USDT, less than the 9.402283 you approved, so Bitdrum stopped before the swap. That USDT is in this wallet on BNB Smart Chain. The bank wasn't paid.");
+    expect(r.sw.plans).toHaveLength(0);
+    expect(r.bu.books).toHaveLength(0);
+  });
+
+  it("waits for the BNB the move bought, which can land after the USDT, before swapping", async () => {
+    const r = await routeSetup();
+    const q = await quoteRoute(r);
+    await r.svc.nairaPayout(q.payout_id);
+    await deliver(r, ARRIVES, false);
+    await vi.waitFor(() => expect(r.store.getBridge(r.store.getNairaPayout(q.payout_id)!.bridge_id!)!.status).toBe("completed"), { timeout: 4_000, interval: 2 });
+    await new Promise((done) => setTimeout(done, 30));
+    expect((await payout(r, q.payout_id)).status).toBe("moving");
+    expect(r.sw.plans).toHaveLength(0);
+    r.bsc.coins.set(getAddress(ME), parseUnits("0.00090125", 18));
+    expect((await reaches(r, q.payout_id, "processing", "failed")).status).toBe("processing");
+    expect(r.sw.plans).toHaveLength(1);
+  });
+
+  it("stops before the swap when that BNB doesn't arrive", async () => {
+    const r = await routeSetup({ gasWaitMs: 40 });
+    const q = await quoteRoute(r);
+    await r.svc.nairaPayout(q.payout_id);
+    await deliver(r, ARRIVES, false);
+    const out = await reaches(r, q.payout_id, "failed");
+    expect(out.error).toBe("The BNB the move bought for network fees hasn't arrived on BNB Smart Chain yet, so Bitdrum stopped before the swap. Your 9.449531 USDT is in this wallet on BNB Smart Chain. The bank wasn't paid.");
+    expect(r.sw.plans).toHaveLength(0);
+  });
+
+  it("doesn't wait for BNB when the wallet already had enough there", async () => {
+    const r = await routeSetup({ bscCoin: 10n ** 16n, gasWaitMs: 40 });
+    const q = await quoteRoute(r);
+    await r.svc.nairaPayout(q.payout_id);
+    expect(rows(r.prompts[0]!)["BNB for fees"]).toBeUndefined();
+    await deliver(r, parseUnits("9.95", 18), false);
+    expect((await reaches(r, q.payout_id, "processing", "failed")).status).toBe("processing");
+    expect(r.sw.plans[0]!.sellUnits).toBe(parseUnits("9.95", 18));
+  });
+
+  it("stops when the move takes too long, and says the USDT still arrives", async () => {
+    const r = await routeSetup({ moveWaitMs: 40 });
+    const q = await quoteRoute(r);
+    await r.svc.nairaPayout(q.payout_id);
+    const out = await reaches(r, q.payout_id, "failed");
+    expect(out.error).toMatch(/^The move to BNB Smart Chain is taking longer than usual, so Bitdrum stopped before the swap\. The USDT should still arrive .*bridge_status br_/);
+    expect(r.sw.plans).toHaveLength(0);
+    // The move itself is still followed on its own.
+    expect(r.store.getBridge(out.bridge_id)!.status).toBe("bridging");
+  });
+
+  it("stops when the swap doesn't go through, leaving the USDT on BNB Smart Chain", async () => {
+    const r = await routeSetup({ swapOpts: { fail: "Textile's price expired before it could be sent. Nothing was swapped. Quote again." } });
+    const q = await quoteRoute(r);
+    await r.svc.nairaPayout(q.payout_id);
+    await deliver(r, ARRIVES);
+    const out = await reaches(r, q.payout_id, "failed");
+    expect(out.error).toBe("The swap to cNGN didn't go through. Textile's price expired before it could be sent. Nothing was swapped. Quote again. Your 9.449531 USDT is in this wallet on BNB Smart Chain. The bank wasn't paid.");
+    expect(r.store.getSwap(out.swap_id)!.status).toBe("failed");
+    expect(r.bu.books).toHaveLength(0);
+  });
+
+  it("holds the swap to the approved floor", async () => {
+    const r = await routeSetup({ ...FUNDED, swapOpts: { pays: 0.985 } });
+    const q = await quoteRoute(r, 10, "bsc");
+    await r.svc.nairaPayout(q.payout_id);
+    const out = await reaches(r, q.payout_id, "failed");
+    expect(out.error).toMatch(/^The swap to cNGN didn't go through\. Textile's quote failed Bitdrum's check.*Your 10 USDT is in this wallet on BNB Smart Chain/);
+    expect(r.bu.books).toHaveLength(0);
+  });
+
+  it("leaves a swap that hasn't confirmed to swap_status, rather than paying on a guess", async () => {
+    const r = await routeSetup({ ...FUNDED, swapWaitMs: 40, swapOpts: { pending: true } });
+    const q = await quoteRoute(r, 10, "bsc");
+    await r.svc.nairaPayout(q.payout_id);
+    const out = await reaches(r, q.payout_id, "failed");
+    expect(out.error).toMatch(/^The swap to cNGN hasn't confirmed yet, so Bitdrum stopped before the payout\. Follow it with swap_status sw_/);
+    expect(r.bu.books).toHaveLength(0);
+  });
+
+  it("stops when Busha would pay less than approved, and says the cNGN is in the wallet", async () => {
+    const refuse = "Busha would pay ₦13,000, below the ₦13,500 you approved. Nothing was sent. If that's acceptable, quote again with min_naira 13000.";
+    const r = await routeSetup({ ...FUNDED, bushaOpts: { refuse } });
+    const q = await quoteRoute(r, 10, "bsc");
+    await r.svc.nairaPayout(q.payout_id);
+    const out = await reaches(r, q.payout_id, "failed");
+    expect(out.error).toBe(`${refuse} The 14,461.7 cNGN from the swap is in this wallet on BNB Smart Chain.`);
+    expect(r.bu.books).toHaveLength(1);
+  });
+
+  it("runs what the human saw, even if the stored plan changes during approval", async () => {
+    let release!: () => void;
+    const r = await routeSetup({ ...FUNDED, hold: new Promise<void>((done) => { release = done; }) });
+    const q = await quoteRoute(r, 10, "bsc");
+    const before = r.store.getNairaPayout(q.payout_id)!;
+    const pending = r.svc.nairaPayout(q.payout_id);
+    await vi.waitFor(() => expect(r.prompts).toHaveLength(1));
+    const plan = JSON.parse(before.route_plan!);
+    plan.swap.minBuyUnits = "0";
+    plan.swap.sellUnits = parseUnits("20", 18).toString();
+    r.store.updateNairaPayout(q.payout_id, { route_plan: JSON.stringify(plan), min_kobo: "1", max_fee: (10n ** 18n).toString() });
+    release();
+    await pending;
+    await reaches(r, q.payout_id, "processing", "failed");
+    expect(r.sw.plans[0]!.sellUnits).toBe(parseUnits("10", 18));
+    expect(r.sw.plans[0]!.minBuyUnits).toBe(BigInt(JSON.parse(before.route_plan!).swap.minBuyUnits));
+    expect(r.bu.books[0]!.plan).toMatchObject({ minKobo: BigInt(before.min_kobo), maxFee: BigInt(before.max_fee) });
+  });
+
+  it("refuses a record that isn't whole, rather than run on a guess", async () => {
+    const r = await routeSetup(FUNDED);
+    const q = await quoteRoute(r, 10, "bsc");
+    r.store.updateNairaPayout(q.payout_id, { route_plan: '{"swap":{"sellUnits":"ten"}}' });
+    await expect(r.svc.nairaPayout(q.payout_id)).rejects.toThrow("This payout's record can't be read. Nothing was sent. Quote again.");
+    expect(r.prompts).toHaveLength(0);
+  });
+
+  it("says where the money is after an interruption, and never pays the bank afterwards", async () => {
+    const r = await routeSetup();
+    const q = await quoteRoute(r);
+    const old = Math.floor(Date.now() / 1000) - 1_000;
+    r.store.insertBridge({
+      id: "br_dead", from_chain: "celo", to_chain: "bsc", send_units: "10000000", quoted_receive_units: ARRIVES.toString(), min_receive_units: "0", layerswap_fee_units: "50000", refuel: 1, refuel_units: null, refuel_cost_units: null,
+      max_fee: "1", fee_in: "native", status: "bridging", approval: "passkey", layerswap_id: SWAP_ID, deposit_tx: `0x${"11".repeat(32)}`, output_tx: null, refuel_tx: null, refund_tx: null,
+      received_units: null, refunded_units: null, fee_paid: null, error: null, created_at: old, expires_at: old, updated_at: old,
+    });
+    r.store.db.prepare("UPDATE naira_payouts SET status = 'moving', approval = 'passkey', bridge_id = 'br_dead', updated_at = ? WHERE id = ?").run(old, q.payout_id);
+    // A new process: the bank details the run held in memory are gone.
+    const out = (await restarted(r).nairaPayoutStatus(q.payout_id)) as unknown as View;
+    expect(out).toMatchObject({ status: "failed", bridge_id: "br_dead" });
+    expect(out.error).toBe("Bitdrum was interrupted before this payout finished, so the bank wasn't paid. The USDT is on its way to this wallet on BNB Smart Chain: follow it with bridge_status br_dead. To finish, ask for the payout again.");
+    expect(r.bu.books).toHaveLength(0);
+  });
+
+  it("leaves a payout that may still be running elsewhere alone", async () => {
+    const r = await routeSetup();
+    const q = await quoteRoute(r);
+    r.store.db.prepare("UPDATE naira_payouts SET status = 'moving' WHERE id = ?").run(q.payout_id);
+    expect(((await restarted(r).nairaPayoutStatus(q.payout_id)) as unknown as View).status).toBe("moving");
+  });
+
+  it("keeps the bank details out of every table", async () => {
+    const r = await routeSetup();
+    const q = await quoteRoute(r);
+    await r.svc.nairaPayout(q.payout_id);
+    await deliver(r, ARRIVES);
+    await reaches(r, q.payout_id, "processing");
+    const tables = r.store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
+    const everything = tables.map((t) => JSON.stringify(r.store.db.prepare(`SELECT * FROM "${t.name}"`).all())).join("\n");
+    expect(everything).not.toContain(ACCOUNT);
+    expect(everything).not.toContain(HOLDER);
+    expect(everything).not.toContain("Guaranty");
+  });
+
+  it("counts against the spending limits before Busha is asked anything", async () => {
+    const r = await routeSetup(FUNDED);
+    // 5,000 sats is $5 at the test's $100,000 per bitcoin.
+    r.store.setLimits({ per_tx_sats: 5_000, daily_sats: 10_000, require_confirm_above_sats: 0 });
+    await expect(quoteRoute(r, 10, "bsc")).rejects.toThrow(/Nothing was sent\. Only the human can raise limits/);
+    expect(r.bu.routes).toHaveLength(0);
+  });
+
+  it("refuses an expired quote", async () => {
+    const r = await routeSetup(FUNDED);
+    const q = await quoteRoute(r, 10, "bsc");
+    r.store.updateNairaPayout(q.payout_id, { expires_at: Math.floor(Date.now() / 1000) - 1 });
+    await expect(r.svc.nairaPayout(q.payout_id)).rejects.toThrow(/expired/);
+    expect(r.sw.plans).toHaveLength(0);
+  });
+
+  describe("from compare_naira_routes", () => {
+    const compare = async (r: R) => (await r.svc.compareNairaRoutes({ amount: 10, chain: "celo", bank: "GTBank", accountNumber: ACCOUNT })) as unknown as { options: View[] };
+
+    it("comes ready, with one approval", async () => {
+      const r = await routeSetup();
+      const out = await compare(r);
+      const b = out.options[0]!;
+      expect(b).toMatchObject({ route: "Busha", available: true, id_check: "done", ready: true, bank: "Guaranty Trust Bank", move_fee: "0.05 USDT (Layerswap)", steps: "One approval. Bitdrum then moves the USDT to BNB Smart Chain, swaps it to cNGN and pays the bank by itself, in a few minutes." });
+      expect(b.payout_id).toMatch(/^po_/);
+      expect(b.how).toBeUndefined();
+      expect(b.you_convert).toMatch(/^10 USDT moves from Celo to BNB Smart Chain, where about 9\.449531 USDT arrives \(0\.500469 USDT of it buys BNB/);
+      expect(b.bank_gets_about).toBe((await payout(r, b.payout_id)).bank_gets_about);
+      expect(JSON.stringify(out)).not.toContain(HOLDER);
+      expect(r.api.created()).toHaveLength(0);
+      expect(r.celo.sent).toHaveLength(0);
+      await r.svc.nairaPayout(b.payout_id);
+      expect(r.prompts).toHaveLength(1);
+    });
+
+    it("still says what Busha needs first", async () => {
+      const r = await routeSetup({ bushaOpts: { identity: "unverified" } });
+      expect((await compare(r)).options[0]!.needs).toMatch(/naira_verify_identity/);
+      expect(r.bu.routes).toHaveLength(0);
+    });
+
+    it("says why when the move can't be priced", async () => {
+      const r = await routeSetup({ wallets: [OTHER] });
+      expect((await compare(r)).options[0]).toMatchObject({ route: "Busha", available: false, needs: "Moving USDT between networks isn't available on this wallet yet." });
+    });
+
+    it("says what's missing when the wallet can't run it yet", async () => {
+      const r = await routeSetup({ held: "4" });
+      expect((await compare(r)).options[0]).toMatchObject({ route: "Busha", available: true, ready: false, needs: expect.stringMatching(/Not enough USDT on Celo/) });
+    });
+  });
+
+  it("takes USDT or cNGN on quote_naira_payout, never both", async () => {
+    const config = { ...loadConfig({ BITDRUM_HOME: tempDir(), BITDRUM_WALLET: "fake", BITDRUM_DESKTOP_NOTIFY: "0" }), textile: { apiKey: "tx_test" }, nairaPayouts: true };
+    const rt = await createRuntime(config);
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test", version: "1" });
+    await Promise.all([createServer(rt).connect(a), client.connect(b)]);
+    const tool = (await client.listTools()).tools.find((t) => t.name === "quote_naira_payout")!;
+    expect(Object.keys((tool.inputSchema as { properties: Record<string, unknown> }).properties)).toEqual(expect.arrayContaining(["amount_usdt", "chain", "amount_cngn"]));
+    const call = (args: Record<string, unknown>) => client.callTool({ name: "quote_naira_payout", arguments: { bank_code: GTB, account_number: ACCOUNT, ...args } });
+    expect(await call({ amount_usdt: 10, amount_cngn: 1_000, chain: "bsc" })).toMatchObject({ isError: true, content: [{ text: "Give exactly one amount: amount_usdt with chain, or amount_cngn." }] });
+    expect(await call({})).toMatchObject({ isError: true, content: [{ text: "Give exactly one amount: amount_usdt with chain, or amount_cngn." }] });
+    expect(await call({ amount_usdt: 10 })).toMatchObject({ isError: true, content: [{ text: "With amount_usdt, say which network holds the USDT: chain celo or bsc." }] });
+    await client.close();
+    await rt.close();
   });
 });
 

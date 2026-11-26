@@ -197,6 +197,12 @@ export interface SwapApi {
   quote(input: SwapQuoteInput): Promise<SwapQuoteResult>;
   /** Textile's live price for a swap, in units of the bought token. Needs no balance and creates nothing. */
   previewBuy(input: SwapQuoteInput): Promise<bigint>;
+  /**
+   * Prices a swap whose tokens haven't arrived yet: the price now, the least to
+   * accept and the most its network fee may cost, in the gas coin. Reads no
+   * balance and creates nothing.
+   */
+  plan(input: SwapQuoteInput): Promise<SwapQuoteResult>;
   /** Refuses a floor too far below the independent market rate. */
   marketCheck(plan: SwapPlan): Promise<SwapMarket>;
   execute(id: string, plan: SwapPlan, note: (p: SwapProgress) => void): Promise<SwapProgress>;
@@ -272,6 +278,8 @@ export interface BridgeApi {
   execute(id: string, plan: BridgePlan, note: (p: BridgeProgress) => void): Promise<BridgeProgress>;
   /** Where a move stands. Undefined: its deposit never had a transaction, so no USDT left. */
   settle(id: string, plan: BridgePlan, layerswapId: string | null): Promise<BridgeProgress | undefined>;
+  /** This wallet's gas coin on a network moves reach, in 18-decimal units: the gas a move buys can land after its USDT. */
+  gasOn(chain: string): Promise<bigint>;
 }
 
 /** A Nigerian bank Busha can pay out to. */
@@ -363,6 +371,37 @@ export interface NairaRoutePrice {
   bitdrumKobo: bigint;
 }
 
+/** A Busha payout whose cNGN a swap hasn't bought yet. */
+export interface NairaRouteInput {
+  /** cNGN the swap should buy, and the least it may buy, in base units. */
+  cngnUnits: bigint;
+  minCngnUnits: bigint;
+  bankCode: string;
+  accountNumber: string;
+  /** The least the bank may receive, in Naira. By default, what Busha pays for the least the swap may buy, less a small margin. */
+  minNaira?: number;
+  /** BNB the steps before the payout may spend, and BNB arriving before it, in 18-decimal units. */
+  gasBefore: bigint;
+  gasArriving: bigint;
+}
+
+/** What such a payout would do, priced on the swap's expected cNGN. */
+export interface NairaRouteQuote {
+  chain: string;
+  /** cNGN to send to Busha, and Bitdrum's fee in cNGN on top. */
+  sendUnits: bigint;
+  feeUnits: bigint;
+  /** What the bank should receive, and the least it may, in kobo. */
+  estimateKobo: bigint;
+  minKobo: bigint;
+  /** The most one cNGN transfer may cost, in 18-decimal units of the gas coin. */
+  maxFee: bigint;
+  feeAsset: string;
+  providerFee: string;
+  bitdrumKobo: bigint;
+  recipient: NairaRecipient;
+}
+
 /** What running and following an approved payout takes, whichever provider pays the bank. */
 export interface NairaSettlementApi {
   execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;
@@ -399,6 +438,16 @@ export interface NairaPayoutApi extends NairaSettlementApi {
   registerSender(details: NairaSender): Promise<string | undefined>;
   /** What Busha would pay a bank for this much cNGN, Bitdrum's fee set aside. */
   priceFromCngn(cngnUnits: bigint): Promise<NairaRoutePrice>;
+  /** The one bank a name means, or a refusal asking for a clearer one. */
+  findBank(name: string): Promise<NairaBank>;
+  /**
+   * Checks the account, the sender and the gas for a payout whose cNGN a swap
+   * will buy, and prices it. Books nothing. Call it only once the wallet is
+   * known to hold what pays for the swap, so it can't be used to look up names.
+   */
+  quoteRoute(input: NairaRouteInput): Promise<NairaRouteQuote>;
+  /** What to send to Busha from cNGN a swap bought, with Bitdrum's fee set aside. */
+  splitFee(cngnUnits: bigint): { sendUnits: bigint; feeUnits: bigint };
   /** Where Busha's ID check stands. Null: Textile has no sender for this wallet. */
   identityState(): Promise<NairaIdentityState | null>;
   /** Busha's verification page, for the human's page only, or what to tell them if it can't be opened. */

@@ -616,7 +616,13 @@ describe("the daily cap on payouts with no ID check", () => {
 
 describe("comparing the two routes", () => {
   const SWAP_RATE = 1446.17;
-  const swaps = { previewBuy: async ({ amount }: { amount: number }) => BigInt(Math.round(amount * SWAP_RATE * 1e6)) };
+  const cngnFor = (amount: number) => BigInt(Math.round(amount * SWAP_RATE * 1e6));
+  const priced = ({ amount }: { amount: number }) => {
+    const buyUnits = cngnFor(amount);
+    return { chain: "bsc", chainName: "BNB Smart Chain", sell: "USDT", buy: "cNGN", sellUnits: parseUnits(amount.toFixed(6), 18), buyUnits, minBuyUnits: (buyUnits * 99n) / 100n, textileFeeUnits: 0n, maxFee: 10n ** 12n, feeIn: "native", feeAsset: "BNB", venue: "textile" };
+  };
+  const swaps = { previewBuy: async ({ amount }: { amount: number }) => cngnFor(amount), quote: async (i: { amount: number }) => priced(i), plan: async (i: { amount: number }) => priced(i) };
+  const split = (units: bigint) => ({ sendUnits: (units / 10_000n) * 10_000n, feeUnits: 0n });
   const busha = (o: { sender?: boolean; identity?: string; fail?: boolean } = {}) => ({
     priceFromCngn: async (units: bigint) => {
       if (o.fail) throw new UserError("Busha's price isn't available right now.");
@@ -624,6 +630,14 @@ describe("comparing the two routes", () => {
     },
     senderRegistered: async () => o.sender ?? true,
     identityState: async () => o.identity ?? "verified",
+    findBank: async () => ({ code: "000013", name: "Guaranty Trust Bank" }),
+    splitFee: split,
+    quoteRoute: async (i: { cngnUnits: bigint; minCngnUnits: bigint; accountNumber: string }) => ({
+      chain: "bsc", sendUnits: split(i.cngnUnits).sendUnits, feeUnits: 0n, estimateKobo: bushaBankKobo(split(i.cngnUnits).sendUnits, "0.9995"),
+      minKobo: (bushaBankKobo(split(i.minCngnUnits).sendUnits, "0.9995") * 9_950n) / 10_000n, maxFee: 10n ** 12n, feeAsset: "BNB",
+      providerFee: "₦107.50 transfer fee and 0.05% on the rate", bitdrumKobo: 0n,
+      recipient: { bankCode: "000013", bankName: "Guaranty Trust Bank", accountNumber: i.accountNumber, accountName: HOLDER },
+    }),
   });
   const compare = async (s: S, amount: number) => (await s.svc.compareNairaRoutes({ amount, chain: s.id, bank: "GTBank", accountNumber: ACCOUNT })) as unknown as { options: View[]; you_spend: string; account_ending: string; next: string };
 
@@ -645,8 +659,9 @@ describe("comparing the two routes", () => {
     expect(out.you_spend).toBe("10 USDT on BNB Smart Chain");
     expect(out.account_ending).toBe("6789");
     expect(out.options.map((o) => o.route)).toEqual(["Busha", "Paycrest"]);
-    expect(out.options[0]).toMatchObject({ id_check: "done", available: true, ready: false, steps: "Two approvals: a swap, then the payout.", provider_fee: "₦107.50 transfer fee and 0.05% on the rate" });
-    expect(out.options[0]!.how).toMatch(/quote_swap.*quote_naira_payout.*min_naira/);
+    expect(out.options[0]).toMatchObject({ id_check: "done", available: true, ready: true, steps: "One approval. Bitdrum then swaps the USDT to cNGN and pays the bank by itself.", provider_fee: "₦107.50 transfer fee and 0.05% on the rate", bank: "Guaranty Trust Bank" });
+    expect(out.options[0]!.payout_id).toMatch(/^po_/);
+    expect(out.options[0]!.how).toBeUndefined();
     expect(out.options[1]).toMatchObject({ id_check: "not required", available: true, ready: true, steps: "One approval.", provider_fee: "0.04 USDT", bitdrum_fee: "₦35.67", you_convert: "9.93 USDT", bank: "Guaranty Trust Bank" });
     for (const o of out.options) {
       expect(o.bank_gets_about).toMatch(/^₦/);
