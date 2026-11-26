@@ -155,6 +155,45 @@ export interface SwapRow {
   route?: string | null;
 }
 
+export type BridgeStatus = "quoted" | "awaiting_approval" | "starting" | "sending" | "bridging" | "completed" | "refund_pending" | "refunded" | "stuck" | "failed" | "expired";
+
+/** A move of this wallet's own USDT between networks, through Layerswap. Amounts are base units as decimal strings. */
+export interface BridgeRow {
+  id: string;
+  from_chain: string;
+  to_chain: string;
+  /** Base units of `from_chain`'s USDT. */
+  send_units: string;
+  /** Base units of `to_chain`'s USDT. */
+  quoted_receive_units: string;
+  min_receive_units: string;
+  /** Layerswap's fee, in base units of `from_chain`'s USDT. */
+  layerswap_fee_units: string;
+  /** 1: part of the amount buys `to_chain`'s gas coin. */
+  refuel: number;
+  /** 18-decimal units of `to_chain`'s gas coin. */
+  refuel_units: string | null;
+  /** What that costs, in base units of `from_chain`'s USDT. */
+  refuel_cost_units: string | null;
+  /** 18-decimal units of the fee asset. */
+  max_fee: string;
+  fee_in: string;
+  status: BridgeStatus;
+  approval: string | null;
+  layerswap_id: string | null;
+  deposit_tx: string | null;
+  output_tx: string | null;
+  refuel_tx: string | null;
+  refund_tx: string | null;
+  received_units: string | null;
+  refunded_units: string | null;
+  fee_paid: string | null;
+  error: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+}
+
 export interface LimitsRow {
   per_tx_sats: number;
   daily_sats: number;
@@ -282,6 +321,35 @@ CREATE TABLE IF NOT EXISTS swaps (
   route             TEXT
 );
 CREATE INDEX IF NOT EXISTS swaps_status ON swaps(status);
+CREATE TABLE IF NOT EXISTS bridges (
+  id                   TEXT PRIMARY KEY,
+  from_chain           TEXT NOT NULL,
+  to_chain             TEXT NOT NULL,
+  send_units           TEXT NOT NULL,
+  quoted_receive_units TEXT NOT NULL,
+  min_receive_units    TEXT NOT NULL,
+  layerswap_fee_units  TEXT NOT NULL,
+  refuel               INTEGER NOT NULL,
+  refuel_units         TEXT,
+  refuel_cost_units    TEXT,
+  max_fee              TEXT NOT NULL,
+  fee_in               TEXT NOT NULL,
+  status               TEXT NOT NULL,
+  approval             TEXT,
+  layerswap_id         TEXT,
+  deposit_tx           TEXT,
+  output_tx            TEXT,
+  refuel_tx            TEXT,
+  refund_tx            TEXT,
+  received_units       TEXT,
+  refunded_units       TEXT,
+  fee_paid             TEXT,
+  error                TEXT,
+  created_at           INTEGER NOT NULL,
+  expires_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bridges_status ON bridges(status);
 
 -- Amounts, status and references only. Bank details are never written here.
 CREATE TABLE IF NOT EXISTS naira_payouts (
@@ -399,6 +467,7 @@ export class Store {
     this.db.prepare("DELETE FROM quotes WHERE status != 'used' AND created_at < ? AND id NOT IN (SELECT quote_id FROM payments)").run(now() - 7 * 86_400);
     this.db.prepare("DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?").run(AUDIT_ROWS);
     this.db.prepare("DELETE FROM swaps WHERE status IN ('quoted', 'expired') AND created_at < ?").run(now() - 7 * 86_400);
+    this.db.prepare("DELETE FROM bridges WHERE status IN ('quoted', 'expired') AND created_at < ?").run(now() - 7 * 86_400);
   }
 
   close(): void {
@@ -471,6 +540,38 @@ export class Store {
   /** Swaps that were running when their outcome was last recorded. */
   unsettledSwaps(): SwapRow[] {
     return this.db.prepare("SELECT * FROM swaps WHERE status IN ('awaiting_approval', 'approving', 'swapping')").all() as SwapRow[];
+  }
+
+  // moves between networks
+
+  insertBridge(b: BridgeRow): void {
+    const keys = Object.keys(b);
+    this.db.prepare(`INSERT INTO bridges (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(b);
+  }
+
+  getBridge(id: string): BridgeRow | undefined {
+    return this.db.prepare("SELECT * FROM bridges WHERE id = ?").get(id) as BridgeRow | undefined;
+  }
+
+  /** Atomically moves a bridge between statuses. False if it wasn't in `from`, so two calls can't both run it. */
+  transitionBridge(id: string, from: BridgeStatus, to: BridgeStatus): boolean {
+    return this.db.prepare("UPDATE bridges SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+  }
+
+  updateBridge(id: string, fields: Partial<Omit<BridgeRow, "id" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at"].join(", ");
+    this.db.prepare(`UPDATE bridges SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  listBridges(limit: number): BridgeRow[] {
+    return this.db.prepare("SELECT * FROM bridges WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as BridgeRow[];
+  }
+
+  /** Moves whose outcome isn't final yet. A stuck one is still read, in case Layerswap sorts it out. */
+  unsettledBridges(): BridgeRow[] {
+    return this.db.prepare("SELECT * FROM bridges WHERE status IN ('awaiting_approval', 'starting', 'sending', 'bridging', 'refund_pending', 'stuck')").all() as BridgeRow[];
   }
 
   // Naira payouts

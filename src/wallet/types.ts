@@ -203,6 +203,77 @@ export interface SwapApi {
   settle(id: string, plan: SwapPlan): Promise<SwapProgress | undefined>;
 }
 
+export interface BridgeQuoteInput {
+  /** Bitdrum chain ids: celo or bsc. */
+  from: string;
+  to: string;
+  /** USDT leaving `from`. */
+  amount: number;
+}
+
+/**
+ * What a human approves: exactly `sendUnits` of USDT leave `from` and at
+ * least `minReceiveUnits` arrive at this same wallet on `to`. The network fee
+ * on `from` is at most `maxFee`.
+ */
+export interface BridgePlan {
+  from: string;
+  to: string;
+  /** Base units of `from`'s USDT. */
+  sendUnits: bigint;
+  /** Base units of `to`'s USDT. */
+  minReceiveUnits: bigint;
+  /** Part of the amount buys `to`'s gas coin, because the wallet holds too little of it there. */
+  refuel: boolean;
+  /** 18-decimal units of the fee asset. */
+  maxFee: bigint;
+  feeIn: FeeChoice;
+}
+
+export interface BridgeQuoteResult extends BridgePlan {
+  receiveUnits: bigint;
+  /** Layerswap's fee, in base units of `from`'s USDT. Already taken off `receiveUnits`. */
+  layerswapFeeUnits: bigint;
+  /** With refuel: the gas coin that arrives on `to` (18-decimal units), and the USDT it costs. */
+  refuelUnits?: bigint;
+  refuelCostUnits?: bigint;
+  feeAsset: string;
+}
+
+/** Fields of a move's record as it goes along. */
+export interface BridgeProgress {
+  status?: "sending" | "bridging" | "completed" | "refund_pending" | "refunded" | "stuck" | "failed";
+  layerswap_id?: string;
+  deposit_tx?: string;
+  output_tx?: string;
+  refuel_tx?: string;
+  refund_tx?: string;
+  received_units?: string;
+  refunded_units?: string;
+  fee_paid?: string;
+  error?: string;
+}
+
+/** A move's price now. Amounts are base units: `receiveUnits` of the destination's USDT, the rest of the source's. */
+export interface BridgePreview {
+  receiveUnits: bigint;
+  /** The destination USDT's decimals. */
+  decimals: number;
+  refuel: boolean;
+  layerswapFeeUnits: bigint;
+  refuelCostUnits?: bigint;
+}
+
+/** Moves this wallet's own USDT between networks, when enabled. */
+export interface BridgeApi {
+  quote(input: BridgeQuoteInput): Promise<BridgeQuoteResult>;
+  /** What would arrive now, with gas for the far side when the wallet needs it there. Needs no balance and creates nothing. */
+  preview(input: BridgeQuoteInput): Promise<BridgePreview>;
+  execute(id: string, plan: BridgePlan, note: (p: BridgeProgress) => void): Promise<BridgeProgress>;
+  /** Where a move stands. Undefined: its deposit never had a transaction, so no USDT left. */
+  settle(id: string, plan: BridgePlan, layerswapId: string | null): Promise<BridgeProgress | undefined>;
+}
+
 /** A Nigerian bank Busha can pay out to. */
 export interface NairaBank {
   code: string;
@@ -440,6 +511,8 @@ export interface WalletProvider {
   /** Payouts from cNGN to a Nigerian bank account, when enabled. */
   readonly nairaPayouts?: NairaPayoutApi;
   readonly usdtNairaPayouts?: UsdtNairaApi;
+  /** Moves USDT between Celo and BNB Smart Chain, when enabled. */
+  readonly bridges?: BridgeApi;
   /** `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls. */
   getBalance(opts?: { ownBalances?: boolean }): Promise<Balance>;
   /** USD per BTC. */

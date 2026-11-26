@@ -51,6 +51,8 @@ export interface AppConfig {
   nairaFee?: NairaFeePolicy;
   /** USDT to Nigerian banks through Paycrest, for every wallet or only those listed. `apiSecret` turns on its webhook. */
   paycrest?: { apiKey: string; apiSecret?: string; wallets: "all" | string[] };
+  /** Moves USDT between Celo and BNB Smart Chain through Layerswap, for every wallet or only those listed. Mainnet only. */
+  bridge?: { apiKey: string; wallets: "all" | string[] };
   /** Hosted mode: whose wallet this runtime is, so a provider's event can find their records. */
   hostedUser?: string;
   /** Cashback on deposits, paid in USDT on Celo from Bitdrum's own cashback wallet. Hosted mode only: set from `cashbackSetting`. */
@@ -102,7 +104,7 @@ export function loadEnvFiles(): void {
 const KNOWN_SETTINGS = [
   "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
-  "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "ADMIN_KEY",
+  "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "BRIDGE", "ADMIN_KEY",
   "CASHBACK_KEY", "CASHBACK_SEED", "CASHBACK_ADDRESS", "CASHBACK_USD", "CASHBACK_MIN_DEPOSIT_USD", "CASHBACK_DAILY_USD", "CASHBACK_EVERY_HOURS",
 ];
 
@@ -148,6 +150,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const nairaFee = nairaFeeConfig(env);
   const nairaOn = network === "mainnet" && !!evmUsdt && !!textileKey && env.BITDRUM_NAIRA_PAYOUTS?.trim() === "on";
   const paycrest = network === "mainnet" ? paycrestConfig(env, nairaOn, evmUsdt?.chains ?? []) : undefined;
+  const bridge = network === "mainnet" ? bridgeConfig(env, evmUsdt?.chains ?? []) : undefined;
   return {
     network,
     walletBackend,
@@ -166,6 +169,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     evmUsdt,
     ...(network === "mainnet" && evmUsdt && textileKey ? { textile: { apiKey: textileKey } } : {}),
     ...(nairaOn ? { nairaPayouts: true, ...(nairaFee ? { nairaFee } : {}), ...(paycrest ? { paycrest } : {}) } : {}),
+    ...(bridge ? { bridge } : {}),
   };
 }
 
@@ -231,6 +235,24 @@ function nairaFeeConfig(env: NodeJS.ProcessEnv): AppConfig["nairaFee"] {
   }
   if (/^0x0{40}$/.test(address)) throw new Error("BITDRUM_NAIRA_FEE_ADDRESS can't be the zero address.");
   return maxKobo === 0 || (bps === 0 && minKobo === 0) ? undefined : { bps, minKobo, maxKobo, address };
+}
+
+/** `BITDRUM_BRIDGE` is `on` for every wallet, or a comma list of the wallets allowed to move USDT between Celo and BNB Smart Chain. */
+function bridgeConfig(env: NodeJS.ProcessEnv, chains: readonly string[]): AppConfig["bridge"] {
+  const raw = env.BITDRUM_BRIDGE?.trim();
+  if (!raw) return undefined;
+  const apiKey = env.LAYERSWAP_API_KEY?.trim();
+  if (!apiKey) throw new Error("BITDRUM_BRIDGE needs LAYERSWAP_API_KEY.");
+  if (!chains.includes("celo") || !chains.includes("bsc")) throw new Error("BITDRUM_BRIDGE needs celo and bsc in BITDRUM_EVM_CHAINS.");
+  let wallets: "all" | string[] = "all";
+  if (raw.toLowerCase() !== "on") {
+    try {
+      wallets = [...new Set(raw.split(",").map((a) => getAddress(a.trim())))];
+    } catch {
+      throw new Error('BITDRUM_BRIDGE must be "on" or a comma list of wallet addresses.');
+    }
+  }
+  return { apiKey, wallets };
 }
 
 /** `BITDRUM_PAYCREST` is `on` for every wallet, or a comma list of the wallets allowed to use it. */

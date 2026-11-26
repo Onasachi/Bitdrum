@@ -5,6 +5,7 @@ import { EVM_USDT_PROVIDER } from "./evm-chains.js";
 import { EvmUsdt, checksumAddress, feeChoice, gasText, gasToWei, type EvmChainBalance, type EvmQuote, type EvmSendStatus, type GasUsdPrices } from "./evm.js";
 import type {
   Balance,
+  BridgeApi,
   FundingMethod,
   FundingRequest,
   IncomingPayment,
@@ -47,6 +48,7 @@ export class WithEvmUsdt implements WalletProvider {
     readonly swaps?: SwapApi,
     readonly nairaPayouts?: NairaPayoutApi,
     readonly usdtNairaPayouts?: UsdtNairaApi,
+    readonly bridges?: BridgeApi,
   ) {
     this.name = `${base.name}+evm-usdt`;
   }

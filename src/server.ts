@@ -33,7 +33,8 @@ const SAFETY = "Only the human can approve payments; never invent, guess or rela
 /** Tools that reach the network, create invoices or prompt the human: limited per wallet (audit M9). */
 const COSTLY = new Set(["quote_payment", "pay", "fund_wallet", "set_limits", "add_payee", "list_payout_routes", "claim_deposit", "set_bitcoin_usd", "wallet_status", "get_started",
   "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits", "quote_swap", "swap", "swap_status",
-  "find_naira_bank", "naira_sender_details", "naira_verify_identity", "find_usdt_naira_bank", "compare_naira_routes", "quote_usdt_naira_payout", "quote_naira_payout", "naira_payout", "naira_payout_status"]);
+  "find_naira_bank", "naira_sender_details", "naira_verify_identity", "find_usdt_naira_bank", "compare_naira_routes", "quote_usdt_naira_payout", "quote_naira_payout", "naira_payout", "naira_payout_status",
+  "quote_bridge", "bridge", "bridge_status"]);
 const CALLS_PER_MINUTE = 120;
 const COSTLY_PER_MINUTE = 30;
 
@@ -282,6 +283,36 @@ export function createServer(rt: Runtime): McpServer {
     );
   }
 
+  if (rt.config.bridge) {
+    tool(
+      "quote_bridge",
+      "Price moving this wallet's own USDT between Celo (celo) and BNB Smart Chain (bsc), through Layerswap. Moves nothing. The USDT arrives at this same wallet's address on the other network, usually within a minute. " +
+        "Use it when the human wants a Naira payout through Busha from USDT on Celo: Busha's route runs from BNB Smart Chain. When the wallet holds too little BNB for network fees there, part of the amount (about 0.50 USDT) arrives as BNB. " +
+        "Returns a bridge_id to start with `bridge`.",
+      {
+        from: z.enum(["celo", "bsc"]).describe("The network holding the USDT now"),
+        to: z.enum(["celo", "bsc"]).describe("The network to move it to"),
+        amount: z.number().positive().describe("USDT to move, up to six decimals. Layerswap's fee comes out of this"),
+      },
+      (a) => s.quoteBridge(a),
+      { readOnlyHint: true },
+    );
+    tool(
+      "bridge",
+      `Start a quoted move between networks. The human always approves it, seeing the amount, the least that arrives and the fees. ${SAFETY}`,
+      { bridge_id: z.string().describe("From quote_bridge") },
+      (a) => s.bridge(a.bridge_id, ctx()),
+      { destructiveHint: true },
+    );
+    tool(
+      "bridge_status",
+      "Where a move between networks stands, with what arrived and its transactions. Without bridge_id, lists recent moves.",
+      { bridge_id: z.string().optional() },
+      (a) => s.bridgeStatus(a.bridge_id),
+      { readOnlyHint: true },
+    );
+  }
+
   if (rt.config.nairaPayouts) {
     tool(
       "find_naira_bank",
@@ -323,18 +354,6 @@ export function createServer(rt: Runtime): McpServer {
         { readOnlyHint: true },
       );
       tool(
-        "compare_naira_routes",
-        "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what each route would pay for the same USDT, with every fee, so the human can choose: Busha, which needs a one-time ID check, or Paycrest, which doesn't and is limited to 1,000 USDT per wallet in any 24 hours. Books nothing and moves nothing. Show them both options and let them pick.",
-        {
-          amount_usdt: z.number().positive().describe("USDT leaving the wallet in total, to two decimals. Every fee comes out of this"),
-          chain: z.enum(["celo", "bsc"]).describe("The network holding the USDT"),
-          bank: z.string().min(2).max(60).describe("The bank's name, e.g. GTBank, Access, OPay"),
-          account_number: z.string().regex(/^\d{6,12}$/, "6 to 12 digits").describe("The recipient's account number"),
-        },
-        (a) => s.compareNairaRoutes({ amount: a.amount_usdt, chain: a.chain, bank: a.bank, accountNumber: a.account_number }),
-        { readOnlyHint: true },
-      );
-      tool(
         "quote_usdt_naira_payout",
         "Prepare a payout from this wallet's USDT on Celo or BNB Smart Chain to a Nigerian bank account, through Paycrest. Checks the account and the balance. Needs no ID check, so a wallet can send at most 1,000 USDT this way in any 24 hours, fees included. Creates nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
         {
@@ -345,6 +364,23 @@ export function createServer(rt: Runtime): McpServer {
           min_naira: z.number().positive().optional().describe("The least the bank account may receive. Defaults to 99% of the quote. Only lower it if the human agreed to a specific amount"),
         },
         (a) => s.quoteUsdtNairaPayout({ amount: a.amount_usdt, chain: a.chain, bankCode: a.bank_code, accountNumber: a.account_number, ...(a.min_naira === undefined ? {} : { minNaira: a.min_naira }) }),
+        { readOnlyHint: true },
+      );
+    }
+    if (rt.config.paycrest || rt.config.bridge) {
+      tool(
+        "compare_naira_routes",
+        rt.config.paycrest
+          ? "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what each route would pay for the same USDT, with every fee, so the human can choose: Busha, which needs a one-time ID check, or Paycrest, which doesn't and is limited to 1,000 USDT per wallet in any 24 hours. " +
+              "From Celo, the Busha route first moves the USDT to BNB Smart Chain. Books nothing and moves nothing. Show them both options and let them pick."
+          : "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what the Busha route would pay, with every fee, and its steps. Busha needs a one-time ID check. From Celo, the USDT first moves to BNB Smart Chain. Books nothing and moves nothing.",
+        {
+          amount_usdt: z.number().positive().describe("USDT leaving the wallet in total, to two decimals. Every fee comes out of this"),
+          chain: z.enum(["celo", "bsc"]).describe("The network holding the USDT"),
+          bank: z.string().min(2).max(60).describe("The bank's name, e.g. GTBank, Access, OPay"),
+          account_number: z.string().regex(/^\d{6,12}$/, "6 to 12 digits").describe("The recipient's account number"),
+        },
+        (a) => s.compareNairaRoutes({ amount: a.amount_usdt, chain: a.chain, bank: a.bank, accountNumber: a.account_number }),
         { readOnlyHint: true },
       );
     }
