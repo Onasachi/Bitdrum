@@ -66,7 +66,7 @@
       padding-bottom: 5mm;
     }
     @bottom-left {
-      content: "Version 1.0 · 26 November 2026";
+      content: "Version 1.1 · 26 November 2026";
       font: 500 7.5pt/1 Archivo, sans-serif;
       color: #6b6358;
       vertical-align: top;
@@ -305,7 +305,7 @@
   <dl class="control">
     <div><dt>Company</dt><dd>Cracked Studios, Kaduna, Nigeria<br>crackedstudios.xyz</dd></div>
     <div><dt>Product</dt><dd>Bitdrum<br>bitdrum.xyz</dd></div>
-    <div><dt>Version</dt><dd>1.0</dd></div>
+    <div><dt>Version</dt><dd>1.1</dd></div>
     <div><dt>Date</dt><dd>26 November 2026</dd></div>
     <div><dt>Policy owner</dt><dd>Compliance Officer</dd></div>
     <div><dt>Approved by</dt><dd>Management of Cracked Studios (section 15)</dd></div>
@@ -360,7 +360,8 @@
     <ul>
       <li>hold, send and receive Bitcoin over the Lightning and Spark networks, including a US-dollar balance on Spark called Bitcoin USD;</li>
       <li>hold, send and receive USDT on supported networks such as BNB Smart Chain, Celo and Tron, and pay USDC or USDT to addresses on other blockchains;</li>
-      <li>swap between stablecoins inside their own wallet, for example between USDT and cNGN; and</li>
+      <li>swap between stablecoins inside their own wallet, for example between USDT and cNGN;</li>
+      <li>move their own USDT between Celo and BNB Smart Chain through Layerswap, to the same wallet’s address on the other network; and</li>
       <li>send Naira to a Nigerian bank account through one of two payout routes that partners run (section 7).</li>
     </ul>
   </div></div>
@@ -420,8 +421,8 @@
     <thead><tr><th>Activity</th><th>What Bitdrum checks</th><th>Who verifies identity</th><th>Risk</th></tr></thead>
     <tbody>
       <tr>
-        <td>Wallet use: holding, sending and receiving Bitcoin and stablecoins, swaps inside the wallet, and payments to blockchain addresses</td>
-        <td>Passkey sign-in. The owner’s approval of each payment. Spending limits.</td>
+        <td>Wallet use: holding, sending and receiving Bitcoin and stablecoins, swaps inside the wallet, moves of the wallet’s own USDT between networks, and payments to blockchain addresses</td>
+        <td>Passkey sign-in. The owner’s approval of each payment, swap and move. Spending limits on payments.</td>
         <td>No one. Bitdrum asks for no identity documents for wallet use.</td>
         <td><span class="risk">Lower</span></td>
       </tr>
@@ -447,7 +448,7 @@
   <div class="cl"><span class="n">7.1</span><div><span class="lead">Who the customer is.</span> A Bitdrum customer is the person who creates a wallet with their passkey and approves its payments. Bitdrum is only for people aged 18 or over. Each payment is recorded against the wallet that made it and how it was approved.</div></div>
   <div class="cl"><span class="n">7.2</span><div><span class="lead">What Bitdrum keeps for every wallet.</span> Its passkey’s ID and public key, one-way fingerprints of its approval key, wallet and connection tokens, when it joined and was last used, its payment records and limits, and a log of what the AI app asked it to do (section 12).</div></div>
   <div class="cl"><span class="n">7.3</span><div><span class="lead">Wallet use.</span> Bitdrum asks for no identity documents to open or use a wallet. The controls are the owner’s approval of each payment, the spending limits and the records in 7.2.</div></div>
-  <div class="cl"><span class="n">7.4</span><div><span class="lead">Verified route (Busha).</span> Before a sender’s first payout on this route:
+  <div class="cl"><span class="n">7.4</span><div><span class="lead">Verified route (Busha).</span> This route pays out from BNB Smart Chain. A sender whose USDT is on Celo first moves it to their own wallet on BNB Smart Chain through Layerswap, and approves that move with their passkey. Before a sender’s first payout on this route:
     <ol class="alpha">
       <li><strong>Sender’s details.</strong> The sender enters their first and last name, email, phone number, date of birth and home address in a form on the Bitdrum page, never in chat, and confirms them with their passkey. Bitdrum passes them to Textile and Busha and keeps none of them. The AI app never sees them.</li>
       <li><strong>ID check.</strong> The sender gives a government-issued ID and a selfie on Busha’s verification page, run by Busha’s identity provider, Sumsub. Bitdrum never receives the ID or the selfie, and only reads whether the check has passed.</li>
@@ -533,6 +534,7 @@
       <tr><td>Busha Digital Limited (Nigeria)</td><td>Verifies the sender’s identity and pays the bank on the verified route</td><td>The sender’s details and the recipient’s bank details. The sender gives the ID and selfie on Busha’s own page.</td></tr>
       <tr><td>Textile</td><td>Provides swaps and books payouts with Busha</td><td>The wallet address, the amounts, the sender’s details and the recipient’s bank details</td></tr>
       <tr><td>Paycrest</td><td>Passes no-ID payouts to a payout provider that pays the bank</td><td>The amount, the wallet address and the recipient’s bank details</td></tr>
+      <tr><td>Layerswap</td><td>Moves a wallet’s own USDT between Celo and BNB Smart Chain, holding it for the seconds the move takes</td><td>The wallet address and the amount</td></tr>
       <tr><td>Breez and its partners</td><td>Move Bitcoin and cross-chain payments</td><td>Amounts, destinations and wallet identifiers</td></tr>
     </tbody>
   </table>
@@ -581,6 +583,7 @@
     <thead><tr><th>Version</th><th>Date</th><th>Change</th></tr></thead>
     <tbody>
       <tr><td>1.0</td><td>26 November 2026</td><td>First version</td></tr>
+      <tr><td>1.1</td><td>26 November 2026</td><td>Adds moving a wallet’s own USDT between Celo and BNB Smart Chain through Layerswap, so USDT on Celo can reach the verified route (sections 3, 6, 7 and 11). Says that spending limits apply to payments, not to swaps or moves.</td></tr>
     </tbody>
   </table>
   </div>
