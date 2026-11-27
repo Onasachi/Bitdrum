@@ -6,7 +6,7 @@ import { LIMIT_CAPS, microUsdt, now, type BridgeRow, type Currency, type LimitsR
 import { UserError, errorMessage } from "./errors.js";
 import type { NairaSender } from "./naira-sender.js";
 import type { PageReply, Prompt, PromptRow } from "./passkey/bridge.js";
-import { NO_ID_DAILY_CAP, evaluatePayment, loosensLimits } from "./policy.js";
+import { PAYCREST_DAILY_CAP, evaluatePayment, loosensLimits } from "./policy.js";
 import { SATS_PER_BTC, fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
@@ -107,6 +107,13 @@ export interface ServiceDeps {
   cashback?: CashbackHooks;
   /** A Naira payout from USDT: how often it checks its move and swap, and how long it waits for each. */
   routeTiming?: { pollMs?: number; moveWaitMs?: number; swapWaitMs?: number; gasWaitMs?: number };
+  /**
+   * Whether this wallet's owner has passed Self's ID check, which every
+   * Paycrest payout needs (KYC policy 7.5): Paycrest leaves checks on senders
+   * to the businesses that use it. Nothing provides this until Bitdrum runs
+   * Self's check, so until then the route gives no quotes.
+   */
+  paycrestIdentity?: () => Promise<boolean>;
   log?: (msg: string) => void;
 }
 
@@ -1182,11 +1189,20 @@ export class PaymentService {
     return amountSats;
   }
 
+  /** Why this wallet's owner can't use Paycrest yet, or undefined once they have passed Self's ID check. */
+  private async paycrestUnchecked(): Promise<string | undefined> {
+    const passed = this.deps.paycrestIdentity;
+    if (!passed) return "Paycrest payouts need a one-time ID check with Self, and Bitdrum can't run that check yet, so this route is closed for now. The Busha route works: it has its own one-time ID check.";
+    return (await passed()) ? undefined : "Paycrest payouts need a one-time ID check with Self, and this wallet's owner hasn't passed it yet.";
+  }
+
   /** The same from USDT through Paycrest. Creates no order and moves nothing. */
   async quoteUsdtNairaPayout(input: UsdtNairaInput) {
     return this.operation(async () => {
       const wallet = await this.deps.wallet();
       if (!wallet.usdtNairaPayouts) throw new UserError("USDT payouts to Nigerian banks aren't enabled on this wallet.");
+      const unchecked = await this.paycrestUnchecked();
+      if (unchecked) throw new UserError(unchecked);
       return this.recordNairaQuote(wallet, await wallet.usdtNairaPayouts.quote(input));
     });
   }
@@ -1223,7 +1239,7 @@ export class PaymentService {
 
   private async paycrestOption(wallet: WalletProvider, input: NairaCompareInput): Promise<NairaRouteOption> {
     const route = "Paycrest";
-    const id_check = "not required";
+    const id_check = "required once, with Self";
     const engine = wallet.usdtNairaPayouts;
     if (!engine) return { route, id_check, available: false, needs: "Paycrest isn't enabled on this wallet." };
     let price: NairaRoutePrice;
@@ -1242,14 +1258,16 @@ export class PaymentService {
       provider_fee: price.providerFee,
       ...(price.bitdrumKobo > 0n ? { bitdrum_fee: fmtNaira(price.bitdrumKobo.toString()) } : {}),
       steps: "One approval.",
-      daily_limit: `${fmtToken(NO_ID_DAILY_CAP, 6)} USDT per wallet in any 24 hours, ${fmtToken(noIdLeft(this.deps.store.noIdSentSince(now() - 86_400)), 6)} USDT left`,
+      daily_limit: `${fmtToken(PAYCREST_DAILY_CAP, 6)} USDT per wallet in any 24 hours, ${fmtToken(paycrestLeft(this.deps.store.paycrestSentSince(now() - 86_400)), 6)} USDT left`,
     };
+    const unchecked = await this.paycrestUnchecked();
+    if (unchecked) return { ...shown, ready: false, needs: unchecked };
     try {
       const bank = await engine.findBank(input.bank);
       const q = await this.recordNairaQuote(wallet, await engine.quote({ amount: price.sendAmount, chain: input.chain, bankCode: bank.code, accountNumber: input.accountNumber }));
-      return { ...shown, ready: true, payout_id: q.payout_id, bank: bank.name };
+      return { ...shown, id_check: "done", ready: true, payout_id: q.payout_id, bank: bank.name };
     } catch (err) {
-      if (err instanceof UserError) return { ...shown, ready: false, needs: err.message };
+      if (err instanceof UserError) return { ...shown, id_check: "done", ready: false, needs: err.message };
       throw err;
     }
   }
@@ -1312,10 +1330,12 @@ export class PaymentService {
 
   private async recordNairaQuote(wallet: WalletProvider, q: NairaPayoutQuote) {
     const { store } = this.deps;
-    // Checked first, because it's the one limit the human can't raise.
+    // Checked first: the human can't change either of these.
     if (q.route?.provider === "paycrest") {
-      const sent = store.noIdSentSince(now() - 86_400);
-      if (sent + microUsdt(q.route.totalUnits, q.route.decimals) > NO_ID_DAILY_CAP) throw new UserError(overNoIdCap(sent));
+      const unchecked = await this.paycrestUnchecked();
+      if (unchecked) throw new UserError(unchecked);
+      const sent = store.paycrestSentSince(now() - 86_400);
+      if (sent + microUsdt(q.route.totalUnits, q.route.decimals) > PAYCREST_DAILY_CAP) throw new UserError(overPaycrestCap(sent));
     }
     const amountSats = await this.nairaAmountSats(wallet, q.amountUsd);
     const at = now();
@@ -1422,14 +1442,20 @@ export class PaymentService {
         if (store.transitionNairaPayout(row.id, "awaiting_approval", "failed")) store.updateNairaPayout(row.id, { error: `${decision.reason}. Nothing was sent.` });
         return this.nairaPayoutView(store.getNairaPayout(row.id)!);
       }
+      // Self's check again at send time, as with the cap: no Paycrest payout goes out without it.
+      const unchecked = row.provider === "paycrest" ? await this.paycrestUnchecked() : undefined;
+      if (unchecked) {
+        if (store.transitionNairaPayout(row.id, "awaiting_approval", "failed")) store.updateNairaPayout(row.id, { error: `${unchecked} Nothing was sent.` });
+        return this.nairaPayoutView(store.getNairaPayout(row.id)!);
+      }
       const started =
         row.provider === "paycrest"
-          ? store.startNoIdPayout(row.id, NO_ID_DAILY_CAP, now() - 86_400)
+          ? store.startPaycrestPayout(row.id, PAYCREST_DAILY_CAP, now() - 86_400)
           : store.transitionNairaPayout(row.id, "awaiting_approval", "booking")
             ? "started"
             : "not_waiting";
       if (started === "over_cap") {
-        if (store.transitionNairaPayout(row.id, "awaiting_approval", "failed")) store.updateNairaPayout(row.id, { error: overNoIdCap(store.noIdSentSince(now() - 86_400, row.id)) });
+        if (store.transitionNairaPayout(row.id, "awaiting_approval", "failed")) store.updateNairaPayout(row.id, { error: overPaycrestCap(store.paycrestSentSince(now() - 86_400, row.id)) });
         return this.nairaPayoutView(store.getNairaPayout(row.id)!);
       }
       if (started !== "started") throw new UserError("This payout was already started.");
@@ -3159,11 +3185,11 @@ interface NairaRouteOption {
   needs?: string;
 }
 
-const noIdLeft = (sent: bigint) => (sent < NO_ID_DAILY_CAP ? NO_ID_DAILY_CAP - sent : 0n);
+const paycrestLeft = (sent: bigint) => (sent < PAYCREST_DAILY_CAP ? PAYCREST_DAILY_CAP - sent : 0n);
 
-/** Why a payout doesn't fit the no-ID route's daily cap, and what the human can do instead. */
-const overNoIdCap = (sent: bigint) =>
-  `Paycrest asks for no ID, so a wallet can send at most ${fmtToken(NO_ID_DAILY_CAP, 6)} USDT through it in any 24 hours, fees included. This wallet has ${fmtToken(noIdLeft(sent), 6)} USDT left. Nothing was sent. The Busha route, which checks ID, can send more.`;
+/** Why a payout doesn't fit Paycrest's daily cap, and what the human can do instead. */
+const overPaycrestCap = (sent: bigint) =>
+  `A wallet can send at most ${fmtToken(PAYCREST_DAILY_CAP, 6)} USDT through Paycrest in any 24 hours, fees included. This wallet has ${fmtToken(paycrestLeft(sent), 6)} USDT left. Nothing was sent. The Busha route can send more.`;
 
 /** The engine that runs a payout, by who pays its bank. */
 const nairaEngine = (w: WalletProvider, r: Pick<NairaPayoutRow, "provider">): NairaSettlementApi | undefined => (r.provider === "paycrest" ? w.usdtNairaPayouts : w.nairaPayouts);

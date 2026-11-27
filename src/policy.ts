@@ -2,10 +2,11 @@ import { LIMIT_CAPS, type LimitsRow } from "./db/index.js";
 import { fmtSats } from "./units.js";
 
 /**
- * What one wallet can send through the route that asks for no ID, in any 24
- * hours, fees included, in millionths of a USDT. No approval can raise it.
+ * What one wallet can send through Paycrest in any 24 hours, fees included, in
+ * millionths of a USDT. No approval can raise it. The route also needs Self's
+ * ID check (`ServiceDeps.paycrestIdentity`).
  */
-export const NO_ID_DAILY_CAP = 1_000_000_000n;
+export const PAYCREST_DAILY_CAP = 1_000_000_000n;
 
 export interface PolicyInput {
   amountSats: number;

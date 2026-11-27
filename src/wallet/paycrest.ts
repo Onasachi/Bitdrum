@@ -14,8 +14,9 @@ import type { FeeChoice, NairaBank, NairaFeePolicy, NairaPayoutPlan, NairaPayout
  * one-time deposit address and a provider pays the bank. So nothing is ordered
  * until the human has approved, the order is checked against that approval
  * before any USDT moves, and the send goes through the journal, so it happens
- * at most once. This route asks for no ID. Paycrest leaves customer checks to
- * its senders, so that duty sits with whoever operates this server.
+ * at most once. Paycrest leaves customer checks to its senders, so that duty
+ * sits with whoever operates this server: PaymentService asks for Self's ID
+ * check (`ServiceDeps.paycrestIdentity`) before any quote or payout here.
  *
  * Bank details pass through in memory for one payout and are never stored.
  * Paycrest's answers are untrusted: its free text never reaches the agent.

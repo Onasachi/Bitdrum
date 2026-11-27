@@ -367,7 +367,7 @@ export function createServer(rt: Runtime): McpServer {
       );
       tool(
         "quote_usdt_naira_payout",
-        "Prepare a payout from this wallet's USDT on Celo or BNB Smart Chain to a Nigerian bank account, through Paycrest. Checks the account and the balance. Needs no ID check, so a wallet can send at most 1,000 USDT this way in any 24 hours, fees included. Creates nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
+        "Prepare a payout from this wallet's USDT on Celo or BNB Smart Chain to a Nigerian bank account, through Paycrest. The sender needs a one-time ID check with Self first. Checks the account and the balance. A wallet can send at most 1,000 USDT this way in any 24 hours, fees included. Creates nothing and moves nothing. Bitdrum doesn't store the bank details. Returns a payout_id to start with `naira_payout`.",
         {
           amount_usdt: z.number().positive().describe("USDT to convert, to two decimals. Paycrest's fee and any Bitdrum fee are added on top"),
           chain: z.enum(["celo", "bsc"]).describe("The network holding the USDT"),
@@ -383,7 +383,7 @@ export function createServer(rt: Runtime): McpServer {
       tool(
         "compare_naira_routes",
         rt.config.paycrest
-          ? "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what each route would pay for the same USDT, with every fee, so the human can choose: Busha, which needs a one-time ID check, or Paycrest, which doesn't and is limited to 1,000 USDT per wallet in any 24 hours. " +
+          ? "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what each route would pay for the same USDT, with every fee, so the human can choose: Busha, which needs a one-time ID check, or Paycrest, which needs a one-time ID check with Self and is limited to 1,000 USDT per wallet in any 24 hours. " +
               "From Celo, the Busha route first moves the USDT to BNB Smart Chain, within its one approval. Books nothing and moves nothing. Show them both options and let them pick."
           : "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what the Busha route would pay, with every fee, and its steps, and gives a payout_id once it's ready. Busha needs a one-time ID check. From Celo, the USDT first moves to BNB Smart Chain, within the payout's one approval. Books nothing and moves nothing.",
         {

@@ -66,7 +66,7 @@
       padding-bottom: 5mm;
     }
     @bottom-left {
-      content: "Version 1.1 · 26 November 2026";
+      content: "Version 1.2 · 27 November 2026";
       font: 500 7.5pt/1 Archivo, sans-serif;
       color: #6b6358;
       vertical-align: top;
@@ -305,11 +305,11 @@
   <dl class="control">
     <div><dt>Company</dt><dd>Cracked Studios, Kaduna, Nigeria<br>crackedstudios.xyz</dd></div>
     <div><dt>Product</dt><dd>Bitdrum<br>bitdrum.xyz</dd></div>
-    <div><dt>Version</dt><dd>1.1</dd></div>
-    <div><dt>Date</dt><dd>26 November 2026</dd></div>
+    <div><dt>Version</dt><dd>1.2</dd></div>
+    <div><dt>Date</dt><dd>27 November 2026</dd></div>
     <div><dt>Policy owner</dt><dd>Compliance Officer</dd></div>
     <div><dt>Approved by</dt><dd>Management of Cracked Studios (section 15)</dd></div>
-    <div><dt>Next review</dt><dd>By 26 November 2027</dd></div>
+    <div><dt>Next review</dt><dd>By 27 November 2027</dd></div>
     <div><dt>Contact</dt><dd>supports@crackedstudios.xyz</dd></div>
   </dl>
 </header>
@@ -319,8 +319,8 @@
   <ul>
     <li>Bitdrum is a product of Cracked Studios, a software company in Kaduna, Nigeria, which runs it and is responsible for this policy.</li>
     <li>On the hosted service, every payment needs its owner’s passkey approval, apart from small payments the owner has allowed to payees they approved. Every wallet has spending limits, per payment and per 24 hours.</li>
-    <li>To pay a Nigerian bank account, a sender either passes Busha’s ID check or uses the no-ID route, which is capped at 1,000 USDT per wallet in any 24 hours.</li>
-    <li>Bitdrum keeps no identity documents and never saves bank details. The partners that pay banks keep what they need.</li>
+    <li>Before a sender pays a Nigerian bank account, their identity is checked: by Busha on the verified route, or with Self on the Paycrest route, which is also capped at 1,000 USDT per wallet in any 24 hours. The Paycrest route gives no quotes until Bitdrum’s Self check is live.</li>
+    <li>Bitdrum keeps no identity documents or selfies and never saves bank details. On the Paycrest route it keeps the name, date of birth and nationality that Self confirms. The partners that pay banks keep what they need.</li>
     <li>Warning signs go to the Compliance Officer, who can stop serving a wallet, tell the partner involved and report to the NFIU as the law requires.</li>
   </ul>
 </section>
@@ -366,7 +366,7 @@
     </ul>
   </div></div>
   <div class="cl"><span class="n">3.3</span><div><span class="lead">Keys and custody.</span> Each wallet’s key comes from its owner’s passkey and is never saved. While a wallet is unlocked, Bitdrum’s server holds the key in memory so it can sign the payments the owner approves. Idle wallets close after 20 minutes. Each wallet has its own addresses and its own recovery phrase, which Bitdrum shows only in the owner’s browser. Cracked Studios does not pool users’ money, and no Naira passes through its accounts.</div></div>
-  <div class="cl"><span class="n">3.4</span><div><span class="lead">Who pays the bank.</span> Bitdrum never pays a bank account itself. On the verified route, Busha Digital Limited pays the bank, and Textile provides the swap and books the payout with Busha. On the no-ID route, Paycrest passes the order to a payout provider in its network, which pays the bank.</div></div>
+  <div class="cl"><span class="n">3.4</span><div><span class="lead">Who pays the bank.</span> Bitdrum never pays a bank account itself. On the verified route, Busha Digital Limited pays the bank, and Textile provides the swap and books the payout with Busha. On the Paycrest route, Paycrest passes the order to a payout provider in its network, which pays the bank.</div></div>
   <div class="cl"><span class="n">3.5</span><div><span class="lead">Approval.</span> On the hosted service, every payment needs its owner’s approval with their passkey on the Bitdrum page. The AI app cannot approve a payment. An owner can choose to let payments to payees they have approved go through without asking, up to a threshold they set, which Bitdrum caps at 0.001 BTC (about US$60). New wallets have no such threshold, so every payment asks. Naira payouts always ask.</div></div>
   <div class="cl"><span class="n">3.6</span><div><span class="lead">Spending limits.</span> Every wallet has a limit per payment and a limit for any 24 hours, which counts fees. Both cover every kind of payment, Naira payouts included. New wallets start at 0.017 BTC (about US$1,000) per payment and per 24 hours. Only the owner can raise a limit, by approving the change with their passkey, and never above 0.1 BTC (about US$6,000). Bitdrum checks the limits when it quotes a payment and again just before it sends it.</div></div>
   <p class="note">Limits are set in bitcoin. The US-dollar figures in this policy are at late-November 2026 prices.</p>
@@ -403,7 +403,7 @@
   <div class="cl"><span class="n">5.3</span><div><span class="lead">Everyone who works on Bitdrum.</span> They follow this policy and tell the Compliance Officer straight away about anything that worries them. No one may:
     <ul>
       <li>ask a user to send an ID document, a selfie, a recovery phrase or bank details by email or chat;</li>
-      <li>help a user get around a check, a limit or the no-ID cap; or</li>
+      <li>help a user get around a check, a limit or the Paycrest cap; or</li>
       <li>tell a user, or anyone outside this process, that a report has been made or is being considered.</li>
     </ul>
   </div></div>
@@ -433,10 +433,10 @@
         <td><span class="risk">Medium</span></td>
       </tr>
       <tr>
-        <td>Naira payout, no-ID route (Paycrest)</td>
-        <td>A cap of 1,000 USDT per wallet in any 24 hours, fees included, that no approval can raise. The account holder’s name, shown before approval. Passkey approval. Spending limits.</td>
-        <td>No one</td>
-        <td><span class="risk">Higher</span></td>
+        <td>Naira payout, Paycrest route</td>
+        <td>Self’s ID check, passed before any quote. A cap of 1,000 USDT per wallet in any 24 hours, fees included, that no approval can raise. The account holder’s name, shown before approval. Passkey approval. Spending limits.</td>
+        <td>Self, from the chip in the sender’s passport or ID card</td>
+        <td><span class="risk">Medium</span></td>
       </tr>
     </tbody>
   </table>
@@ -455,11 +455,13 @@
       <li><strong>No check, no quote.</strong> Bitdrum gives no quote on this route until Busha reports the sender as verified. If Busha asks for more or refuses, the payout stops and nothing is sent.</li>
     </ol>
   </div></div>
-  <div class="cl"><span class="n">7.5</span><div><span class="lead">No-ID route (Paycrest).</span> Paycrest does not ask Bitdrum for the sender’s identity, and Bitdrum does not collect it on this route. Instead:
+  <div class="cl"><span class="n">7.5</span><div><span class="lead">Paycrest route.</span> Paycrest leaves the checks on senders to the businesses that use it, so Cracked Studios makes them itself on this route, with Self (self.xyz). The route gives no quotes until Bitdrum’s Self check is live. Then, before a sender’s first payout on this route:
     <ol class="alpha">
-      <li>A wallet can send at most 1,000 USDT through this route in any 24 hours, fees included. No approval can raise this cap. Bitdrum checks it when it quotes a payout and again just before the payout starts.</li>
-      <li>Each payout also counts toward the wallet’s spending limits.</li>
-      <li>A sender who needs to send more must use the verified route.</li>
+      <li><strong>ID check with Self.</strong> From a link on the Bitdrum page, the sender scans the chip in their passport or national ID card with the Self app on their phone. Self proves that the document was issued by a government, that its holder is 18 or over and not on the OFAC sanctions list, and that it was not issued by a country under comprehensive sanctions. Bitdrum never receives the document or a copy of it.</li>
+      <li><strong>What Bitdrum keeps.</strong> The result, and the sender’s name, date of birth and nationality as read from the document’s chip, with a code from Self that is the same whenever the same document is used. The AI app learns only whether the check passed.</li>
+      <li><strong>One document, one wallet.</strong> A document that has verified one wallet cannot verify another.</li>
+      <li><strong>No check, no quote.</strong> Bitdrum gives no quote on this route until the sender has passed Self’s check, and checks again just before the payout starts.</li>
+      <li><strong>Cap.</strong> A wallet can send at most 1,000 USDT through this route in any 24 hours, fees included. No approval can raise this cap. Bitdrum checks it when it quotes a payout and again just before the payout starts. Each payout also counts toward the wallet’s spending limits, and a sender who needs to send more must use the verified route.</li>
     </ol>
   </div></div>
   <div class="cl"><span class="n">7.6</span><div><span class="lead">Both routes.</span>
@@ -473,7 +475,7 @@
 <section>
   <h2><span class="num">8</span>Sanctions</h2>
   <div class="cl"><span class="n">8.1</span><div>Bitdrum must not be used by, or to pay, any person or organisation named on the Nigeria Sanctions List, the United Nations Security Council Consolidated List, or the Specially Designated Nationals and Blocked Persons List of the US Office of Foreign Assets Control (OFAC).</div></div>
-  <div class="cl"><span class="n">8.2</span><div>Bitdrum does not hold its users’ names, so it does not check names against these lists itself. On the verified route, Busha verifies the sender’s identity before any payout.</div></div>
+  <div class="cl"><span class="n">8.2</span><div>Bitdrum does not hold most users’ names, so it does not check names against these lists itself. On the verified route, Busha verifies the sender’s identity before any payout. On the Paycrest route, Self checks the sender against the OFAC list before their first payout. Bitdrum does not yet check the names it receives from Self against the Nigeria Sanctions List or the United Nations list.</div></div>
   <div class="cl"><span class="n">8.3</span><div>When Cracked Studios learns that a wallet, an address or a person using Bitdrum is on one of these lists, whether from a partner, an authority, a stablecoin issuer freezing an address or the published lists, the Compliance Officer stops Bitdrum serving that wallet, records why, tells the partner involved and makes any report the law requires.</div></div>
 </section>
 
@@ -483,7 +485,7 @@
     <ul>
       <li>the owner’s approval of each payment;</li>
       <li>the spending limits, at the quote and again before sending; and</li>
-      <li>the no-ID cap on the Paycrest route.</li>
+      <li>on the Paycrest route, Self’s ID check and the cap, at the quote and again before the payout starts.</li>
     </ul>
   </div></div>
   <div class="cl"><span class="n">9.2</span><div><span class="lead">Reviews.</span> The Compliance Officer reviews:
@@ -498,11 +500,12 @@
       <li>a request from the NFIU, the police, the Economic and Financial Crimes Commission (EFCC), a court or another authority;</li>
       <li>a report that a payment came from fraud, a scam, stolen funds or a hacked account;</li>
       <li>information that a wallet, an address or a person using Bitdrum is on a sanctions list or linked to crime;</li>
-      <li>a user who asks how to get around a check, a limit or the no-ID cap, or who seems to be acting for someone who is directing them; and</li>
-      <li>a rise in payouts, especially on the no-ID route, with no clear explanation.</li>
+      <li>Self reports a possible match on the OFAC list, or a document that has verified one wallet is used to try to verify another;</li>
+      <li>a user who asks how to get around a check, a limit or the Paycrest cap, or who seems to be acting for someone who is directing them; and</li>
+      <li>a rise in payouts, especially on the Paycrest route, with no clear explanation.</li>
     </ul>
   </div></div>
-  <div class="cl"><span class="n">9.4</span><div>In a review, the Compliance Officer looks at the wallet’s payment and payout records and its activity log, and at what the partner involved can share. Bitdrum keeps no identity documents or bank details, so on the verified route the Compliance Officer asks Busha, through Textile, about the sender.</div></div>
+  <div class="cl"><span class="n">9.4</span><div>In a review, the Compliance Officer looks at the wallet’s payment and payout records and its activity log, and at what the partner involved can share. Bitdrum keeps no identity documents or bank details. On the verified route the Compliance Officer asks Busha, through Textile, about the sender. On the Paycrest route they use what the sender’s Self check confirmed.</div></div>
 </section>
 
 <section>
@@ -533,13 +536,14 @@
     <tbody>
       <tr><td>Busha Digital Limited (Nigeria)</td><td>Verifies the sender’s identity and pays the bank on the verified route</td><td>The sender’s details and the recipient’s bank details. The sender gives the ID and selfie on Busha’s own page.</td></tr>
       <tr><td>Textile</td><td>Provides swaps and books payouts with Busha</td><td>The wallet address, the amounts, the sender’s details and the recipient’s bank details</td></tr>
-      <tr><td>Paycrest</td><td>Passes no-ID payouts to a payout provider that pays the bank</td><td>The amount, the wallet address and the recipient’s bank details</td></tr>
+      <tr><td>Paycrest</td><td>Passes payouts on the Paycrest route to a payout provider that pays the bank</td><td>The amount, the wallet address and the recipient’s bank details</td></tr>
+      <tr><td>Self (self.xyz)</td><td>Checks the sender’s passport or ID card on the Paycrest route</td><td>Only a reference for the check. The sender scans their document in the Self app.</td></tr>
       <tr><td>Layerswap</td><td>Moves a wallet’s own USDT between Celo and BNB Smart Chain, holding it for the seconds the move takes</td><td>The wallet address and the amount</td></tr>
       <tr><td>Breez and its partners</td><td>Move Bitcoin and cross-chain payments</td><td>Amounts, destinations and wallet identifiers</td></tr>
     </tbody>
   </table>
   </div>
-  <div class="cl"><span class="n">11.2</span><div>On the verified route, Cracked Studios relies on Busha’s ID check and does not repeat it.</div></div>
+  <div class="cl"><span class="n">11.2</span><div>On the verified route, Cracked Studios relies on Busha’s ID check and does not repeat it. On the Paycrest route, it relies on Self’s proof that the sender’s document is genuine, and keeps the result itself (Table 3).</div></div>
   <div class="cl"><span class="n">11.3</span><div>Before Bitdrum adds a payout route or a partner, the Compliance Officer checks what the partner verifies against this policy, and the policy is updated before the route opens to users.</div></div>
   <div class="cl"><span class="n">11.4</span><div>Cracked Studios follows each partner’s terms, and answers its questions about a payout with the records Bitdrum holds, within what the Privacy Policy allows.</div></div>
 </section>
@@ -556,7 +560,8 @@
       <tr><td>Wallet records: passkey ID and public key, approval-key fingerprints, tokens and dates</td><td>Until the user asks for their account to be deleted</td></tr>
       <tr><td>Payment, swap and payout records: amounts, fees, rates, status, destinations, references, transaction hashes and how each was approved</td><td>Until the user asks for their account to be deleted. Quotes that were never used are deleted after 7 days.</td></tr>
       <tr><td>Activity log, with approval codes, page links and bank details removed</td><td>The newest 20,000 entries for each wallet</td></tr>
-      <tr><td>Sender’s details, ID documents and selfies</td><td>Not kept by Bitdrum. Textile keeps the name, email and phone. The date of birth, address, ID and selfie go to Busha, under its own privacy policy.</td></tr>
+      <tr><td>Verified route: the sender’s details, ID documents and selfies</td><td>Not kept by Bitdrum. Textile keeps the name, email and phone. The date of birth, address, ID and selfie go to Busha, under its own privacy policy.</td></tr>
+      <tr><td>Paycrest route: the result of the sender’s Self check, their name, date of birth and nationality, Self’s code for the document, and the date</td><td>Five years from the wallet’s last payout on this route, as the Money Laundering (Prevention and Prohibition) Act 2022 requires, even if the user asks for their account to be deleted</td></tr>
       <tr><td>Recipients’ bank details</td><td>Never saved. Held in memory for that payout only.</td></tr>
       <tr><td>Compliance records: warning signs, reviews, decisions and reports</td><td>Five years from the decision</td></tr>
     </tbody>
@@ -576,7 +581,7 @@
 <section>
   <h2><span class="num">14</span>Review</h2>
   <div class="keep">
-  <div class="cl"><span class="n">14.1</span><div>The Compliance Officer reviews this policy at least once a year, and whenever Bitdrum adds or changes a payout route, a partner, a limit or the no-ID cap, or the law changes. Management approves each new version.</div></div>
+  <div class="cl"><span class="n">14.1</span><div>The Compliance Officer reviews this policy at least once a year, and whenever Bitdrum adds or changes a payout route, a partner, a limit or the Paycrest cap, or the law changes. Management approves each new version.</div></div>
   <p class="caption">Table 4 · Version history</p>
   <table>
     <colgroup><col style="width:16%"><col style="width:30%"><col style="width:54%"></colgroup>
@@ -584,6 +589,7 @@
     <tbody>
       <tr><td>1.0</td><td>26 November 2026</td><td>First version</td></tr>
       <tr><td>1.1</td><td>26 November 2026</td><td>Adds moving a wallet’s own USDT between Celo and BNB Smart Chain through Layerswap, so USDT on Celo can reach the verified route (sections 3, 6, 7 and 11). Says that spending limits apply to payments, not to swaps or moves.</td></tr>
+      <tr><td>1.2</td><td>27 November 2026</td><td>The Paycrest route needs an ID check with Self before a sender’s first payout, instead of asking for no ID. Bitdrum keeps the result for five years, and the route gives no quotes until the check is live (sections 3, 5, 6, 7, 8, 9, 11, 12 and 14).</td></tr>
     </tbody>
   </table>
   </div>

@@ -167,6 +167,8 @@ interface SetupOptions extends ApiOptions {
   /** Stand-ins for the Busha route, for comparing the two. */
   busha?: Record<string, unknown>;
   swaps?: Record<string, unknown>;
+  /** Self's ID check: passed (the default), a check of the test's own, or not available at all. */
+  selfCheck?: "passed" | "unavailable" | (() => Promise<boolean>);
 }
 
 async function setup(o: SetupOptions = {}) {
@@ -192,6 +194,7 @@ async function setup(o: SetupOptions = {}) {
   const svc = new PaymentService({
     store, wallet: async () => wallet, approvalMode: "passkey", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [], autoApprove: true,
     passkey: { approve: async (p: Prompt) => { prompts.push(p); if (o.decline) throw new UserError("The human declined."); } },
+    ...(o.selfCheck === "unavailable" ? {} : { paycrestIdentity: typeof o.selfCheck === "function" ? o.selfCheck : async () => true }),
   });
   return { chain, c, evm, api, payouts, wallet, store, prompts, svc, dir, id };
 }
@@ -208,6 +211,42 @@ const everything = (s: S) => {
   const tables = s.store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
   return tables.map((t) => JSON.stringify(s.store.db.prepare(`SELECT * FROM "${t.name}"`).all())).join("\n");
 };
+
+describe("Self's ID check, which every Paycrest payout needs", () => {
+  it("gives no quote, and asks Paycrest nothing, while Bitdrum can't run the check", async () => {
+    const s = await setup({ selfCheck: "unavailable" });
+    await expect(s.svc.quoteUsdtNairaPayout(req(s))).rejects.toThrow(/ID check with Self.*can't run that check yet/);
+    expect(s.api.lookups()).toHaveLength(0);
+    expect(everything(s)).not.toContain("po_");
+  });
+
+  it("gives no quote to a wallet whose owner hasn't passed it", async () => {
+    const s = await setup({ selfCheck: async () => false });
+    await expect(s.svc.quoteUsdtNairaPayout(req(s))).rejects.toThrow(/hasn't passed it/);
+    expect(s.api.lookups()).toHaveLength(0);
+  });
+
+  it("still prices Paycrest in the comparison, books nothing, and says what it needs", async () => {
+    const s = await setup({ selfCheck: "unavailable" });
+    const out = (await s.svc.compareNairaRoutes({ amount: 10, chain: s.id, bank: "GTBank", accountNumber: ACCOUNT })) as unknown as { options: View[] };
+    expect(out.options[1]).toMatchObject({ route: "Paycrest", id_check: "required once, with Self", available: true, ready: false, needs: expect.stringMatching(/can't run that check yet/) });
+    expect(out.options[1]!.bank_gets_about).toMatch(/^₦/);
+    expect(out.options[1]!.payout_id).toBeUndefined();
+    expect(s.api.lookups()).toHaveLength(0);
+    expect(everything(s)).not.toContain("po_");
+  });
+
+  it("checks again when the approved payout starts, and sends nothing without it", async () => {
+    let passed = true;
+    const s = await setup({ selfCheck: async () => passed });
+    const q = (await s.svc.quoteUsdtNairaPayout(req(s))) as View;
+    passed = false;
+    const out = (await s.svc.nairaPayout(q.payout_id)) as unknown as View;
+    expect(out).toMatchObject({ status: "failed", error: expect.stringMatching(/hasn't passed it yet\. Nothing was sent\./) });
+    expect(s.api.created()).toHaveLength(0);
+    expect(s.chain.sent).toHaveLength(0);
+  });
+});
 
 describe("quoting USDT to a bank", () => {
   it("prices the payout, shows every fee and creates nothing", async () => {
@@ -662,7 +701,7 @@ describe("comparing the two routes", () => {
     expect(out.options[0]).toMatchObject({ id_check: "done", available: true, ready: true, steps: "One approval. Bitdrum then swaps the USDT to cNGN and pays the bank by itself.", provider_fee: "₦107.50 transfer fee and 0.05% on the rate", bank: "Guaranty Trust Bank" });
     expect(out.options[0]!.payout_id).toMatch(/^po_/);
     expect(out.options[0]!.how).toBeUndefined();
-    expect(out.options[1]).toMatchObject({ id_check: "not required", available: true, ready: true, steps: "One approval.", provider_fee: "0.04 USDT", bitdrum_fee: "₦35.67", you_convert: "9.93 USDT", bank: "Guaranty Trust Bank" });
+    expect(out.options[1]).toMatchObject({ id_check: "done", available: true, ready: true, steps: "One approval.", provider_fee: "0.04 USDT", bitdrum_fee: "₦35.67", you_convert: "9.93 USDT", bank: "Guaranty Trust Bank" });
     for (const o of out.options) {
       expect(o.bank_gets_about).toMatch(/^₦/);
       expect(o.naira_per_usdt_after_all_fees).toMatch(/^₦/);

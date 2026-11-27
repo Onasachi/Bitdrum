@@ -660,7 +660,7 @@ export class Store {
   }
 
   /** USDT sent through Paycrest since `since`, in millionths, fees included. A failed, expired or refunded payout doesn't count. */
-  noIdSentSince(since: number, excludeId = ""): bigint {
+  paycrestSentSince(since: number, excludeId = ""): bigint {
     const rows = this.db
       .prepare(
         `SELECT total_units, send_units, asset_decimals FROM naira_payouts
@@ -671,12 +671,12 @@ export class Store {
   }
 
   /** Starts an approved Paycrest payout if it fits the cap. One write transaction, so two approvals can't both take the last of it. */
-  startNoIdPayout(id: string, cap: bigint, since: number): "started" | "over_cap" | "not_waiting" {
+  startPaycrestPayout(id: string, cap: bigint, since: number): "started" | "over_cap" | "not_waiting" {
     return this.db
       .transaction((): "started" | "over_cap" | "not_waiting" => {
         const r = this.getNairaPayout(id);
         if (r?.status !== "awaiting_approval") return "not_waiting";
-        if (this.noIdSentSince(since, id) + microUsdt(BigInt(r.total_units ?? r.send_units), r.asset_decimals) > cap) return "over_cap";
+        if (this.paycrestSentSince(since, id) + microUsdt(BigInt(r.total_units ?? r.send_units), r.asset_decimals) > cap) return "over_cap";
         return this.transitionNairaPayout(id, "awaiting_approval", "booking") ? "started" : "not_waiting";
       })
       .immediate();
