@@ -135,7 +135,8 @@ describe("swaps", () => {
   it("approves exactly the swap's amount to the pinned reactor, never more", () => {
     const approve = (spender: string, amount: bigint): EvmSignRequest => ({ opId: "approve", tx: tx(BSC_USDT, ERC20.encodeFunctionData("approve", [spender, amount])) });
     ledger(swapPlan()).checkEvmTx(approve(venue.reactor, usdt(2)));
-    expect(() => ledger(swapPlan()).checkEvmTx(approve(venue.reactor, 2n ** 256n - 1n))).toThrow(/different amount/);
+    ledger(swapPlan()).checkEvmTx(approve(venue.reactor, usdt(1)));
+    expect(() => ledger(swapPlan()).checkEvmTx(approve(venue.reactor, 2n ** 256n - 1n))).toThrow(/more than the swap you approved/);
     expect(() => ledger(swapPlan()).checkEvmTx(approve(OTHER, usdt(2)))).toThrow(/spender you didn't approve/);
   });
 
@@ -149,7 +150,8 @@ describe("swaps", () => {
     const data = REACTOR.encodeFunctionData("executeBatch", [[[order, "0x" + "11".repeat(65)]]]);
     const swap = (over: Partial<EvmSignRequest> = {}): EvmSignRequest => ({ opId: "swap", tx: tx(venue.reactor, data, { gasLimit: 600_000n }), firm: { buyAmount: "2875938937", takerPays: usdt(2).toString() }, feeBps: 2, ...over });
     ledger(swapPlan()).checkEvmTx(swap());
-    expect(() => ledger(swapPlan()).checkEvmTx(swap({ firm: undefined }))).toThrow(/which quote/);
+    // Without the server's quote figures, the page reads the batch itself.
+    ledger(swapPlan()).checkEvmTx(swap({ firm: undefined, feeBps: undefined }));
     const greedy = plan({ ...swapPlan(), swaps: [{ ...swapPlan().swaps[0]!, minBuy: "3000000000" }] });
     expect(() => ledger(greedy).checkEvmTx(swap())).toThrow(/less than the minimum/);
   });

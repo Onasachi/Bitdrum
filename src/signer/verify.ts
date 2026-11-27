@@ -7,11 +7,11 @@
  * it runs in the page and in Node tests alike, and swaps go through the same
  * checks the server already runs (swap-check.ts, uniswap-core.ts).
  */
-import { Interface, dataLength, getAddress, toBigInt } from "ethers";
+import { AbiCoder, Interface, dataLength, getAddress, toBigInt } from "ethers";
 import { CIP64_TYPE } from "../wallet/celo-tx.js";
 import { EVM_CHAINS } from "../wallet/evm-chains.js";
 import { LAYERSWAP_DEPOSIT_ADDRESSES, TRON_GASFREE_PINS } from "../wallet/pins.js";
-import { checkSwapTx } from "../wallet/swap-check.js";
+import { ORDER, REACTOR, checkSwapTx, type DecodedOrder } from "../wallet/swap-check.js";
 import { SWAP_VENUES, type SwapVenue } from "../wallet/swap-pairs.js";
 import { UNISWAP, checkSwapCall, type UniswapDeployment } from "../wallet/uniswap-core.js";
 import type { SignPlan, Spend, SwapAllowance } from "./plan.js";
@@ -42,6 +42,25 @@ const PROOF_TYPES = [
   { name: "nonce", type: "bytes32" },
   { name: "issuedAt", type: "uint256" },
 ];
+
+/** What a Textile batch pays out of the wallet and brings into it, before any check of who and which token. */
+function batchTotals(data: string): { paid: bigint; received: bigint } | undefined {
+  try {
+    const call = REACTOR.parseTransaction({ data });
+    if (!call || call.name !== "executeBatch") return undefined;
+    const coder = AbiCoder.defaultAbiCoder();
+    let paid = 0n;
+    let received = 0n;
+    for (const o of call.args[0] as Array<{ order: string }>) {
+      const [d] = coder.decode([ORDER], o.order) as unknown as [DecodedOrder];
+      received += d.input.amount;
+      for (const out of d.outputs) paid += out.amount;
+    }
+    return { paid, received };
+  } catch {
+    return undefined;
+  }
+}
 
 const same = (a: string, b: string): boolean => {
   try {
@@ -233,8 +252,9 @@ export class PlanLedger {
       const i = this.plan.swaps.findIndex((s) => s.chainId === r.tx.chainId && same(s.sell, token) && same(spender, this.spenderOf(s)));
       if (i < 0) throw new Refused("it approves a spender you didn't approve");
       const s = this.plan.swaps[i]!;
-      // Textile's reactor gets exactly the swap's amount; nothing larger, so no approval outlives the swap.
-      if (amount > BigInt(s.maxSell) || (s.venue === "textile" && amount !== BigInt(s.maxSell))) throw new Refused("it approves a different amount than the swap you approved");
+      // Never more than the swap you approved, so no approval outlives it. (A swap that sells what a move
+      // delivered approves a little less.)
+      if (amount > BigInt(s.maxSell)) throw new Refused("it approves more than the swap you approved");
       const key = `approve:${i}`;
       this.reserveCheck(key, r.opId, amount, BigInt(s.maxSell), " in approvals");
       return () => this.reserve(key, r.opId, amount, BigInt(s.maxSell), " in approvals");
@@ -295,11 +315,26 @@ export class PlanLedger {
 
   private checkTextileSwap(r: EvmSignRequest, venue: SwapVenue): () => void {
     const { index, swap: s } = this.swapOn(r.tx.chainId, "textile");
-    if (!r.firm || r.feeBps === undefined) throw new Refused("it doesn't say which quote it fills");
+    // The page reads what the batch pays and gets itself, so it needn't trust the server's quote figures.
+    const totals = batchTotals(r.tx.data);
+    if (!totals) throw new Refused("its transaction isn't a plain swap");
+    // The reactor's fee rate, when the server reads it (at most 5 bps, which checkSwapTx enforces). Without it the
+    // page counts none: the approval it signed, never above the swap you approved, is the on-chain cap on what the
+    // reactor can take, fee included.
+    const feeBps = BigInt(r.feeBps ?? 0);
+    const spent = totals.paid + (totals.paid * feeBps) / 10_000n;
+    const maxSell = BigInt(s.maxSell);
+    // The approved floor, pro rata: a swap of what a move delivered sells a little less and may buy that much less.
+    const minBuy = (BigInt(s.minBuy) * spent + maxSell - 1n) / maxSell;
     try {
       checkSwapTx(
-        { chainId: r.tx.chainId, reactor: venue.reactor, validator: venue.validator, sell: s.sell, buy: s.buy, taker: this.own.evm, maxSell: BigInt(s.maxSell), minBuy: BigInt(s.minBuy), feeBps: BigInt(r.feeBps), now: Math.floor(this.now() / 1000) },
-        { reactor: venue.reactor, buyAmount: BigInt(r.firm.buyAmount), takerPays: BigInt(r.firm.takerPays), swap: { to: r.tx.to, chainId: r.tx.chainId, value: "0", data: r.tx.data } } as never,
+        { chainId: r.tx.chainId, reactor: venue.reactor, validator: venue.validator, sell: s.sell, buy: s.buy, taker: this.own.evm, maxSell, minBuy, feeBps, now: Math.floor(this.now() / 1000) },
+        {
+          reactor: venue.reactor,
+          buyAmount: r.firm ? BigInt(r.firm.buyAmount) : totals.received,
+          takerPays: r.firm ? BigInt(r.firm.takerPays) : spent,
+          swap: { to: r.tx.to, chainId: r.tx.chainId, value: "0", data: r.tx.data },
+        } as never,
       );
     } catch (err) {
       throw new Refused((err as Error).message.replace(/^Textile's quote failed Bitdrum's check \((.*)\)\. Nothing was swapped\.$/, "$1"));

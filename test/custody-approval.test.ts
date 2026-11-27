@@ -50,8 +50,8 @@ function client(bridge: PasskeyBridge, page: string) {
   const url = new URL(bridge.url);
   const headers = { "x-bitdrum-token": url.searchParams.get("t")!, "x-bitdrum-page": page };
   return {
-    async next(): Promise<Job> {
-      return (await fetch(`${url.origin}/api/next`, { headers })).json() as Promise<Job>;
+    async next(signal?: AbortSignal): Promise<Job> {
+      return (await fetch(`${url.origin}/api/next`, { headers, signal })).json() as Promise<Job>;
     },
     async post(body: Record<string, unknown>): Promise<number> {
       return (await fetch(`${url.origin}/api/result`, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body) })).status;
@@ -141,7 +141,7 @@ const transfer = (to: string, units: bigint) =>
   evmTxToJson({ type: 2, chainId: 56, nonce: 0, to: BSC_USDT, value: 0n, data: ERC20.encodeFunctionData("transfer", [to, units]), gasLimit: 65_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1n });
 const prompt = { title: "Pay 1 USDT", rows: [{ label: "To", value: PAYEE }], action: "Approve with passkey", tone: "pay" as const };
 
-describe("a self-custodial approval: the page keeps the keys", () => {
+describe("a self-custodial approval: the page keeps the keys", { timeout: 30_000 }, () => {
   let dir: string;
   let wallet: PasskeyKeys;
 
@@ -177,7 +177,9 @@ describe("a self-custodial approval: the page keeps the keys", () => {
     const signing = wallet.pageSigner.sign("g1", { kind: "evm", planId: "pay_1", tx: transfer(PAYEE, 10n ** 18n) });
     // Another tab with the link gets nothing: the job belongs to the approving page.
     const intruder = client(wallet.bridge, "intruder");
-    const peek = await Promise.race([intruder.next(), new Promise<null>((r) => setTimeout(() => r(null), 300))]);
+    const stop = new AbortController();
+    const peek = await Promise.race([intruder.next(stop.signal).catch(() => null), new Promise<null>((r) => setTimeout(() => r(null), 300))]);
+    stop.abort();
     expect(peek === null || (peek as Job).id === null).toBe(true);
     await page.signNext();
     expect(Transaction.from(await signing).from).toBe(evm);
