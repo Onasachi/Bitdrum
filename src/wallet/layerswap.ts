@@ -4,6 +4,7 @@ import type { EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson } from "./market.js";
 import type { BridgeApi, BridgePlan, BridgePreview, BridgeProgress, BridgeQuoteInput, BridgeQuoteResult, FeeChoice } from "./types.js";
+import { LAYERSWAP_DEPOSIT_ADDRESSES } from "./pins.js";
 
 /**
  * Moves this wallet's own USDT between Celo and BNB Smart Chain through
@@ -31,7 +32,7 @@ const NETWORKS: Readonly<Record<string, string>> = { celo: "CELO_MAINNET", bsc: 
  * live answers gave it on 2026-11-26: a plain wallet with tens of thousands of
  * token transfers. A deposit anywhere else is refused until someone checks it.
  */
-const DEPOSIT_ADDRESSES: ReadonlySet<string> = new Set([getAddress("0x2fc617e933a52713247ce25730f6695920b3befe")]);
+const DEPOSIT_ADDRESSES = LAYERSWAP_DEPOSIT_ADDRESSES;
 /** A real Celo USDT transfer with gas paid in USDT set a 191k gas limit in November 2026. Layerswap's 32-byte tag adds little. */
 const TRANSFER_GAS = 250_000n;
 /** What the Busha route spends on BNB Smart Chain after a move there: a swap with its approval (720k), then the payout and its fee (120k each). */

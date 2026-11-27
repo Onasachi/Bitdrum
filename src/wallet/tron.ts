@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Network } from "../config.js";
 import { UserError, errorMessage } from "../errors.js";
+import { TRON_GASFREE_PINS } from "./pins.js";
 
 /**
  * A Tron USDT balance on Tether's WDK (`@tetherto/wdk-wallet-tron-gasfree`):
@@ -40,19 +41,19 @@ interface TronNet {
 /** Bitdrum's regtest maps to Tron's Nile testnet. Addresses from GasFree's and WDK's docs. */
 export const TRON_NETWORKS: Record<Network, TronNet> = {
   mainnet: {
-    chainId: 728126428,
+    chainId: TRON_GASFREE_PINS.mainnet.chainId,
     rpc: "https://api.trongrid.io",
     gasFree: "https://open.gasfree.io/tron",
     prefix: "/tron",
-    verifyingContract: "TFFAMQLZybALaLb4uxHA9RBE7pxhUAjF3U",
-    usdt: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+    verifyingContract: TRON_GASFREE_PINS.mainnet.verifyingContract,
+    usdt: TRON_GASFREE_PINS.mainnet.usdt,
   },
   regtest: {
-    chainId: 3448148188,
+    chainId: TRON_GASFREE_PINS.regtest.chainId,
     rpc: "https://nile.trongrid.io",
     gasFree: "https://open-test.gasfree.io/nile",
     prefix: "/nile",
-    verifyingContract: "THQGuFzL87ZqhxkgqYEryRAd7gqFqL5rdc",
+    verifyingContract: TRON_GASFREE_PINS.regtest.verifyingContract,
   },
 };
 
