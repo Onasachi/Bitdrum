@@ -93,6 +93,12 @@
     throw err;
   }
 
+  // Self-custodial wallets: the keys live only in this page, in the signer (/signer.js), loaded when first needed.
+  let signerLoad;
+  const signer = () => (signerLoad ??= import("/signer.js").then((m) => ({ module: m, session: new m.PageSession() })));
+  // Leaving the page forgets the keys and every approval it held.
+  window.addEventListener("pagehide", () => { if (signerLoad) signerLoad.then(({ session }) => session.close()).catch(() => {}); });
+
   const toBase64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
   // Uint8Array <-> JSON, matching the Node side.
@@ -249,7 +255,16 @@
     if (job.method === "isSupported") return provider.isSupported();
     if (job.method === "deriveSeeds") return provider.deriveSeeds(args[0], args[1] ?? {});
     if (job.method === "createPasskey") return createPasskey(args[0] ?? [], args[1] ?? []);
-    if (job.method === "approve") return approve(args[0], args[1] ?? [], args[2], args[3]);
+    if (job.method === "approve") {
+      const custody = args[4] && args[4].custody;
+      if (!custody) return approve(args[0], args[1] ?? [], args[2], args[3]);
+      if (!args[3]) throw new Error("A self-custodial approval needs the wallet's label");
+      const answer = await approve(args[0], args[1] ?? [], args[2], args[3]);
+      const { session } = await signer();
+      const proofs = await session.open(answer.walletPrf, custody);
+      delete answer.walletPrf;
+      return { ...answer, custody: proofs };
+    }
     if (job.method === "createNative") return createNative(args[0] ?? []);
     throw new Error(`unknown method ${job.method}`);
   }
@@ -558,6 +573,20 @@
       window.location.assign(job.args[0]);
       return new Promise(() => {}); // stop polling; the page is navigating away
     }
+    if (job.method === "sign") {
+      holdScreen = true;
+      render({ title: "Signing what you approved", status: "Keep this page open until your agent says it's done.", tone: "ok" });
+      try {
+        const { session } = await signer();
+        const signature = await session.sign(dec(job.args)[0]);
+        await post(job, { ok: true, value: signature });
+        render({ title: "Signed", status: "Bitdrum is sending it. Keep this page open until your agent says it's done.", tone: "ok" });
+      } catch (e) {
+        await post(job, { ok: false, error: { name: (e && e.name) || "Refused", message: (e && e.message) || String(e) } });
+        render({ title: "Not signed", status: (e && e.message) || String(e), tone: "err" });
+      }
+      return;
+    }
     if (job.method === "show") {
       holdScreen = true;
       render({ title: job.prompt.title, detail: job.prompt.detail, copy: job.prompt.copy, tone: "ok" });
@@ -603,7 +632,18 @@
         render({ title: "Declined", status: "Nothing was approved.", tone: "err" });
         resolve();
       };
-      render({ title: job.prompt.title, detail: job.prompt.detail, rows: job.prompt.rows, field, button, secondary });
+      const plan = job.method === "approve" && job.args && job.args[4] && job.args[4].custody && job.args[4].custody.plan;
+      if (plan) {
+        // Nothing can be approved until this page has shown, from the plan itself, what it will sign.
+        button.disabled = true;
+        render({ title: job.prompt.title, detail: job.prompt.detail, rows: job.prompt.rows, field, button, secondary, status: "Loading what your browser will sign…" });
+        signer().then(({ module }) => {
+          button.disabled = false;
+          render({ title: job.prompt.title, detail: [...(job.prompt.detail ?? []), "Your keys stay in this browser. It will sign only this:"], rows: [...(job.prompt.rows ?? []), ...module.describePlan(plan)], field, button, secondary });
+        }, (err) => render({ title: "Couldn't load the signer", status: String(err), tone: "err" }));
+      } else {
+        render({ title: job.prompt.title, detail: job.prompt.detail, rows: job.prompt.rows, field, button, secondary });
+      }
       document.title = `• ${job.prompt.title}`;
       window.focus();
       if (field) field.focus();

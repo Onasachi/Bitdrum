@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { UserError } from "../errors.js";
 import { sendNotice, serveAsset } from "../web/static.js";
 import { RecoveryPage, type RecoverySource } from "./recovery.js";
+import { serveSignerBundle } from "../signer/serve.js";
 
 /**
  * Runs WebAuthn ceremonies for a Node process.
@@ -383,6 +384,11 @@ export class PasskeyBridge {
 
     if (url.pathname.startsWith("/sdk/")) {
       serveSdkFile(url.pathname.slice("/sdk/".length), res);
+      return true;
+    }
+    // The page's own signer (self-custodial wallets): public code, before the token check like the SDK.
+    if (url.pathname === "/signer.js") {
+      await serveSignerBundle(res);
       return true;
     }
     // Brand stylesheet, fonts and mark: before the token check, since subresource requests carry none.

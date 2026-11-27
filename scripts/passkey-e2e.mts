@@ -155,6 +155,41 @@ try {
   await wallet.approve({ title: "Approve payment", rows: [{ label: "Amount", value: "5,000 sats" }], action: "Approve with passkey", tone: "pay" });
   check(true, "an approval from the page verified: same PRF approval key as enrolled, signature checked against the recorded key");
 
+  // Self-custody: one passkey tap approves and lets the page derive the keys; the server learns only
+  // proven addresses, and the page signs what the approval allows and nothing else.
+  {
+    const { deriveWalletKeys } = await import("../src/signer/keys.js");
+    const { evmTxToJson } = await import("../src/signer/sign.js");
+    const { Interface, Transaction, getAddress } = await import("ethers");
+    const words = (seed as { mnemonic: string }).mnemonic;
+    const expected = deriveWalletKeys(words);
+    const usdt = getAddress("0x55d398326f99059fF775485246999027B3197955");
+    const payee = getAddress("0x1111111111111111111111111111111111111111");
+    const erc20 = new Interface(["function transfer(address,uint256)"]);
+    const tx = (to: string, units: bigint) =>
+      evmTxToJson({ type: 2, chainId: 56, nonce: 0, to: usdt, value: 0n, data: erc20.encodeFunctionData("transfer", [to, units]), gasLimit: 65_000n, maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 1n });
+    const plan = {
+      id: "e2e_pay",
+      expiresAt: Date.now() + 600_000,
+      spends: [{ chainId: 56, token: usdt, to: { address: payee }, maxUnits: (10n ** 18n).toString() }],
+      swaps: [],
+      gas: [{ chainId: 56, asset: "native" as const, maxUnits: (10n ** 15n).toString() }],
+      tron: [],
+      proofs: false,
+    };
+    const group = crypto.randomUUID();
+    presses.length = 0;
+    const addresses = await wallet.approveCustody({ title: "Pay 1 USDT", rows: [{ label: "To", value: payee }], action: "Approve with passkey", tone: "pay" }, group, plan);
+    check(addresses.evm === expected.evm.address && addresses.tron === expected.tron.address, `a self-custodial approval proved the wallet's own addresses, without its key (${presses.join(" → ")})`);
+    const raw = await wallet.pageSigner.sign(group, { kind: "evm", planId: plan.id, tx: tx(payee, 10n ** 18n) });
+    check(Transaction.from(raw).from === expected.evm.address, "the page signed the approved payment with keys only it holds");
+    const refused = await wallet.pageSigner
+      .sign(group, { kind: "evm", planId: plan.id, tx: tx(getAddress("0x2222222222222222222222222222222222222222"), 1n) })
+      .then(() => false, (e: Error) => /someone you didn't approve/.test(e.message));
+    check(refused, "the page refused a payment outside what was approved");
+    wallet.bridge.release(group);
+  }
+
   // An older wallet: prove the committed seed before enrolling its missing key.
   fs.writeFileSync(path.join(dir, "passkey.json"), JSON.stringify({ ...meta(), publicKeys: undefined, publicKeyAlg: undefined }));
   await restartWallet();

@@ -170,7 +170,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
 
   const usePasskey = needsKeys(config) && config.keyMode === "passkey";
   const passkeys = usePasskey
-    ? new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, derivation: passkeyDerivation(config), origin: opts.origin, openBrowser: opts.openBrowser ?? !remote, log })
+    ? new PasskeyKeys({ dataDir: config.dataDir, apiKey: config.breezApiKey, derivation: passkeyDerivation(config), network: config.network, origin: opts.origin, openBrowser: opts.openBrowser ?? !remote, log })
     : undefined;
   if (passkeys && !remote) {
     if (!passkeys.registered) throw new Error(`No passkey wallet in ${config.dataDir}. Run \`bitdrum-mcp setup\` first.`);

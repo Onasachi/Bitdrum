@@ -223,7 +223,7 @@ class BridgePrfProvider implements PrfProvider {
    * and proofs (`checkCustodyAnswer`). An answer carrying the wallet's PRF is
    * refused outright: a self-custodial wallet's server must never receive it.
    */
-  async assertCustody(challenge: Uint8Array, allow: Uint8Array[], walletSalt: string, custody: CustodyRequest & { plan?: SignPlan }): Promise<Assertion & { custody: unknown }> {
+  async assertCustody(challenge: Uint8Array, allow: Uint8Array[], walletSalt: string, custody: CustodyRequest & { plan?: SignPlan; network?: "mainnet" | "regtest" }): Promise<Assertion & { custody: unknown }> {
     const args = [encode(challenge), encode(allow), APPROVAL_SALT, walletSalt, { custody }];
     const res = decode(await this.bridge.call("approve", args, this.prompt, { group: this.group })) as Partial<Assertion> & { walletPrf?: unknown; custody?: unknown };
     const bytes = (v: unknown) => v instanceof Uint8Array && v.length > 0;
@@ -264,6 +264,8 @@ export interface PasskeyKeysOptions {
   bridge?: PasskeyBridge;
   /** For new wallets (default `breez`). An existing wallet always unlocks the way it was created. */
   derivation?: PasskeyDerivation;
+  /** Which network's pins the page checks a self-custodial approval against (default mainnet). */
+  network?: "mainnet" | "regtest";
 }
 
 /**
@@ -606,7 +608,7 @@ export class PasskeyKeys {
     const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
     let answer: Assertion & { custody: unknown };
     try {
-      answer = await this.provider.withPrompt(prompt, () => this.provider.assertCustody(challenge, [credentialBytes(meta)], salt, { nonce, bytes: bytes as 16 | 32, ...(plan ? { plan } : {}) }), group);
+      answer = await this.provider.withPrompt(prompt, () => this.provider.assertCustody(challenge, [credentialBytes(meta)], salt, { nonce, bytes: bytes as 16 | 32, network: this.opts.network ?? "mainnet", ...(plan ? { plan } : {}) }), group);
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
       if (name === "PasskeyUserCancelledError") throw new UserError("The human declined the payment in the passkey prompt.");

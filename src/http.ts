@@ -17,6 +17,7 @@ import { log } from "./runtime.js";
 import { createServer } from "./server.js";
 import { pageHeaders, sendNotice, serveAsset } from "./web/static.js";
 import { swapsPage } from "./web/swaps-page.js";
+import { serveSignerBundle } from "./signer/serve.js";
 
 const LANDING_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "landing.html");
 const PRIVACY_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "web", "privacy.html");
@@ -308,6 +309,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       return handleMcp(userId, req, res, () => userFor(connectorToken) === userId, () => { res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found"); });
     }
     if (p.startsWith("/sdk/")) return serveSdkFile(p.slice("/sdk/".length), res);
+    if (p === "/signer.js") return serveSignerBundle(res);
     // Brand stylesheet, fonts and mark: no session token, since subresource requests carry none.
     if (p.startsWith("/assets/")) return serveAsset(p.slice("/assets/".length), res);
     if (await recovery.handle(req, res)) return;
