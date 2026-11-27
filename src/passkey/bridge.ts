@@ -68,8 +68,9 @@ export interface Prompt {
  * `passphrase` asks the human to type their wallet passphrase (mnemonic mode) and returns it.
  * `senderDetails` shows the form for a Naira payout's sender. What the human types is never part of a job.
  * `identityCheck` leads to Busha's ID check. Its link is never part of a job: only a checked answer gets it.
+ * `sign` (self-custodial wallets) asks the page that approved a payment to sign one step of it with keys only that page holds.
  */
-export type BridgeMethod = "deriveSeeds" | "createPasskey" | "createNative" | "approve" | "passphrase" | "isSupported" | "show" | "redirect" | "senderDetails" | "identityCheck";
+export type BridgeMethod = "deriveSeeds" | "createPasskey" | "createNative" | "approve" | "passphrase" | "isSupported" | "show" | "redirect" | "senderDetails" | "identityCheck" | "sign";
 
 /** A link only the page that gave a checked answer receives, because anyone with the page link can read a job. */
 export interface PageReply {

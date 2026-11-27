@@ -9,6 +9,10 @@ import { UserError, errorMessage } from "../errors.js";
 import { SENDER_FORM_MS, checkNairaSender, senderChallenge, type NairaSender } from "../naira-sender.js";
 import type { WalletSeed } from "../wallet/types.js";
 import { PasskeyBridge, type PageReply, type Prompt } from "./bridge.js";
+import { checkCustodyAnswer, type CustodyRequest } from "../signer/custody.js";
+import type { WalletAddresses } from "../signer/keys.js";
+import type { SignPlan } from "../signer/plan.js";
+import type { PageSigner, SignJob } from "../signer/remote.js";
 import type { RecoveryParams, StoredRecovery } from "./recovery.js";
 import { ES256, acceptablePublicKey, approvalChallenge, checkCeremony, recoverP256Keys, verifySignature, type Assertion, type Expected } from "./webauthn.js";
 
@@ -16,6 +20,10 @@ const META_FILE = "passkey.json";
 /** PRF salt for payment approvals. Distinct from the SDK's wallet-derivation salts. */
 // Predates the Bitdrum rename. Never change it: enrolled approval keys are derived from it.
 const APPROVAL_SALT = "lightpay/payment-approval/v1";
+/** Shown while the page signs what was just approved; it has no button. */
+const SIGN_PROMPT: Prompt = { title: "Signing what you approved", detail: ["Keep this page open until it says it's done."], action: "Sign" };
+/** A signing job waits this long for the approving page, which may be slow on a phone. */
+const SIGN_TIMEOUT_MS = 120_000;
 /**
  * PRF salt Bitdrum-native wallets derive their key from. Never change it: it
  * is the wallet. The PRF output is used directly as BIP39 entropy, so the
@@ -207,6 +215,23 @@ class BridgePrfProvider implements PrfProvider {
       throw new UserError("The passkey page sent back a malformed answer. Nothing was unlocked.");
     }
     return res as Assertion & { walletPrf?: Uint8Array };
+  }
+
+  /**
+   * A self-custodial approval: the same ceremony, but the page keeps the
+   * wallet's PRF, derives the keys itself and answers with public addresses
+   * and proofs (`checkCustodyAnswer`). An answer carrying the wallet's PRF is
+   * refused outright: a self-custodial wallet's server must never receive it.
+   */
+  async assertCustody(challenge: Uint8Array, allow: Uint8Array[], walletSalt: string, custody: CustodyRequest & { plan?: SignPlan }): Promise<Assertion & { custody: unknown }> {
+    const args = [encode(challenge), encode(allow), APPROVAL_SALT, walletSalt, { custody }];
+    const res = decode(await this.bridge.call("approve", args, this.prompt, { group: this.group })) as Partial<Assertion> & { walletPrf?: unknown; custody?: unknown };
+    const bytes = (v: unknown) => v instanceof Uint8Array && v.length > 0;
+    if (res?.walletPrf !== undefined) throw new UserError("The passkey page sent the wallet's key, which a self-custodial wallet's page never does. It was discarded, and nothing was approved.");
+    if (!bytes(res?.prf) || res.prf!.length !== 32 || ![res.credentialId, res.authenticatorData, res.clientDataJSON, res.signature].every(bytes)) {
+      throw new UserError("The passkey page sent back a malformed answer. Nothing was approved.");
+    }
+    return res as Assertion & { custody: unknown };
   }
 
   /** A plain WebAuthn registration (native derivation): the credential id and, when the browser reports it, the public key. */
@@ -562,6 +587,52 @@ export class PasskeyKeys {
       this.writeMeta(this.authority);
     }
   }
+
+  /**
+   * A self-custodial wallet's approval. The human approves `prompt` with their
+   * passkey; in the same ceremony the page derives the wallet's keys and keeps
+   * them, answering only with addresses proven by those keys. The server
+   * checks the approval as any other (enrolled approval key, our challenge,
+   * the stored public key's signature), then the commitment and the proofs.
+   * The page that answered holds the keys for `group`, so the payment's
+   * signing jobs go there (`pageSigner`). Unlike `approve`, nothing needs the
+   * wallet unlocked on the server first: the server never holds its keys.
+   */
+  async approveCustody(prompt: Prompt, group: string, plan?: SignPlan): Promise<WalletAddresses> {
+    const meta = this.authority ?? this.readMeta();
+    if (!meta.walletCheck) throw new UserError("This wallet's record has no wallet commitment, so it can't sign in the browser yet. Nothing was approved.");
+    const { salt, bytes } = recoveryParams(meta.derivation, meta.label);
+    const nonce = crypto.randomBytes(32).toString("hex");
+    const challenge = approvalChallenge(crypto.randomBytes(16), { title: prompt.title, rows: prompt.rows ?? [], detail: prompt.detail ?? [] });
+    let answer: Assertion & { custody: unknown };
+    try {
+      answer = await this.provider.withPrompt(prompt, () => this.provider.assertCustody(challenge, [credentialBytes(meta)], salt, { nonce, bytes: bytes as 16 | 32, ...(plan ? { plan } : {}) }), group);
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "";
+      if (name === "PasskeyUserCancelledError") throw new UserError("The human declined the payment in the passkey prompt.");
+      if (err instanceof UserError) throw err;
+      throw new UserError(`Passkey approval didn't complete: ${errorMessage(err)}`);
+    }
+    const update = checkApproval(meta, answer, { challenge, origin: this.bridge.origin, rpId: this.bridge.rpId });
+    let addresses: WalletAddresses;
+    try {
+      addresses = checkCustodyAnswer(answer.custody, nonce, meta.walletCheck);
+    } catch (err) {
+      throw new UserError(`Passkey approval failed: ${errorMessage(err)}. Nothing was approved.`);
+    }
+    if (update) this.writeMeta({ ...meta, ...update });
+    this.authority = { ...meta, ...update };
+    return addresses;
+  }
+
+  /** Delivers signing jobs to the page holding a self-custodial approval's keys. */
+  readonly pageSigner: PageSigner = {
+    sign: async (group: string, job: SignJob): Promise<string> => {
+      const res = decode(await this.bridge.call("sign", [job], SIGN_PROMPT, { group, timeoutMs: SIGN_TIMEOUT_MS }));
+      if (typeof res !== "string" || !/^0x[0-9a-fA-F]+$/.test(res)) throw new UserError("The Bitdrum page sent back a malformed signature. Nothing was sent.");
+      return res;
+    },
+  };
 
   /**
    * Shows the form for a Naira payout's sender. The job holds no personal

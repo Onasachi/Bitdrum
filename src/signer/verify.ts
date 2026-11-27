@@ -219,8 +219,8 @@ export class PlanLedger {
       const head = data.slice(0, 2 + CALL_BYTES * 2);
       const [to, amount] = this.decodeCanonical("transfer", head);
       const tagged = len !== CALL_BYTES;
-      const use = r.use;
-      const spend = use === undefined ? undefined : this.plan.spends[use];
+      const use = r.use ?? this.matchSpend(r.tx.chainId, token, to, tagged, r.opId, amount);
+      const spend = this.plan.spends[use];
       if (!spend || spend.chainId !== r.tx.chainId || !same(spend.token, token)) throw new Refused("it isn't one of the payments you approved");
       if (!this.recipientFits(spend, to, tagged)) throw new Refused("it pays someone you didn't approve");
       const key = `spend:${use}`;
@@ -240,6 +240,27 @@ export class PlanLedger {
       return () => this.reserve(key, r.opId, amount, BigInt(s.maxSell), " in approvals");
     }
     throw new Refused("it calls the token in a way Bitdrum doesn't use");
+  }
+
+  /**
+   * Which approved payment a transfer is, when the server doesn't say: one
+   * to that exact address first, then Layerswap's tagged deposit, then a
+   * partner deposit on the same chain and token with room left under its cap.
+   */
+  private matchSpend(chainId: number, token: string, to: string, tagged: boolean, opId: string, amount: bigint): number {
+    const candidates = this.plan.spends
+      .map((spend, i) => ({ spend, i }))
+      .filter(({ spend }) => spend.chainId === chainId && same(spend.token, token) && this.recipientFits(spend, to, tagged));
+    const exact = candidates.find(({ spend }) => "address" in spend.to);
+    if (exact) return exact.i;
+    const fits = candidates.find(({ spend, i }) => {
+      let others = 0n;
+      for (const [op, u] of this.used.get(`spend:${i}`) ?? []) if (op !== opId) others += u;
+      return others + amount <= BigInt(spend.maxUnits);
+    });
+    if (fits) return fits.i;
+    if (candidates.length > 0) throw new Refused("it would pay more than you approved");
+    throw new Refused("it pays someone you didn't approve");
   }
 
   private decodeCanonical(fn: "transfer" | "approve", data: string): [string, bigint] {

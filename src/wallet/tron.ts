@@ -251,7 +251,8 @@ export class TronUsdt {
     return new TronUsdt({ account, request, trc20, usdt: listed.tokenAddress, dataDir: o.dataDir });
   }
 
-  private async ownerAddress(): Promise<string> {
+  /** The address of the key that signs GasFree permits (not the GasFree deposit address). */
+  async ownerAddress(): Promise<string> {
     return (this.owner ??= await this.account._ownerAccount.getAddress());
   }
 

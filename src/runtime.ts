@@ -202,6 +202,14 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
         seed = { type: "mnemonic", mnemonic: await passphrases.unlock() };
       }
       const wallet = await createWallet(config, seed, log);
+      // Public addresses only: they let a wallet later sign in its owner's browser
+      // (BITDRUM_SELF_CUSTODY) without the server ever needing its keys again.
+      try {
+        const addrs = await wallet.publicAddresses?.();
+        if (addrs?.evm) store.saveWalletProfile({ evmAddress: addrs.evm, ...(addrs.tron ? { tronAddress: addrs.tron } : {}), source: "server" });
+      } catch (err) {
+        log(`couldn't record the wallet's public addresses: ${errorMessage(err)}`);
+      }
       service.attachWallet(wallet);
       log(`wallet unlocked (${wallet.name}, ${config.network})`);
       return wallet;

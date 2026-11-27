@@ -584,5 +584,7 @@ export interface WalletProvider {
   onPaymentUpdate(listener: (update: WalletPaymentUpdate) => void): void;
   /** Lightning, Spark and on-chain Bitcoin deposits since `since` (unix seconds), oldest first. Conversions to and from Bitcoin USD aren't deposits. */
   receivedSince?(since: number): Promise<IncomingPayment[]>;
+  /** Public addresses this wallet's keys control, for its profile. Never a key. */
+  publicAddresses?(): Promise<{ evm?: string; tron?: string }>;
   close(): Promise<void>;
 }

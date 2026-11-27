@@ -53,6 +53,11 @@ export interface AppConfig {
   paycrest?: { apiKey: string; apiSecret?: string; wallets: "all" | string[] };
   /** Moves USDT between Celo and BNB Smart Chain through Layerswap, for every wallet or only those listed. Mainnet only. */
   bridge?: { apiKey: string; wallets: "all" | string[] };
+  /**
+   * Hosted wallets that sign only in their owner's browser, so the server never
+   * receives their keys: every wallet, or those whose EVM address is listed.
+   */
+  selfCustody?: { wallets: "all" | string[] };
   /** Hosted mode: whose wallet this runtime is, so a provider's event can find their records. */
   hostedUser?: string;
   /** Cashback on deposits, paid in USDT on Celo from Bitdrum's own cashback wallet. Hosted mode only: set from `cashbackSetting`. */
@@ -104,7 +109,7 @@ export function loadEnvFiles(): void {
 const KNOWN_SETTINGS = [
   "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
-  "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "BRIDGE", "ADMIN_KEY",
+  "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "BRIDGE", "SELF_CUSTODY", "ADMIN_KEY",
   "CASHBACK_KEY", "CASHBACK_SEED", "CASHBACK_ADDRESS", "CASHBACK_USD", "CASHBACK_MIN_DEPOSIT_USD", "CASHBACK_DAILY_USD", "CASHBACK_EVERY_HOURS",
 ];
 
@@ -151,6 +156,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const nairaOn = network === "mainnet" && !!evmUsdt && !!textileKey && env.BITDRUM_NAIRA_PAYOUTS?.trim() === "on";
   const paycrest = network === "mainnet" ? paycrestConfig(env, nairaOn, evmUsdt?.chains ?? []) : undefined;
   const bridge = network === "mainnet" ? bridgeConfig(env, evmUsdt?.chains ?? []) : undefined;
+  const selfCustody = selfCustodyConfig(env);
   return {
     network,
     walletBackend,
@@ -170,6 +176,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ...(network === "mainnet" && evmUsdt && textileKey ? { textile: { apiKey: textileKey } } : {}),
     ...(nairaOn ? { nairaPayouts: true, ...(nairaFee ? { nairaFee } : {}), ...(paycrest ? { paycrest } : {}) } : {}),
     ...(bridge ? { bridge } : {}),
+    ...(selfCustody ? { selfCustody } : {}),
   };
 }
 
@@ -253,6 +260,30 @@ function bridgeConfig(env: NodeJS.ProcessEnv, chains: readonly string[]): AppCon
     }
   }
   return { apiKey, wallets };
+}
+
+/** `BITDRUM_SELF_CUSTODY` is `on` for every wallet, or a comma list of the EVM addresses of the wallets that sign only in the browser. */
+function selfCustodyConfig(env: NodeJS.ProcessEnv): AppConfig["selfCustody"] {
+  const raw = env.BITDRUM_SELF_CUSTODY?.trim();
+  if (!raw) return undefined;
+  if (raw.toLowerCase() === "on") return { wallets: "all" };
+  try {
+    return { wallets: [...new Set(raw.split(",").map((a) => getAddress(a.trim())))] };
+  } catch {
+    throw new Error('BITDRUM_SELF_CUSTODY must be "on" or a comma list of wallet addresses.');
+  }
+}
+
+/** Whether the wallet with this EVM address signs only in its owner's browser. */
+export function selfCustodyFor(config: Pick<AppConfig, "selfCustody">, evmAddress: string | undefined): boolean {
+  const sc = config.selfCustody;
+  if (!sc || !evmAddress) return false;
+  if (sc.wallets === "all") return true;
+  try {
+    return sc.wallets.includes(getAddress(evmAddress));
+  } catch {
+    return false;
+  }
 }
 
 /** `BITDRUM_PAYCREST` is `on` for every wallet, or a comma list of the wallets allowed to use it. */

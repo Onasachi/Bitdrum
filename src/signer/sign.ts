@@ -100,3 +100,45 @@ export async function signTronPermit(p: TronPermit, privateKey: Uint8Array): Pro
   const s = await sign(tronPermitDigest(p), privateKey);
   return "0x" + s.r.toString(16).padStart(64, "0") + s.s.toString(16).padStart(64, "0") + (27 + s.recovery).toString(16).padStart(2, "0");
 }
+
+/** A transaction as it crosses JSON between server and page: bigints as decimal strings. */
+export type EvmTxJson = Record<string, string | number>;
+
+const BIG_FIELDS = new Set(["value", "gasLimit", "gasPrice", "maxFeePerGas", "maxPriorityFeePerGas"]);
+const FIELDS: Record<number, readonly string[]> = {
+  0: ["type", "chainId", "nonce", "to", "value", "data", "gasLimit", "gasPrice"],
+  2: ["type", "chainId", "nonce", "to", "value", "data", "gasLimit", "maxFeePerGas", "maxPriorityFeePerGas"],
+  [CIP64_TYPE]: ["type", "chainId", "nonce", "to", "value", "data", "gasLimit", "maxFeePerGas", "maxPriorityFeePerGas", "feeCurrency"],
+};
+
+export function evmTxToJson(tx: SignableEvmTx): EvmTxJson {
+  const out: EvmTxJson = {};
+  for (const key of FIELDS[tx.type]!) {
+    const v = (tx as unknown as Record<string, unknown>)[key];
+    out[key] = typeof v === "bigint" ? v.toString() : (v as string | number);
+  }
+  return out;
+}
+
+/** Reads a transaction from JSON, refusing any field or type Bitdrum doesn't sign. */
+export function evmTxFromJson(j: unknown): SignableEvmTx {
+  const o = j as Record<string, unknown> | null;
+  const fields = typeof o?.type === "number" ? FIELDS[o.type] : undefined;
+  if (!o || !fields) throw new Error("not a transaction Bitdrum signs");
+  if (Object.keys(o).some((k) => !fields.includes(k))) throw new Error("the transaction has fields Bitdrum doesn't sign");
+  const out: Record<string, unknown> = {};
+  for (const key of fields) {
+    const v = o[key];
+    if (BIG_FIELDS.has(key)) {
+      if (typeof v !== "string" || !/^(0|[1-9][0-9]{0,77})$/.test(v)) throw new Error(`the transaction's ${key} isn't a whole number`);
+      out[key] = BigInt(v);
+    } else if (key === "type" || key === "chainId" || key === "nonce") {
+      if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) throw new Error(`the transaction's ${key} isn't a whole number`);
+      out[key] = v;
+    } else {
+      if (typeof v !== "string" || !/^0x[0-9a-fA-F]*$/.test(v)) throw new Error(`the transaction's ${key} isn't hex`);
+      out[key] = v;
+    }
+  }
+  return out as unknown as SignableEvmTx;
+}

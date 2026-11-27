@@ -53,6 +53,10 @@ export class WithEvmUsdt implements WalletProvider {
     this.name = `${base.name}+evm-usdt`;
   }
 
+  async publicAddresses(): Promise<{ evm?: string; tron?: string }> {
+    return { ...((await this.base.publicAddresses?.()) ?? {}), evm: this.evm.address };
+  }
+
   async getBalance(opts?: { ownBalances?: boolean }): Promise<Balance> {
     if (opts?.ownBalances === false) return this.base.getBalance(opts);
     const [bal, chains] = await Promise.all([this.base.getBalance(opts), this.evm.balances().catch((): EvmChainBalance[] | null => null)]);

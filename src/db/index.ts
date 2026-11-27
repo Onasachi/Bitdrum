@@ -215,6 +215,17 @@ export interface LimitsRow {
  * asks the human. A wallet that already exists keeps its limits, because
  * raising them takes its owner's passkey.
  */
+/** A wallet's public addresses: all a self-custodial wallet's server knows of its keys. */
+export interface WalletProfile {
+  evmAddress: string;
+  tronAddress?: string;
+  sparkAddress?: string;
+  bitcoinAddress?: string;
+  /** Who reported them: the server, from a wallet it opened, or the owner's page, with key proofs. */
+  source: "server" | "page";
+  updatedAt: number;
+}
+
 export const DEFAULT_LIMITS: LimitsRow = { per_tx_sats: 1_700_000, daily_sats: 1_700_000, require_confirm_above_sats: 0 };
 
 /**
@@ -389,6 +400,16 @@ CREATE TABLE IF NOT EXISTS naira_payouts (
   updated_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS naira_payouts_status ON naira_payouts(status);
+-- Public addresses only: what a self-custodial wallet's server may know of it.
+CREATE TABLE IF NOT EXISTS wallet_profile (
+  id           INTEGER PRIMARY KEY CHECK (id = 1),
+  evm_address  TEXT NOT NULL,
+  tron_address TEXT,
+  spark_address TEXT,
+  bitcoin_address TEXT,
+  source       TEXT NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
 `;
 
 export const now = (): number => Math.floor(Date.now() / 1000);
@@ -471,6 +492,40 @@ export class Store {
       .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
       .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);
     this.prune();
+  }
+
+  /** The wallet's public addresses, if any session has recorded them. */
+  walletProfile(): WalletProfile | undefined {
+    const r = this.db.prepare("SELECT evm_address, tron_address, spark_address, bitcoin_address, source, updated_at FROM wallet_profile WHERE id = 1").get() as
+      | { evm_address: string; tron_address: string | null; spark_address: string | null; bitcoin_address: string | null; source: WalletProfile["source"]; updated_at: number }
+      | undefined;
+    if (!r) return undefined;
+    return {
+      evmAddress: r.evm_address,
+      ...(r.tron_address ? { tronAddress: r.tron_address } : {}),
+      ...(r.spark_address ? { sparkAddress: r.spark_address } : {}),
+      ...(r.bitcoin_address ? { bitcoinAddress: r.bitcoin_address } : {}),
+      source: r.source,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  /** Records public addresses. Fields left out keep what was recorded before. */
+  saveWalletProfile(p: Omit<WalletProfile, "updatedAt">): void {
+    const prev = this.walletProfile();
+    this.db
+      .prepare(
+        `INSERT INTO wallet_profile (id, evm_address, tron_address, spark_address, bitcoin_address, source, updated_at) VALUES (1, @evm, @tron, @spark, @btc, @source, @at)
+         ON CONFLICT(id) DO UPDATE SET evm_address = @evm, tron_address = @tron, spark_address = @spark, bitcoin_address = @btc, source = @source, updated_at = @at`,
+      )
+      .run({
+        evm: p.evmAddress,
+        tron: p.tronAddress ?? prev?.tronAddress ?? null,
+        spark: p.sparkAddress ?? prev?.sparkAddress ?? null,
+        btc: p.bitcoinAddress ?? prev?.bitcoinAddress ?? null,
+        source: p.source,
+        at: now(),
+      });
   }
 
   /**

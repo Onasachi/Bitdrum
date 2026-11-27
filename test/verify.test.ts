@@ -61,13 +61,19 @@ describe("the page signs a token payment only as approved", () => {
     ["the chain's own coin", pay(PAYEE, usdt(2), { value: 1n }), /network's own coin/],
     ["an unknown contract", { opId: "x", use: 0, tx: tx(OTHER, ERC20.encodeFunctionData("transfer", [PAYEE, 1n])) }, /contract Bitdrum doesn't know/],
     ["too much gas", pay(PAYEE, usdt(2), { gasLimit: 10_000_000n }), /network fees/],
-    ["no named payment", { ...pay(PAYEE, usdt(2)), use: undefined }, /isn't one of the payments/],
+    ["an unnamed payment to someone else", { ...pay(OTHER, usdt(2)), use: undefined }, /someone you didn't approve/],
     ["extra bytes after a transfer", { opId: "x", use: 0, tx: tx(BSC_USDT, ERC20.encodeFunctionData("transfer", [PAYEE, 1n]) + "00") }, /isn't a plain one/],
   ] as Array<[string, EvmSignRequest, RegExp]>)("refuses %s", (_what, req, why) => {
     const l = ledger();
     expect(() => l.checkEvmTx(req)).toThrow(Refused);
     expect(() => l.checkEvmTx(req)).toThrow(why);
     expect(l.reserved("spend:0")).toBe(0n);
+  });
+
+  it("matches a payment that doesn't name itself to the approved one", () => {
+    const l = ledger();
+    l.checkEvmTx({ ...pay(PAYEE, usdt(2)), use: undefined });
+    expect(l.reserved("spend:0")).toBe(usdt(2));
   });
 
   it("refuses anything once the approval has expired", () => {

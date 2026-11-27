@@ -44,6 +44,10 @@ export class WithTronUsdt implements WalletProvider {
     this.name = `${base.name}+tron-usdt`;
   }
 
+  async publicAddresses(): Promise<{ evm?: string; tron?: string }> {
+    return { ...((await this.base.publicAddresses?.()) ?? {}), tron: await this.tron.ownerAddress() };
+  }
+
   async getBalance(opts?: { ownBalances?: boolean }): Promise<Balance> {
     if (opts?.ownBalances === false) return this.base.getBalance(opts);
     const [bal, tronUsdt] = await Promise.all([this.base.getBalance(opts), this.tron.balance().catch(() => null)]);
