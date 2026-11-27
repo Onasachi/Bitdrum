@@ -1,5 +1,8 @@
 import type { AppConfig } from "../config.js";
 import type { PasskeyDerivation } from "../passkey/index.js";
+import type { WalletProfile } from "../db/index.js";
+import type { PageSigner } from "../signer/remote.js";
+import type { EvmSigner } from "./evm.js";
 import type { WalletProvider, WalletSeed } from "./types.js";
 
 /**
@@ -11,7 +14,22 @@ export async function createWallet(config: AppConfig, seed: WalletSeed | undefin
   let wallet = await createBaseWallet(config, seed, log);
   if (!seed) return wallet;
   if (config.tronUsdt) wallet = await withTronUsdt(wallet, config, seed, log);
-  if (config.evmUsdt) wallet = await withEvmUsdt(wallet, config, seed, log);
+  if (config.evmUsdt) wallet = await withEvmUsdt(wallet, config, { seed }, log);
+  return wallet;
+}
+
+/**
+ * A self-custodial wallet (BITDRUM_SELF_CUSTODY): opened from its public
+ * profile, with no seed on this server. Its EVM layers (USDT, swaps, moves,
+ * Naira payouts) sign through the owner's page; the server builds and sends.
+ */
+export async function createCustodialWallet(config: AppConfig, profile: WalletProfile, page: PageSigner, log?: (msg: string) => void): Promise<WalletProvider> {
+  const { CustodialBase } = await import("./custodial.js");
+  const { RemoteEvmSigner } = await import("../signer/remote.js");
+  const { coingeckoPrices } = await import("./evm.js");
+  const prices = coingeckoPrices();
+  let wallet: WalletProvider = new CustodialBase(profile, async () => (await prices(["bitcoin"]))["bitcoin"] ?? 0);
+  if (config.evmUsdt) wallet = await withEvmUsdt(wallet, config, { signer: new RemoteEvmSigner(profile.evmAddress, page) }, log);
   return wallet;
 }
 
@@ -41,7 +59,7 @@ async function withTronUsdt(base: WalletProvider, config: AppConfig, seed: Walle
   }
 }
 
-async function withEvmUsdt(base: WalletProvider, config: AppConfig, seed: WalletSeed, log?: (msg: string) => void): Promise<WalletProvider> {
+async function withEvmUsdt(base: WalletProvider, config: AppConfig, keys: { seed: WalletSeed } | { signer: EvmSigner }, log?: (msg: string) => void): Promise<WalletProvider> {
   if (!config.evmUsdt) return base;
   if (config.network !== "mainnet") {
     log?.("The EVM USDT balance runs on mainnet only: BITDRUM_EVM_CHAINS is ignored on regtest.");
@@ -57,12 +75,12 @@ async function withEvmUsdt(base: WalletProvider, config: AppConfig, seed: Wallet
       return new LayerswapBridge(evm, sharedLayerswap(config.bridge.apiKey), { wallets: config.bridge.wallets, log });
     };
     if (!config.textile) {
-      const evm = await EvmUsdt.connect({ seed, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log });
+      const evm = await EvmUsdt.connect({ ...keys, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log });
       return new WithEvmUsdt(base, evm, coingeckoPrices(), undefined, undefined, undefined, await bridgesFor(evm));
     }
     const [{ SWAP_VENUES }, { SwapEngine }, { TextileClient }, { marketPrices }] = await Promise.all([import("./swap-pairs.js"), import("./swap.js"), import("./textile.js"), import("./market.js")]);
     const tokens = Object.fromEntries(Object.values(SWAP_VENUES).map((v) => [v.chain, v.tokens]));
-    const evm = await EvmUsdt.connect({ seed, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log, tokens });
+    const evm = await EvmUsdt.connect({ ...keys, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log, tokens });
     const swaps = new SwapEngine(evm, new TextileClient(config.textile.apiKey), marketPrices, { log });
     const bridges = await bridgesFor(evm);
     if (!config.nairaPayouts) return new WithEvmUsdt(base, evm, coingeckoPrices(), swaps, undefined, undefined, bridges);

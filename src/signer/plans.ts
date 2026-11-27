@@ -3,6 +3,7 @@
  * builder takes the same approved copy the payment then runs from (audit H6),
  * so the page's caps are the terms the human saw. Server side only.
  */
+import { gasToWei, usdtUnits } from "../wallet/evm.js";
 import { EVM_CHAINS } from "../wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "../wallet/swap-pairs.js";
 import type { BridgePlan, FeeChoice, NairaPayoutPlan, SwapPlan } from "../wallet/types.js";
@@ -49,6 +50,19 @@ const plan = (id: string, ttlMs: number, now: number, p: Partial<Omit<SignPlan, 
   tron: p.tron ?? [],
   proofs: p.proofs ?? false,
 });
+
+/**
+ * A USDT payment from the wallet's EVM balance to an address the human saw.
+ * The caps are exactly what the payment is rebuilt to at send time: the
+ * amount in USDT units (`usdtUnits`), and the approved fee as `gasToWei`.
+ */
+export function evmPayoutSignPlan(id: string, q: { chain: string; recipient: string; amount: number; maxFee: number; feeAsset: string }, now = Date.now()): SignPlan {
+  const c = chainOf(q.chain);
+  return plan(id, 15 * MINUTE, now, {
+    spends: [{ chainId: c.chainId, token: c.usdt, to: { address: q.recipient }, maxUnits: usdtUnits(q.amount, c.decimals).toString() }],
+    gas: [gas(q.chain, q.feeAsset.trim().toUpperCase() === "USDT" ? "usdt" : "native", gasToWei(q.maxFee))],
+  });
+}
 
 /** A swap inside the wallet: the approval to the venue, then the swap itself. */
 export function swapSignPlan(id: string, p: SwapPlan, now = Date.now()): SignPlan {

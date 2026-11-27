@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -7,8 +8,12 @@ import type { AppConfig } from "./config.js";
 import { Store } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import { PasskeyKeys } from "./passkey/index.js";
+import type { Prompt } from "./passkey/bridge.js";
+import { selfCustodyFor } from "./config.js";
+import type { WalletProfile } from "./db/index.js";
+import type { SignPlan } from "./signer/plan.js";
 import { PaymentService, type PasskeyApprover } from "./payments.js";
-import { createWallet, needsKeys, passkeyDerivation } from "./wallet/index.js";
+import { createCustodialWallet, createWallet, needsKeys, passkeyDerivation } from "./wallet/index.js";
 import { PassphraseKeys } from "./wallet/passphrase.js";
 import { hasSeed } from "./wallet/seed.js";
 import type { WalletProvider, WalletSeed } from "./wallet/types.js";
@@ -190,8 +195,32 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
   }
 
   let service: PaymentService;
+  /**
+   * A hosted wallet BITDRUM_SELF_CUSTODY covers, by the public addresses it
+   * recorded: it signs only in its owner's browser and is never unlocked here.
+   */
+  const custodial = (): WalletProfile | undefined => {
+    if (!remote || !passkeys?.registered) return undefined;
+    const profile = store.walletProfile();
+    return profile && selfCustodyFor(config, profile.evmAddress) ? profile : undefined;
+  };
+  /** A custody approval whose page proved exactly this wallet's recorded addresses. */
+  const approveAs = async (profile: WalletProfile, prompt: Prompt, group: string, plan?: SignPlan): Promise<void> => {
+    const proven = await passkeys!.approveCustody(prompt, group, plan);
+    if (proven.evm !== profile.evmAddress || (profile.tronAddress !== undefined && proven.tron !== profile.tronAddress)) {
+      throw new UserError("That passkey proved a different wallet than this one. Nothing was approved.");
+    }
+  };
   const session = new WalletSession(
     () => activity.run(async () => {
+      const profile = custodial();
+      if (profile) {
+        passkeys!.useStoredRecord();
+        const wallet = await createCustodialWallet(config, profile, passkeys!.pageSigner, log);
+        service.attachWallet(wallet);
+        log(`wallet opened without its keys (${wallet.name}, ${config.network}): it signs in its owner's browser`);
+        return wallet;
+      }
       let seed: WalletSeed | undefined;
       if (passkeys) {
         // Hosted sign-up: the first wallet use creates the wallet from the user's phone.
@@ -257,8 +286,30 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     passkey: passkeys
       ? ({
           approve: async (prompt) => {
+            const profile = custodial();
+            if (profile) {
+              const group = crypto.randomUUID();
+              try {
+                await approveAs(profile, prompt, group);
+              } finally {
+                passkeys.bridge.release(group);
+              }
+              return;
+            }
             await session.get();
             await passkeys.approve(prompt);
+          },
+          approveWithPlan: async (prompt, plan) => {
+            const profile = custodial();
+            if (!profile) return undefined;
+            const group = crypto.randomUUID();
+            await approveAs(profile, prompt, group, plan);
+            // The page that approved keeps this plan's signing jobs until the plan expires.
+            setTimeout(() => passkeys.bridge.release(group), Math.max(0, plan.expiresAt - Date.now())).unref();
+            return { planId: plan.id, group };
+          },
+          get selfCustodial() {
+            return custodial() !== undefined;
           },
           collectSender: async (prompt, accept) => {
             await session.get();
@@ -276,6 +327,8 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
         ? ({
             kind: "passphrase",
             approve: (prompt) => passphrases.approve(prompt),
+            approveWithPlan: async () => undefined,
+            selfCustodial: false,
             collectSender: (prompt, accept) => passphrases.collectSender(prompt, accept),
             openIdentityCheck: (prompt, page) => passphrases.openIdentityCheck(prompt, page),
           } satisfies PagePrompts)

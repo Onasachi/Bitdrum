@@ -187,6 +187,9 @@ interface SetupOptions extends LsOptions {
   moveWaitMs?: number;
   swapWaitMs?: number;
   gasWaitMs?: number;
+  /** A self-custodial wallet: its signer (the owner's page) and its approver. */
+  signer?: EvmSigner;
+  passkey?: ConstructorParameters<typeof PaymentService>[0]["passkey"];
 }
 
 async function setup(o: SetupOptions = {}) {
@@ -198,7 +201,7 @@ async function setup(o: SetupOptions = {}) {
   bsc.held.set(getAddress(ME), parseUnits(o.bscHeld ?? "0", BSC.decimals));
   bsc.coins.set(getAddress(ME), o.bscCoin ?? 0n);
   const dir = tempDir();
-  const evm = new EvmUsdt({ signer, chains: [BSC, CELO], rpc: (c) => (c.id === "celo" ? celo : bsc), dataDir: dir });
+  const evm = new EvmUsdt({ signer: o.signer ?? signer, chains: [BSC, CELO], rpc: (c) => (c.id === "celo" ? celo : bsc), dataDir: dir });
   const api = fakeLayerswap(o);
   const bridge = new LayerswapBridge(evm, new LayerswapClient(API_KEY, api.fetchImpl), { wallets: o.wallets ?? "all", pollMs: 1, depositWaitMs: 5 });
   const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000 }), evm, async () => ({}), o.swaps as never, o.busha as never, undefined, bridge);
@@ -206,7 +209,7 @@ async function setup(o: SetupOptions = {}) {
   const prompts: Prompt[] = [];
   const svc = new PaymentService({
     store, wallet: async () => wallet, approvalMode: "passkey", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [], autoApprove: true,
-    passkey: { approve: async (p: Prompt) => { prompts.push(p); await o.hold; if (o.decline) throw new UserError("The human declined."); } },
+    passkey: o.passkey ?? { approve: async (p: Prompt) => { prompts.push(p); await o.hold; if (o.decline) throw new UserError("The human declined."); } },
     routeTiming: { pollMs: 2, moveWaitMs: o.moveWaitMs ?? 5_000, swapWaitMs: o.swapWaitMs ?? 5_000, gasWaitMs: o.gasWaitMs ?? 5_000 },
   });
   return { celo, bsc, evm, api, bridge, wallet, store, prompts, svc, dir };
@@ -1083,4 +1086,70 @@ describe("the bridge setting", () => {
       await rt.close();
     });
   }
+});
+
+describe("a self-custodial wallet: the owner's page signs the move", () => {
+  /** Stands in for the owner's page: keys only it holds, the plans it approved, the page's own checks. */
+  async function ownersPage() {
+    const { deriveWalletKeys } = await import("../src/signer/keys.js");
+    const { PlanLedger } = await import("../src/signer/verify.js");
+    const { evmTxFromJson, signEvmTransaction } = await import("../src/signer/sign.js");
+    const keys = deriveWalletKeys(MNEMONIC);
+    const ledgers = new Map<string, InstanceType<typeof PlanLedger>>();
+    const signed: string[] = [];
+    const approved: import("../src/signer/plan.js").SignPlan[] = [];
+    return {
+      keys,
+      signed,
+      approved,
+      approve(plan: import("../src/signer/plan.js").SignPlan) {
+        approved.push(plan);
+        ledgers.set(plan.id, new PlanLedger(plan, { evm: keys.evm.address, tron: keys.tron.address }, "mainnet"));
+      },
+      async sign(_group: string, job: import("../src/signer/remote.js").SignJob): Promise<string> {
+        if (job.kind !== "evm") throw new Error("only EVM here");
+        const tx = evmTxFromJson(job.tx);
+        ledgers.get(job.planId)!.checkEvmTx({ opId: `${tx.chainId}:${tx.nonce}`, tx });
+        const raw = await signEvmTransaction(tx, keys.evm.privateKey);
+        signed.push(raw);
+        return raw;
+      },
+    };
+  }
+
+  it("asks the human once, with the move's plan, and signs the deposit only on their page", async () => {
+    const { RemoteEvmSigner } = await import("../src/signer/remote.js");
+    const page = await ownersPage();
+    const prompts: Prompt[] = [];
+    const s = await setup({
+      signer: new RemoteEvmSigner(ME, page),
+      passkey: {
+        selfCustodial: true,
+        approve: async () => {
+          throw new Error("a self-custodial move approves with its plan");
+        },
+        approveWithPlan: async (prompt, plan) => {
+          prompts.push(prompt);
+          page.approve(plan);
+          return { planId: plan.id, group: "owners-page" };
+        },
+      },
+    });
+    const { q, out } = await start(s);
+    expect(out.status).not.toBe("failed");
+    expect(prompts).toHaveLength(1);
+    expect(page.approved[0]).toMatchObject({ id: q.bridge_id, spends: [{ chainId: 42220, to: { partner: "layerswap" } }] });
+    // The deposit went out signed by the owner's key, to Layerswap's pinned address, with its tag.
+    expect(page.signed.length).toBeGreaterThan(0);
+    const deposit = page.signed.map((raw) => (raw.startsWith("0x7b") ? parseCip64(raw) : Transaction.from(raw)))[0]!;
+    expect(getAddress(deposit.from!)).toBe(getAddress(ME));
+  });
+
+  it("signs nothing when the work runs outside an approval", async () => {
+    const { RemoteEvmSigner } = await import("../src/signer/remote.js");
+    const page = await ownersPage();
+    const remote = new RemoteEvmSigner(ME, page);
+    await expect(remote.signTransaction({ type: 2, chainId: 56, nonce: 0, to: BSC.usdt, value: 0n, data: "0x", gasLimit: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n } as never)).rejects.toThrow(/signs only in your browser/);
+    expect(page.signed).toHaveLength(0);
+  });
 });

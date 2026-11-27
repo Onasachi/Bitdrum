@@ -627,6 +627,14 @@ export class PasskeyKeys {
     return addresses;
   }
 
+  /**
+   * Self-custodial wallets are never unlocked on this server: their stored
+   * passkey record is the authority every approval and form is checked against.
+   */
+  useStoredRecord(): void {
+    this.authority ??= this.readMeta();
+  }
+
   /** Delivers signing jobs to the page holding a self-custodial approval's keys. */
   readonly pageSigner: PageSigner = {
     sign: async (group: string, job: SignJob): Promise<string> => {

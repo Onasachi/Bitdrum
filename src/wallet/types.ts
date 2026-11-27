@@ -404,6 +404,8 @@ export interface NairaRouteQuote {
 
 /** What running and following an approved payout takes, whichever provider pays the bank. */
 export interface NairaSettlementApi {
+  /** The most Bitdrum's fee can be on one payout, in base units of the asset sent. */
+  feeCeilingUnits?(): bigint;
   execute(id: string, plan: NairaPayoutPlan, to: NairaRecipient, note: (p: NairaPayoutProgress) => void): Promise<NairaPayoutProgress>;
   settle(id: string, plan: NairaPayoutPlan, externalId: string | null): Promise<NairaPayoutProgress | undefined>;
   /** Takes Bitdrum's fee, at most once, for a payout the bank has received. */

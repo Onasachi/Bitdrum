@@ -12,6 +12,9 @@ import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
 import type { Balance, BridgeApi, BridgePlan, BridgePreview, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaRoutePrice, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, SwapQuoteResult, SwapShortfall, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import { signingScope, type SigningScope } from "./signer/remote.js";
+import { bridgeSignPlan, evmPayoutSignPlan, nairaSignPlan, routeSignPlan, swapSignPlan } from "./signer/plans.js";
+import type { SignPlan } from "./signer/plan.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -70,6 +73,14 @@ export interface PasskeyApprover {
   openIdentityCheck?(prompt: Prompt, page: () => Promise<PageReply | string>): Promise<void>;
   /** Page link the agent relays to the human (hosted). Unset locally, where the server opens the page itself. */
   readonly url?: string;
+  /**
+   * Self-custodial wallets (BITDRUM_SELF_CUSTODY): approves `prompt` while the owner's page derives
+   * and keeps the keys, and returns where that page signs this plan's steps. Undefined when this
+   * wallet signs on the server, which then uses `approve`.
+   */
+  approveWithPlan?(prompt: Prompt, plan: SignPlan): Promise<SigningScope | undefined>;
+  /** Whether this wallet signs only in its owner's browser. Then nothing is paid without asking. */
+  readonly selfCustodial?: boolean;
 }
 
 export interface ServiceDeps {
@@ -707,7 +718,7 @@ export class PaymentService {
       const market = await swaps.marketCheck(plan);
       if (!store.transitionSwap(id, "quoted", "awaiting_approval")) return { ...this.swapView(store.getSwap(id)!), note: "This swap was already started." };
       try {
-        return await this.approveThen(ctx, swapPrompt(row, market), "call swap_status", (approvedBy) => this.runSwap(swaps, row, plan, approvedBy));
+        return await this.approveThen(ctx, swapPrompt(row, market), "call swap_status", (approvedBy) => this.runSwap(swaps, row, plan, approvedBy), this.custodyPlan(() => swapSignPlan(id, plan)));
       } catch (err) {
         if (store.transitionSwap(id, "awaiting_approval", "failed")) store.updateSwap(id, { error: "It wasn't approved, so your tokens didn't move." });
         throw err;
@@ -848,7 +859,7 @@ export class PaymentService {
       const plan = bridgePlan(row);
       if (!store.transitionBridge(id, "quoted", "awaiting_approval")) return { ...this.bridgeView(store.getBridge(id)!), note: "This move was already started." };
       try {
-        return await this.approveThen(ctx, bridgePrompt(row), "call bridge_status", (approvedBy) => this.runBridge(bridges, row, plan, approvedBy));
+        return await this.approveThen(ctx, bridgePrompt(row), "call bridge_status", (approvedBy) => this.runBridge(bridges, row, plan, approvedBy), this.custodyPlan(() => bridgeSignPlan(id, plan)));
       } catch (err) {
         if (store.transitionBridge(id, "awaiting_approval", "failed")) store.updateBridge(id, { error: "It wasn't approved, so your USDT didn't move." });
         throw err;
@@ -1379,6 +1390,16 @@ export class PaymentService {
           terms ? routePrompt(row, terms, saved.to) : nairaPrompt(row, saved.to, saved.estimateKobo),
           "call naira_payout_status",
           (approvedBy) => (terms ? this.beginRoute(wallet, row, terms, saved.to, approvedBy) : this.runNairaPayout(payouts, row, plan, saved.to, approvedBy)),
+          this.custodyPlan(() =>
+            terms
+              ? routeSignPlan(id, {
+                  ...(terms.move ? { move: { sendUnits: BigInt(row.source_units!), maxFee: terms.move.maxFee, feeIn: terms.move.feeIn } } : {}),
+                  swap: terms.swap,
+                  payoutMaxFee: BigInt(row.max_fee),
+                  feeMaxUnits: payouts.feeCeilingUnits?.() ?? BigInt(row.bitdrum_fee),
+                })
+              : nairaSignPlan(id, plan, row.provider === "paycrest" ? "paycrest" : "busha", row.chain),
+          ),
         );
       } catch (err) {
         this.nairaRecipients.delete(id);
@@ -1953,7 +1974,8 @@ export class PaymentService {
       }
       this.shown.set(id, fingerprint(quote));
 
-      if (!decision.needsConfirmation) return this.execute(id, "auto");
+      // A self-custodial wallet's server can't sign by itself, so every payment asks.
+      if (!decision.needsConfirmation && !this.deps.passkey?.selfCustodial) return this.execute(id, "auto");
 
       const summary = this.describe(quote, this.payeeName(quote));
       const method = await this.pickMethod(ctx);
@@ -1961,8 +1983,13 @@ export class PaymentService {
       if (method === "passkey" || method === "passphrase") {
         const approval = this.operation(async () => {
           try {
-            await this.deps.passkey!.approve(this.approvalPrompt(quote));
-            return await this.execute(id, method);
+            const plan = this.custodyPlan(() => paymentSignPlan(id, quote));
+            const scope = plan ? await this.deps.passkey!.approveWithPlan?.(this.approvalPrompt(quote), plan) : undefined;
+            if (!scope) {
+              await this.deps.passkey!.approve(this.approvalPrompt(quote));
+              return await this.execute(id, method);
+            }
+            return await signingScope.run(scope, () => this.execute(id, method));
           } catch (err) {
             this.cancel(id, errorMessage(err));
             throw err;
@@ -2256,12 +2283,19 @@ export class PaymentService {
     prompt: Prompt,
     followUp: string,
     apply: (approvedBy: string) => Promise<Record<string, unknown>> | Record<string, unknown>,
+    /** What the owner's page may sign, for a self-custodial wallet. */
+    plan?: SignPlan,
   ): Promise<Record<string, unknown>> {
     const method = await this.pickMethod(ctx);
     if (method === "passkey" || method === "passphrase") {
       const approval = this.operation(async () => {
-        await this.deps.passkey!.approve(prompt);
-        return apply(method);
+        const scope = plan ? await this.deps.passkey!.approveWithPlan?.(prompt, plan) : undefined;
+        if (!scope) {
+          await this.deps.passkey!.approve(prompt);
+          return apply(method);
+        }
+        // Every signature this work needs comes from the page that just approved it, within the plan.
+        return signingScope.run(scope, () => apply(method));
       });
       const inline = await raceTimeout(approval, this.deps.passkeyInlineWaitMs ?? PASSKEY_INLINE_WAIT_MS);
       if (inline.done) return inline.value;
@@ -2271,6 +2305,7 @@ export class PaymentService {
         message: `This needs the human's approval. ${this.passkeyHint()} It takes effect once they approve; then ${followUp}.`,
       };
     }
+    if (plan && this.deps.passkey?.selfCustodial) throw new UserError("This wallet signs only in your browser: approve it with your passkey on your Bitdrum page. Nothing changed.");
     const summary = promptText(prompt);
     if (method === "elicitation") {
       if ((await ctx.elicit!(`Approve this?\n\n${summary}`)) !== "accept") throw new UserError("The human declined. Nothing changed.");
@@ -2291,6 +2326,11 @@ export class PaymentService {
   }
 
   // ---- internals ----
+
+  /** A plan for the owner's page to sign within, built only when this wallet signs in the browser. */
+  private custodyPlan(build: () => SignPlan | undefined): SignPlan | undefined {
+    return this.deps.passkey?.selfCustodial ? build() : undefined;
+  }
 
   /** Where and how the human approves on the Bitdrum page. */
   private passkeyHint(): string {
@@ -2906,6 +2946,12 @@ export interface NairaRouteRequest {
 }
 
 /** A payout from Celo's move to BNB Smart Chain, as approved. Amounts are base units: what's sent in Celo's USDT, what arrives in BNB Smart Chain's. */
+/** What the owner's page may sign for a quoted payment. Undefined where the page doesn't sign it yet. */
+function paymentSignPlan(id: string, q: QuoteRow): SignPlan | undefined {
+  if (q.payout_provider !== EVM_USDT_PROVIDER || !q.payout_chain || q.payout_estimated_out == null || q.payout_service_fee == null || !q.payout_fee_asset) return undefined;
+  return evmPayoutSignPlan(id, { chain: q.payout_chain, recipient: q.destination, amount: q.payout_estimated_out, maxFee: q.payout_service_fee, feeAsset: q.payout_fee_asset });
+}
+
 interface RouteMove {
   minReceiveUnits: bigint;
   quotedReceiveUnits: bigint;

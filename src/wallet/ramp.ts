@@ -823,6 +823,11 @@ export class NairaPayouts implements NairaPayoutApi {
    * it with the payout. The address is this server's setting and the amount
    * can't pass its rate, so an edited record can't redirect or raise it.
    */
+  /** The most Bitdrum's fee can be, in cNGN base units: its ceiling in kobo, at 10,000 units a kobo. */
+  feeCeilingUnits(): bigint {
+    return this.bitdrumFee ? BigInt(this.bitdrumFee.maxKobo) * 10_000n : 0n;
+  }
+
   async collectFee(id: string, plan: NairaPayoutPlan): Promise<NairaPayoutProgress> {
     const key = `${id}-fee`;
     let units: bigint | undefined;
