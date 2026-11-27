@@ -13,7 +13,7 @@ import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
 import type { Balance, BridgeApi, BridgePlan, BridgePreview, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaRoutePrice, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, SwapQuoteResult, SwapShortfall, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 import { signingScope, type SigningScope } from "./signer/remote.js";
-import { bridgeSignPlan, evmPayoutSignPlan, nairaSignPlan, routeSignPlan, swapSignPlan } from "./signer/plans.js";
+import { bridgeSignPlan, evmPayoutSignPlan, nairaSignPlan, routeSignPlan, swapSignPlan, tronPayoutSignPlan } from "./signer/plans.js";
 import type { SignPlan } from "./signer/plan.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
@@ -2948,7 +2948,9 @@ export interface NairaRouteRequest {
 /** A payout from Celo's move to BNB Smart Chain, as approved. Amounts are base units: what's sent in Celo's USDT, what arrives in BNB Smart Chain's. */
 /** What the owner's page may sign for a quoted payment. Undefined where the page doesn't sign it yet. */
 function paymentSignPlan(id: string, q: QuoteRow): SignPlan | undefined {
-  if (q.payout_provider !== EVM_USDT_PROVIDER || !q.payout_chain || q.payout_estimated_out == null || q.payout_service_fee == null || !q.payout_fee_asset) return undefined;
+  if (q.payout_estimated_out == null || q.payout_service_fee == null) return undefined;
+  if (q.payout_provider === TRON_USDT_PROVIDER) return tronPayoutSignPlan(id, { recipient: q.destination, amount: q.payout_estimated_out, maxFee: q.payout_service_fee });
+  if (q.payout_provider !== EVM_USDT_PROVIDER || !q.payout_chain || !q.payout_fee_asset) return undefined;
   return evmPayoutSignPlan(id, { chain: q.payout_chain, recipient: q.destination, amount: q.payout_estimated_out, maxFee: q.payout_service_fee, feeAsset: q.payout_fee_asset });
 }
 

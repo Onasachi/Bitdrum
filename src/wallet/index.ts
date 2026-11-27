@@ -29,6 +29,24 @@ export async function createCustodialWallet(config: AppConfig, profile: WalletPr
   const { coingeckoPrices } = await import("./evm.js");
   const prices = coingeckoPrices();
   let wallet: WalletProvider = new CustodialBase(profile, async () => (await prices(["bitcoin"]))["bitcoin"] ?? 0);
+  if (config.tronUsdt && profile.tronAddress) {
+    try {
+      const { TronUsdt } = await import("./tron.js");
+      const { WithTronUsdt } = await import("./with-tron.js");
+      const tron = await TronUsdt.connect({
+        network: config.network,
+        remote: { owner: profile.tronAddress, page },
+        credentials: config.tronUsdt,
+        tronGridKey: config.tronUsdt.tronGridKey,
+        indexerKey: config.tronUsdt.indexerKey,
+        dataDir: config.dataDir,
+        log,
+      });
+      wallet = new WithTronUsdt(wallet, tron);
+    } catch (err) {
+      log?.(`Tron USDT balance unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   if (config.evmUsdt) wallet = await withEvmUsdt(wallet, config, { signer: new RemoteEvmSigner(profile.evmAddress, page) }, log);
   return wallet;
 }

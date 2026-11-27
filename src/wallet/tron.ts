@@ -4,6 +4,8 @@ import path from "node:path";
 import type { Network } from "../config.js";
 import { UserError, errorMessage } from "../errors.js";
 import { TRON_GASFREE_PINS } from "./pins.js";
+import type { PageSigner } from "../signer/remote.js";
+import type { ReadOnlyGasFree } from "./tron-remote.js";
 
 /**
  * A Tron USDT balance on Tether's WDK (`@tetherto/wdk-wallet-tron-gasfree`):
@@ -219,9 +221,13 @@ export class TronUsdt {
   }
 
   /** Derives the Tron account from the wallet's mnemonic (m/44'/195'/0'/0/0) and checks the provider supports USDT. */
-  static async connect(o: {
-    network: Network; mnemonic: string; credentials: GasFreeCredentials; dataDir: string; tronGridKey?: string; indexerKey?: string; log?: (m: string) => void;
-  }): Promise<TronUsdt> {
+  static async connect(
+    o: { network: Network; credentials: GasFreeCredentials; dataDir: string; tronGridKey?: string; indexerKey?: string; log?: (m: string) => void } & (
+      | { mnemonic: string }
+      /** A self-custodial wallet: no mnemonic here; the owner's page signs each GasFree permit. */
+      | { remote: { owner: string; page: PageSigner } }
+    ),
+  ): Promise<TronUsdt> {
     const net = TRON_NETWORKS[o.network];
     const request = gasFreeRequester(net, o.credentials);
     const [providers, tokens] = (await Promise.all([request("GET", "/api/v1/config/provider/all"), request("GET", "/api/v1/config/token/all")])) as [
@@ -232,8 +238,7 @@ export class TronUsdt {
     if (!serviceProvider) throw new Error("GasFree listed no service provider.");
     const listed = tokens.tokens?.find((t) => (net.usdt ? t.tokenAddress === net.usdt : t.symbol === "USDT"));
     if (!listed || listed.supported === false) throw new Error("GasFree doesn't support USDT on this network.");
-    const { default: WalletManagerTronGasfree } = await import("@tetherto/wdk-wallet-tron-gasfree");
-    const manager = new WalletManagerTronGasfree(o.mnemonic, {
+    const wdkConfig = {
       chainId: net.chainId,
       provider: net.rpc,
       gasFreeProvider: net.gasFree,
@@ -241,8 +246,18 @@ export class TronUsdt {
       gasFreeApiSecret: o.credentials.apiSecret,
       serviceProvider,
       verifyingContract: net.verifyingContract,
-    } as never);
-    const account = (await manager.getAccount(0)) as unknown as GasFreeAccount;
+    };
+    let account: GasFreeAccount;
+    if ("remote" in o) {
+      const { WalletAccountReadOnlyTronGasfree } = await import("@tetherto/wdk-wallet-tron-gasfree");
+      const { RemoteGasFreeAccount } = await import("./tron-remote.js");
+      const readOnly = new WalletAccountReadOnlyTronGasfree(o.remote.owner, wdkConfig as never) as unknown as ReadOnlyGasFree;
+      account = new RemoteGasFreeAccount(readOnly, o.remote.owner, { chainId: net.chainId, serviceProvider, verifyingContract: net.verifyingContract }, o.remote.page);
+    } else {
+      const { default: WalletManagerTronGasfree } = await import("@tetherto/wdk-wallet-tron-gasfree");
+      const manager = new WalletManagerTronGasfree(o.mnemonic, wdkConfig as never);
+      account = (await manager.getAccount(0)) as unknown as GasFreeAccount;
+    }
     if (typeof account._ownerAccount?.getAddress !== "function") throw new Error("This WDK Tron version isn't supported.");
     o.log?.(`Tron USDT (GasFree) connected (${o.network === "mainnet" ? "mainnet" : "Nile testnet"})`);
     const tronGrid = tronGridLookup(net, o.tronGridKey);

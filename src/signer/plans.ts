@@ -4,6 +4,7 @@
  * so the page's caps are the terms the human saw. Server side only.
  */
 import { gasToWei, usdtUnits } from "../wallet/evm.js";
+import { usdtToUnits } from "../wallet/tron.js";
 import { EVM_CHAINS } from "../wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "../wallet/swap-pairs.js";
 import type { BridgePlan, FeeChoice, NairaPayoutPlan, SwapPlan } from "../wallet/types.js";
@@ -62,6 +63,15 @@ export function evmPayoutSignPlan(id: string, q: { chain: string; recipient: str
     spends: [{ chainId: c.chainId, token: c.usdt, to: { address: q.recipient }, maxUnits: usdtUnits(q.amount, c.decimals).toString() }],
     gas: [gas(q.chain, q.feeAsset.trim().toUpperCase() === "USDT" ? "usdt" : "native", gasToWei(q.maxFee))],
   });
+}
+
+/**
+ * A Tron USDT payment through GasFree to an address the human saw. The caps
+ * are what the send uses: the amount in 6-decimal units and the approved fee
+ * (a re-quote that rose above it is refused before anything is signed).
+ */
+export function tronPayoutSignPlan(id: string, q: { recipient: string; amount: number; maxFee: number }, now = Date.now()): SignPlan {
+  return plan(id, 15 * MINUTE, now, { tron: [{ to: q.recipient, maxUnits: usdtToUnits(q.amount).toString(), maxFeeUnits: BigInt(Math.round(q.maxFee * 1e6)).toString() }] });
 }
 
 /** A swap inside the wallet: the approval to the venue, then the swap itself. */
