@@ -779,6 +779,28 @@ describe("the swap service", () => {
     expect(row?.other_tokens?.cNGN).toBeGreaterThan(28_000);
   });
 
+  it("gives the human a receipt once it has swapped, and the same one again from get_receipt", async () => {
+    const s = await service();
+    const q = await ready(s.svc.quoteSwap({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 }));
+    expect(() => s.svc.receipt(q.swap_id)).toThrow(/^No receipt yet: the swap is quoted\.$/);
+    const out = (await s.svc.swap(q.swap_id)) as { status: string; spent: string; received: string; tx_hash: string; receipt?: string };
+    expect(out.status).toBe("completed");
+    const receipt = s.svc.receipt(q.swap_id);
+    expect(out.receipt).toBe(receipt.text);
+    expect(receipt.text.split("\n").slice(0, 2)).toEqual(["Bitdrum swap receipt", "--------------------"]);
+    expect(receipt.text).toContain(`Swap ID    : ${q.swap_id}\n`);
+    expect(receipt.text).toContain("Network    : BNB Smart Chain\n");
+    // What the chain says moved, as the swap's status reports it.
+    expect(receipt.text).toContain(`You sold   : ${out.spent}\n`);
+    expect(receipt.text).toContain(`You got    : ${out.received}\n`);
+    expect(receipt.text).toMatch(/\nRate       : 1 USDT = [\d,]+(\.\d{1,4})? cNGN\n/);
+    expect(receipt.text).toMatch(/\nNetwork fee: [\d.]+ BNB\n/);
+    expect(receipt.text).toContain(`Transaction: ${out.tx_hash}\n`);
+    expect(receipt.text).toMatch(/\nApproved by: human \(passkey\)$/);
+    // A list of swaps stays short: receipts come one at a time.
+    expect(((await s.svc.swapStatus()) as { swaps: object[] }).swaps[0]).not.toHaveProperty("receipt");
+  });
+
   it("moves nothing if the human declines", async () => {
     const s = await service({ decline: true });
     const q = await ready(s.svc.quoteSwap({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 }));

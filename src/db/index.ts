@@ -130,6 +130,8 @@ export interface NairaPayoutRow {
   /** From USDT: the move and the swap it ran, once each started. */
   bridge_id?: string | null;
   swap_id?: string | null;
+  /** When the bank was paid, for its receipt. Null until then. Bitdrum's fee may go out later. */
+  finished_at?: number | null;
 }
 
 /** A swap inside this wallet. Token amounts are base units as decimal strings: they don't fit a double. */
@@ -162,6 +164,8 @@ export interface SwapRow {
   venue?: string;
   /** Uniswap only: the packed route the human approved. */
   route?: string | null;
+  /** When it completed, for its receipt. Null until then. */
+  finished_at?: number | null;
 }
 
 export type BridgeStatus = "quoted" | "awaiting_approval" | "starting" | "sending" | "bridging" | "completed" | "refund_pending" | "refunded" | "stuck" | "failed" | "expired";
@@ -201,6 +205,8 @@ export interface BridgeRow {
   created_at: number;
   expires_at: number;
   updated_at: number;
+  /** When it completed, for its receipt. Null until then. */
+  finished_at?: number | null;
 }
 
 export interface LimitsRow {
@@ -338,7 +344,8 @@ CREATE TABLE IF NOT EXISTS swaps (
   expires_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL,
   venue             TEXT NOT NULL DEFAULT 'textile',
-  route             TEXT
+  route             TEXT,
+  finished_at       INTEGER
 );
 CREATE INDEX IF NOT EXISTS swaps_status ON swaps(status);
 CREATE TABLE IF NOT EXISTS bridges (
@@ -367,7 +374,8 @@ CREATE TABLE IF NOT EXISTS bridges (
   error                TEXT,
   created_at           INTEGER NOT NULL,
   expires_at           INTEGER NOT NULL,
-  updated_at           INTEGER NOT NULL
+  updated_at           INTEGER NOT NULL,
+  finished_at          INTEGER
 );
 CREATE INDEX IF NOT EXISTS bridges_status ON bridges(status);
 
@@ -397,7 +405,8 @@ CREATE TABLE IF NOT EXISTS naira_payouts (
   error        TEXT,
   created_at   INTEGER NOT NULL,
   expires_at   INTEGER NOT NULL,
-  updated_at   INTEGER NOT NULL
+  updated_at   INTEGER NOT NULL,
+  finished_at  INTEGER
 );
 CREATE INDEX IF NOT EXISTS naira_payouts_status ON naira_payouts(status);
 -- Public addresses only: what a self-custodial wallet's server may know of it.
@@ -413,6 +422,9 @@ CREATE TABLE IF NOT EXISTS wallet_profile (
 `;
 
 export const now = (): number => Math.floor(Date.now() / 1000);
+
+/** A swap, move or payout's finish time is set by the update that first completes it, and never changed after. */
+const finishing = (fields: { status?: string }) => (fields.status === "completed" ? ["finished_at = COALESCE(finished_at, @updated_at)"] : []);
 
 /** Audit rows kept per wallet. */
 const AUDIT_ROWS = 20_000;
@@ -483,6 +495,13 @@ export class Store {
     const swapColumns = this.db.prepare("PRAGMA table_info(swaps)").all() as Array<{ name: string }>;
     if (!swapColumns.some((c) => c.name === "venue")) this.db.exec("ALTER TABLE swaps ADD COLUMN venue TEXT NOT NULL DEFAULT 'textile'");
     if (!swapColumns.some((c) => c.name === "route")) this.db.exec("ALTER TABLE swaps ADD COLUMN route TEXT");
+    // A receipt's finish time, set when a row first completes. Rows that completed before it existed take their last update.
+    for (const table of ["swaps", "bridges", "naira_payouts"] as const) {
+      const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (columns.some((c) => c.name === "finished_at")) continue;
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN finished_at INTEGER`);
+      this.db.exec(`UPDATE ${table} SET finished_at = updated_at WHERE status = 'completed'`);
+    }
     // Until 2026-11-25 the Paycrest tools' answers, and the bank named to compare_naira_routes, reached the audit log. Scrub what's left of them.
     this.db.exec(`UPDATE audit_log SET result = '(withheld)'
       WHERE ok = 1 AND result <> '(withheld)' AND tool IN ('find_usdt_naira_bank', 'compare_naira_routes', 'quote_usdt_naira_payout')`);
@@ -598,7 +617,7 @@ export class Store {
   updateSwap(id: string, fields: Partial<Omit<SwapRow, "id" | "created_at">>): void {
     const keys = Object.keys(fields);
     if (keys.length === 0) return;
-    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at"].join(", ");
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at", ...finishing(fields)].join(", ");
     this.db.prepare(`UPDATE swaps SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
   }
 
@@ -630,7 +649,7 @@ export class Store {
   updateBridge(id: string, fields: Partial<Omit<BridgeRow, "id" | "created_at">>): void {
     const keys = Object.keys(fields);
     if (keys.length === 0) return;
-    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at"].join(", ");
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at", ...finishing(fields)].join(", ");
     this.db.prepare(`UPDATE bridges SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
   }
 
@@ -690,7 +709,7 @@ export class Store {
   updateNairaPayout(id: string, fields: Partial<Omit<NairaPayoutRow, "id" | "created_at">>): void {
     const keys = Object.keys(fields);
     if (keys.length === 0) return;
-    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at"].join(", ");
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at", ...finishing(fields)].join(", ");
     this.db.prepare(`UPDATE naira_payouts SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
   }
 

@@ -599,6 +599,26 @@ describe("Bitdrum's fee on a payout", () => {
     expect(s.prompts).toHaveLength(1);
   });
 
+  it("gives a receipt once the bank is paid, with Bitdrum's fee and never the bank details", async () => {
+    const s = await setup({ fee: FEE });
+    const { q, out } = await start(s);
+    expect(out).not.toHaveProperty("receipt");
+    expect(() => s.svc.receipt(q.payout_id)).toThrow(/^No receipt yet: the payout is processing\.$/);
+    land(s);
+    const done = (await status(s, q.payout_id)) as FeeView & { receipt?: string };
+    const receipt = s.svc.receipt(q.payout_id).text;
+    expect(done.receipt).toBe(receipt);
+    expect(receipt.split("\n").slice(0, 2)).toEqual(["Bitdrum Naira payout receipt", "----------------------------"]);
+    expect(receipt).toContain("Paid by      : Busha, through Textile\n");
+    expect(receipt).toContain("You sent     : 10,000 cNGN on BNB Smart Chain\n");
+    expect(receipt).toContain(`Bank received: ${done.bank_gets}\n`);
+    expect(receipt).toContain("Bitdrum fee  : 25 cNGN, paid\n");
+    expect(receipt).toContain(`Reference    : Textile transfer ${done.textile_transfer_id}\n`);
+    expect(receipt).toMatch(/Bitdrum doesn't keep bank details/);
+    expect(receipt).not.toContain(HOLDER);
+    expect(receipt).not.toContain(ACCOUNT);
+  });
+
   for (const state of ["FAILED", "REFUNDED", "CANCELLED"]) {
     it(`never charges a payout that ends ${state}`, async () => {
       const s = await setup({ fee: FEE });
@@ -749,7 +769,8 @@ describe("Bitdrum's fee on a payout", () => {
     first.db.prepare("INSERT INTO naira_payouts (id, chain, send_units, min_kobo, amount_sats, max_fee, status, created_at, expires_at, updated_at) VALUES ('po_old', 'bsc', '1000000', '97', 1, '1', 'completed', 1, 2, 3)").run();
     first.close();
     const reopened = new Store(file);
-    expect(reopened.getNairaPayout("po_old")).toMatchObject({ bitdrum_fee: "0", bitdrum_fee_status: null, bitdrum_fee_tx: null });
+    // A payout that had completed takes its last update as its finish time, for its receipt.
+    expect(reopened.getNairaPayout("po_old")).toMatchObject({ bitdrum_fee: "0", bitdrum_fee_status: null, bitdrum_fee_tx: null, finished_at: 3 });
     expect(reopened.unsettledNairaPayouts()).toEqual([]);
     reopened.close();
   });

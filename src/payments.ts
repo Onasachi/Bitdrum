@@ -642,12 +642,14 @@ export class PaymentService {
         "check list_deposits and get_balance",
         async (approvedBy) => {
           const outcome = await wallet.claimDeposit(txid, vout, q.feeSats);
+          const claimed = outcome === "settled";
           return {
-            status: outcome === "settled" ? "claimed" : outcome,
+            status: claimed ? "claimed" : outcome,
             approved_by: approvedBy,
             credited_sats: q.creditSats,
             fee_sats: q.feeSats,
-            note: outcome === "settled" ? "The deposit is in the balance." : "The claim was submitted; it lands in the balance shortly.",
+            note: claimed ? "The deposit is in the balance." : "The claim was submitted; it lands in the balance shortly.",
+            ...(claimed ? { receipt: depositReceipt(txid, vout, q, approvedBy) } : {}),
           };
         },
       );
@@ -752,7 +754,7 @@ export class PaymentService {
     } finally {
       this.activeSwaps.delete(row.id);
     }
-    return this.swapView(store.getSwap(row.id)!);
+    return this.swapResult(store.getSwap(row.id)!);
   }
 
   /** One swap's status, or the most recent ones. */
@@ -764,7 +766,7 @@ export class PaymentService {
       if (!row) throw new UserError(`No swap ${id}.`);
       const swaps = ["awaiting_approval", "approving", "swapping"].includes(row.status) ? (await this.deps.wallet()).swaps : undefined;
       if (swaps) await this.reconcileSwap(row, swaps).catch((err) => this.deps.log?.(`reconciling swap ${id}: ${errorMessage(err)}`));
-      return this.swapView(store.getSwap(id)!);
+      return this.swapResult(store.getSwap(id)!);
     });
   }
 
@@ -893,7 +895,7 @@ export class PaymentService {
     } finally {
       this.activeBridges.delete(row.id);
     }
-    return this.bridgeView(store.getBridge(row.id)!);
+    return this.bridgeResult(store.getBridge(row.id)!);
   }
 
   /** One move's status, or the most recent ones. */
@@ -905,7 +907,7 @@ export class PaymentService {
       if (!row) throw new UserError(`No move ${id}.`);
       const bridges = BRIDGE_OPEN.has(row.status) ? (await this.deps.wallet()).bridges : undefined;
       if (bridges) await this.reconcileBridge(row, bridges).catch((err) => this.deps.log?.(`reconciling move ${id}: ${errorMessage(err)}`));
-      return this.bridgeView(store.getBridge(id)!);
+      return this.bridgeResult(store.getBridge(id)!);
     });
   }
 
@@ -1462,7 +1464,7 @@ export class PaymentService {
       store.updateNairaPayout(row.id, { approval: approvedBy });
       await this.sendNaira(payouts, row, plan, to);
       await this.collectNairaFee(row.id, payouts);
-      return this.nairaPayoutView(store.getNairaPayout(row.id)!);
+      return this.nairaResult(store.getNairaPayout(row.id)!);
     } finally {
       this.nairaRecipients.delete(row.id);
     }
@@ -1753,7 +1755,7 @@ export class PaymentService {
         const payouts = nairaEngine(await this.deps.wallet(), row);
         if (payouts) await this.reconcileNairaPayout(row, payouts).catch((err) => this.deps.log?.(`reconciling payout ${id}: ${errorMessage(err)}`));
       }
-      return this.nairaPayoutView(store.getNairaPayout(id)!);
+      return this.nairaResult(store.getNairaPayout(id)!);
     });
   }
 
@@ -2078,11 +2080,22 @@ export class PaymentService {
     });
   }
 
-  /** A sent payment's receipt, in the form of the balance it came from. */
-  receipt(paymentId: string) {
-    const p = this.getPaymentOrThrow(paymentId);
+  /**
+   * A finished transaction's receipt, by its id: a sent payment, a swap
+   * (sw_…), a move between networks (br_…) or a Naira payout (po_…). A
+   * payment's is in the form of the balance it came from.
+   */
+  receipt(id: string) {
+    const { store } = this.deps;
+    if (id.startsWith("sw_")) return this.swapReceipt(completed("swap", id, store.getSwap(id)));
+    if (id.startsWith("br_")) return this.bridgeReceipt(completed("move", id, store.getBridge(id)));
+    if (id.startsWith("po_")) return this.nairaReceipt(completed("payout", id, store.getNairaPayout(id)));
+    const p = this.getPaymentOrThrow(id);
     if (p.status !== "sent") throw new UserError(`No receipt yet: payment is ${p.status}${p.error ? ` (${p.error})` : ""}.`);
-    const q = this.deps.store.getQuote(p.quote_id)!;
+    return this.paymentReceipt(p, store.getQuote(p.quote_id)!);
+  }
+
+  private paymentReceipt(p: PaymentRow, q: QuoteRow) {
     const ledger = ledgerOf(q);
     return ledger === "bitcoin" ? this.bitcoinReceipt(p, q) : this.usdtReceipt(p, q, ledger);
   }
@@ -2163,6 +2176,109 @@ export class PaymentService {
       sent_at: p.sent_at ? iso(p.sent_at) : null,
       text: lines.join("\n"),
     };
+  }
+
+  /** A completed swap: what was sold and bought, the rate, the fees and the transaction. */
+  private swapReceipt(r: SwapRow) {
+    const venue = SWAP_VENUES[r.chain]!;
+    const sell = swapToken(venue, r.sell_symbol)!;
+    const buy = swapToken(venue, r.buy_symbol)!;
+    // The chain's logs give both amounts. Without them the quote's stand in, and the receipt says so.
+    const exact = r.sold_units !== null && r.bought_units !== null;
+    const soldUnits = BigInt(r.sold_units ?? r.sell_units);
+    const boughtUnits = BigInt(r.bought_units ?? r.quoted_buy_units);
+    const sold = `${fmtToken(soldUnits, sell.decimals)} ${sell.symbol}`;
+    const bought = `${fmtToken(boughtUnits, buy.decimals)} ${buy.symbol}`;
+    const uniswap = r.venue === "uniswap";
+    const fee = `${r.fee_paid !== null ? "" : "at most "}${fmtGas(Number(BigInt(r.fee_paid ?? r.max_fee)) / 1e18)} ${swapFeeAsset(r)}`;
+    const text = receiptText(
+      "Bitdrum swap receipt",
+      [
+        ["Swap ID", r.id],
+        ["Network", chainName(r.chain)],
+        ["Through", uniswap ? "Uniswap" : "Textile FX"],
+        ["You sold", `${sold}${exact ? "" : " (as quoted)"}`],
+        ["You got", `${bought}${exact ? "" : " (as quoted)"}`],
+        soldUnits > 0n && ["Rate", `1 ${sell.symbol} = ${fmtRate(boughtUnits, buy.decimals, soldUnits, sell.decimals)} ${buy.symbol}`],
+        uniswap
+          ? ["Pool fees", `${routeFees(r.route ?? "")}, included in the rate`]
+          : ["Textile fee", `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}, included in the rate`],
+        ["Network fee", fee],
+        r.swap_tx && ["Transaction", r.swap_tx],
+        ["Finished at", finishedAt(r)],
+        ["Approved by", approver(r.approval)],
+      ],
+      r.error ? [r.error] : [],
+    );
+    return { swap_id: r.id, chain: r.chain, sold, bought, network_fee: fee, tx_hash: r.swap_tx, finished_at: finishedAt(r), text };
+  }
+
+  /** A completed move: what left one network, what arrived on the other, the fees and the transactions. */
+  private bridgeReceipt(r: BridgeRow) {
+    const sentDecimals = EVM_CHAINS[r.from_chain]?.decimals ?? 6;
+    const gotDecimals = EVM_CHAINS[r.to_chain]?.decimals ?? 6;
+    const sent = `${fmtToken(BigInt(r.send_units), sentDecimals)} USDT`;
+    const got = r.received_units !== null ? `${fmtToken(BigInt(r.received_units), gotDecimals)} USDT` : `about ${fmtToken(BigInt(r.quoted_receive_units), gotDecimals)} USDT`;
+    const fee = `${r.fee_paid !== null ? "" : "at most "}${fmtGas(Number(BigInt(r.fee_paid ?? r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}`;
+    const text = receiptText("Bitdrum move receipt", [
+      ["Move ID", r.id],
+      ["Through", "Layerswap"],
+      ["You sent", `${sent} on ${chainName(r.from_chain)}`],
+      ["You got", `${got} on ${chainName(r.to_chain)}, at this same wallet's address`],
+      ["Move fee", `${fmtToken(BigInt(r.layerswap_fee_units), sentDecimals)} USDT to Layerswap, included`],
+      r.refuel === 1 && ["Gas bought", bridgeRefuelText(r)],
+      ["Network fee", fee],
+      r.layerswap_id && ["Reference", `Layerswap ${r.layerswap_id}`],
+      r.deposit_tx && ["Deposit tx", `${r.deposit_tx} on ${chainName(r.from_chain)}`],
+      r.output_tx && ["Delivery tx", `${r.output_tx} on ${chainName(r.to_chain)}`],
+      ["Finished at", finishedAt(r)],
+      ["Approved by", approver(r.approval)],
+    ]);
+    return { bridge_id: r.id, from_chain: r.from_chain, to_chain: r.to_chain, sent, got, network_fee: fee, finished_at: finishedAt(r), text };
+  }
+
+  /** A payout the bank has been paid: what left the wallet, what the bank received, the fees and the references. Never the account: Bitdrum doesn't keep it. */
+  private nairaReceipt(r: NairaPayoutRow) {
+    const paycrest = r.provider === "paycrest";
+    const sent = r.source_chain ? routeView(r).you_send : `${nairaToken(r, r.total_units ?? r.send_units)} on ${chainName(r.chain)}`;
+    const bank = r.target_kobo !== null ? fmtNaira(r.target_kobo) : `at least ${fmtNaira(r.min_kobo)}`;
+    const fee = r.fee_paid !== null ? `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${nairaGasAsset(r)}${r.source_chain ? ", for the payout itself. The move and the swap have their own receipts." : ""}` : undefined;
+    const text = receiptText(
+      "Bitdrum Naira payout receipt",
+      [
+        ["Payout ID", r.id],
+        ["Paid by", paycrest ? "Paycrest" : "Busha, through Textile"],
+        ["You sent", sent],
+        r.source_chain && ["Steps", routeSteps(r)],
+        paycrest && ["Converted", nairaToken(r, r.send_units)],
+        ["Bank received", bank],
+        BigInt(r.bitdrum_fee) > 0n && ["Bitdrum fee", `${nairaToken(r, r.bitdrum_fee)}, ${nairaFeeWords(r)}`],
+        r.bitdrum_fee_tx && ["Fee tx", r.bitdrum_fee_tx],
+        paycrest && ["Paycrest fee", nairaToken(r, paycrestFee(r))],
+        fee && ["Network fee", fee],
+        r.deposit_tx && ["Transaction", `${r.deposit_tx} on ${chainName(r.chain)}`],
+        r.textile_id && ["Reference", `${paycrest ? "Paycrest order" : "Textile transfer"} ${r.textile_id}`],
+        ["Finished at", finishedAt(r)],
+        ["Approved by", approver(r.approval)],
+      ],
+      ["Bitdrum doesn't keep bank details, so the account that was paid isn't shown here."],
+    );
+    return { payout_id: r.id, provider: r.provider, sent, bank_received: bank, finished_at: finishedAt(r), text };
+  }
+
+  /** A swap's view, with its receipt once it has completed, for the agent to show the user. */
+  private swapResult(r: SwapRow) {
+    return { ...this.swapView(r), ...(r.status === "completed" ? { receipt: this.swapReceipt(r).text } : {}) };
+  }
+
+  /** A move's view, with its receipt once it has completed. */
+  private bridgeResult(r: BridgeRow) {
+    return { ...this.bridgeView(r), ...(r.status === "completed" ? { receipt: this.bridgeReceipt(r).text } : {}) };
+  }
+
+  /** A payout's view, with its receipt once the bank has been paid. */
+  private nairaResult(r: NairaPayoutRow) {
+    return { ...this.nairaPayoutView(r), ...(r.status === "completed" ? { receipt: this.nairaReceipt(r).text } : {}) };
   }
 
   /** Whether this wallet has made any payment, from any balance. */
@@ -2609,7 +2725,15 @@ export class PaymentService {
   private view(p: PaymentRow, message?: string) {
     const q = this.deps.store.getQuote(p.quote_id)!;
     const ledger = ledgerOf(q);
-    const sent = { approval: p.approval, error: p.error, created_at: iso(p.created_at), sent_at: p.sent_at ? iso(p.sent_at) : null, ...(message ? { message } : {}) };
+    const sent = {
+      approval: p.approval,
+      error: p.error,
+      created_at: iso(p.created_at),
+      sent_at: p.sent_at ? iso(p.sent_at) : null,
+      ...(message ? { message } : {}),
+      // Once it's sent, its receipt comes with it, for the agent to show the user.
+      ...(p.status === "sent" ? { receipt: this.paymentReceipt(p, q).text } : {}),
+    };
     if (ledger !== "bitcoin") return { ...usdtListItem(p, q, this.payeeName(q) ?? null, ledger), ...sent };
     return {
       payment_id: p.id,
@@ -2791,6 +2915,73 @@ function usdtFee(paid: string | null, q: QuoteRow, ledger: UsdtLedger): string {
   if (ledger === "tron") return `${q.payout_service_fee} USDT (GasFree)`;
   if (paid !== null) return `${fmtGas(Number(BigInt(paid)) / 1e18)} ${q.payout_fee_asset}`;
   return `at most ${fmtGas(q.payout_service_fee)} ${q.payout_fee_asset}`;
+}
+
+type ReceiptRow = readonly [label: string, value: string];
+
+/** A receipt as text: its title, underlined, one aligned line for each row that applies, then any notes. */
+function receiptText(title: string, rows: ReadonlyArray<ReceiptRow | false | null | undefined | "">, notes: string[] = []): string {
+  const shown = rows.filter((row): row is ReceiptRow => Array.isArray(row));
+  const width = Math.max(...shown.map(([label]) => label.length));
+  return [title, "-".repeat(title.length), ...shown.map(([label, value]) => `${label.padEnd(width)}: ${value}`), ...(notes.length > 0 ? ["", ...notes] : [])].join("\n");
+}
+
+/** A swap, move or payout that has completed, or why it has no receipt yet. */
+function completed<R extends { status: string; error: string | null }>(what: string, id: string, row: R | undefined): R {
+  if (!row) throw new UserError(`No ${what} ${id}.`);
+  if (row.status !== "completed") throw new UserError(`No receipt yet: the ${what} is ${row.status}${row.error ? ` (${row.error})` : ""}.`);
+  return row;
+}
+
+/** When a swap, move or payout completed. A row from before finish times were kept has its last update. */
+const finishedAt = (r: { finished_at?: number | null; updated_at: number }) => iso(r.finished_at ?? r.updated_at);
+
+/** Who approved a swap, move, payout or deposit claim: the human, who is asked for every one. */
+const approver = (approval: string | null) => (approval ? `human (${approval})` : "human");
+
+/** What one unit of the token paid bought: 4 places, or 8 below 1. */
+function fmtRate(gotUnits: bigint, gotDecimals: number, paidUnits: bigint, paidDecimals: number): string {
+  const scale = 10n ** 8n;
+  const rate = (gotUnits * 10n ** BigInt(paidDecimals) * scale) / (paidUnits * 10n ** BigInt(gotDecimals));
+  return fmtToken(rate, 8, rate >= scale ? 4 : 8);
+}
+
+/** A payout from USDT's steps as they ran, with the move's and the swap's ids, which have their own receipts. */
+function routeSteps(r: NairaPayoutRow): string {
+  const steps = [
+    ...(r.source_chain === "celo" ? [`moved the USDT to BNB Smart Chain${r.bridge_id ? ` (${r.bridge_id})` : ""}`] : []),
+    `swapped it to cNGN${r.swap_id ? ` (${r.swap_id})` : ""}`,
+    "then Busha paid the bank",
+  ].join(", ");
+  return steps.charAt(0).toUpperCase() + steps.slice(1);
+}
+
+/** Where Bitdrum's fee on a delivered payout stands, in words. */
+function nairaFeeWords(r: NairaPayoutRow): string {
+  switch (nairaFeeState(r)) {
+    case "paid":
+      return "paid";
+    case "sending":
+      return "being sent";
+    case "not_collected":
+      return "not collected";
+    case "not_charged":
+      return "not charged, because the bank received less than you approved";
+    default:
+      return "due, now that the bank is paid";
+  }
+}
+
+/** A claimed on-chain deposit: what arrived, the fee to claim it, and what reached the balance. */
+function depositReceipt(txid: string, vout: number, q: { amountSats: number; feeSats: number; creditSats: number }, approvedBy: string): string {
+  return receiptText("Bitdrum deposit receipt", [
+    ["Deposit", `${txid}:${vout}`],
+    ["Amount", fmtSats(q.amountSats)],
+    ["Network fee", fmtSats(q.feeSats)],
+    ["Added", `${fmtSats(q.creditSats)} to the Bitcoin balance`],
+    ["Claimed at", iso(now())],
+    ["Approved by", approver(approvedBy)],
+  ]);
 }
 
 function bitcoinListItem(p: PaymentRow, q: QuoteRow, payee: string | null) {

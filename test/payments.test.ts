@@ -90,6 +90,15 @@ describe("payments with confirmation codes", () => {
     expect(receipt).toMatchObject({ balance: "bitcoin", preimage: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(receipt.text).toContain("Amaka <amaka@getalby.com>");
     expect(receipt.text).toContain("logo revisions");
+    // The receipt comes with the payment once it's sent, for the agent to show the human.
+    expect(pending).not.toHaveProperty("receipt");
+    expect(sent.receipt).toBe(receipt.text);
+  });
+
+  it("finds a receipt by any transaction's id, and says when there's none", () => {
+    expect(() => t.service.receipt("sw_missing")).toThrow(/^No swap sw_missing\.$/);
+    expect(() => t.service.receipt("br_missing")).toThrow(/^No move br_missing\.$/);
+    expect(() => t.service.receipt("po_missing")).toThrow(/^No payout po_missing\.$/);
   });
 
   it("cancels after three wrong codes and never sends", async () => {
@@ -593,7 +602,11 @@ describe("on-chain deposits", () => {
     const pending = await t.service.claimDeposit(txid, 0);
     expect(pending).toMatchObject({ status: "awaiting_confirmation" });
     expect(t.wallet.sats).toBe(0);
-    expect(await t.service.confirmAction(pending.action_id as string, t.channel.last!)).toMatchObject({ status: "claimed", credited_sats: 19_500 });
+    const claimed = await t.service.confirmAction(pending.action_id as string, t.channel.last!);
+    expect(claimed).toMatchObject({ status: "claimed", credited_sats: 19_500 });
+    expect(claimed.receipt).toMatch(
+      new RegExp(`^Bitdrum deposit receipt\\n-+\\nDeposit    : ${txid}:0\\nAmount     : 20,000 sats\\nNetwork fee: 500 sats\\nAdded      : 19,500 sats to the Bitcoin balance\\nClaimed at : \\S+\\nApproved by: human \\(code\\)$`),
+    );
     expect(t.wallet.sats).toBe(19_500);
     expect((await t.service.deposits()).deposits).toHaveLength(0);
   });

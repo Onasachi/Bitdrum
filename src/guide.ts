@@ -48,7 +48,9 @@ const MENU: Record<string, MenuOption> = {
   history: {
     option: "Receipts and history",
     say: "Show my recent payments",
-    what_happens: "Your payments with status, listed separately for your Bitcoin balance and your EVM USDT balance. A Bitcoin receipt shows sats, the fee and the Lightning proof of payment; an EVM receipt shows the USDT, the chain, the network fee and the transaction.",
+    what_happens:
+      "Your payments with status, listed separately for your Bitcoin balance and your EVM USDT balance. Every payment, swap, move between networks and Naira payout gets a receipt when it finishes. " +
+      "A Bitcoin receipt shows sats, the fee and the Lightning proof of payment; a USDT receipt shows the USDT, the chain, the network fee and the transaction.",
   },
   limits: {
     option: "Safety limits",

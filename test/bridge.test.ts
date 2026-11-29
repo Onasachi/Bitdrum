@@ -504,6 +504,25 @@ describe("following a move", () => {
     expect(s.store.getBridge(q.bridge_id)!.refuel_tx).toBe(REFUEL_HASH);
   });
 
+  it("gives a receipt once the USDT has arrived, and none before", async () => {
+    const s = await setup();
+    const { q } = await start(s);
+    expect(await status(s, q.bridge_id)).not.toHaveProperty("receipt");
+    expect(() => s.svc.receipt(q.bridge_id)).toThrow(/^No receipt yet: the move is bridging\.$/);
+    s.api.set({ status: "completed", transactions: [{ type: "output", status: "completed", transaction_hash: OUT_HASH }] });
+    s.bsc.paid(OUT_HASH, BSC.usdt, ME, parseUnits("9.449531", 18));
+    const done = await status(s, q.bridge_id);
+    expect(done.status).toBe("completed");
+    const receipt = s.svc.receipt(q.bridge_id).text;
+    expect(done.receipt).toBe(receipt);
+    expect(receipt.split("\n").slice(0, 2)).toEqual(["Bitdrum move receipt", "--------------------"]);
+    expect(receipt).toContain("You sent   : 10 USDT on Celo\n");
+    expect(receipt).toContain("You got    : 9.449531 USDT on BNB Smart Chain, at this same wallet's address\n");
+    expect(receipt).toMatch(/\nMove fee   : [\d.]+ USDT to Layerswap, included\n/);
+    expect(receipt).toContain(`Delivery tx: ${OUT_HASH} on BNB Smart Chain\n`);
+    expect(receipt).toMatch(/\nApproved by: human \(passkey\)$/);
+  });
+
   it("says so when the delivery paid less than approved", async () => {
     const s = await setup();
     const { q } = await start(s);
@@ -745,6 +764,17 @@ describe("a Naira payout from USDT, with one approval", () => {
     expect(r.bu.books[0]!.to).toEqual({ bankCode: GTB, bankName: "Guaranty Trust Bank", accountNumber: ACCOUNT, accountName: HOLDER });
     // It counts once against the spending limits, as a payout.
     expect(r.store.spentSince(0)).toBe(row.amount_sats);
+
+    // Once the bank is paid, the payout's receipt names each step, and the move and the swap have receipts of their own.
+    r.store.updateNairaPayout(q.payout_id, { status: "completed", target_kobo: "1350000" });
+    const receipt = r.svc.receipt(q.payout_id).text;
+    expect(receipt).toContain("You sent     : 10 USDT on Celo\n");
+    expect(receipt).toContain(`Steps        : Moved the USDT to BNB Smart Chain (${done.bridge_id}), swapped it to cNGN (${done.swap_id}), then Busha paid the bank\n`);
+    expect(receipt).toContain("Bank received: ₦13,500\n");
+    expect(receipt).not.toContain(HOLDER);
+    expect(receipt).not.toContain(ACCOUNT);
+    expect(r.svc.receipt(done.bridge_id).text).toMatch(/^Bitdrum move receipt\n/);
+    expect(r.svc.receipt(done.swap_id).text).toMatch(/^Bitdrum swap receipt\n/);
   });
 
   it("from BNB Smart Chain: one approval, then the swap and the payout", async () => {
