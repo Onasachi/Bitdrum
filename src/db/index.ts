@@ -135,27 +135,35 @@ export interface NairaPayoutRow {
 }
 
 /**
- * An airtime top-up: `paying` while the USDT goes to Cracked Studios, `paid`
- * once it has arrived, `buying` while FalconPay is asked, `processing` while
- * FalconPay delivers. A purchase that fails after the USDT arrived is
- * `refund_pending` until the USDT is back.
+ * A bill paid through FalconPay (airtime, data, TV or electricity): `paying`
+ * while the USDT goes to Cracked Studios, `paid` once it has arrived,
+ * `buying` while FalconPay is asked, `processing` while it delivers. A
+ * purchase that fails after the USDT arrived is `refund_pending` until the
+ * USDT is back.
  */
-export type AirtimeStatus = "quoted" | "awaiting_approval" | "paying" | "paid" | "buying" | "processing" | "completed" | "refund_pending" | "refunded" | "failed" | "expired";
+export type BillOrderStatus = "quoted" | "awaiting_approval" | "paying" | "paid" | "buying" | "processing" | "completed" | "refund_pending" | "refunded" | "failed" | "expired";
 
 /** States an order can't leave. */
-export const AIRTIME_FINAL: readonly AirtimeStatus[] = ["completed", "refunded", "failed", "expired"];
-/** FalconPay has the purchase, or none will be made: the phone number is dropped on reaching one of these. */
-const AIRTIME_DONE_WITH_PHONE: readonly AirtimeStatus[] = [...AIRTIME_FINAL, "processing", "refund_pending"];
+export const BILL_FINAL: readonly BillOrderStatus[] = ["completed", "refunded", "failed", "expired"];
+/** FalconPay has the purchase, or none will be made: the account and phone numbers are dropped on reaching one of these. */
+const BILL_DONE_WITH_ACCOUNT: readonly BillOrderStatus[] = [...BILL_FINAL, "processing", "refund_pending"];
 
-export interface AirtimeRow {
+export interface BillRow {
   id: string;
-  /** mtn, airtel, glo or 9mobile. */
-  network: string;
+  /** airtime, data, tv or electricity. */
+  product: string;
+  /** FalconPay's id for the provider, and the name shown for it. */
   service_id: string;
-  /** The number topped up, as 11 digits. Kept only until FalconPay has the purchase: null once it has, or the order has ended or is being refunded. */
-  phone: string | null;
-  phone_ending: string;
-  /** The airtime's face value. */
+  provider_name: string;
+  /** A data or TV plan's code, or an electricity meter's type (prepaid or postpaid), and the plan's name. */
+  variation: string | null;
+  plan_name: string | null;
+  /** The phone, smartcard or meter number. Kept only until FalconPay has the purchase: null once it has, or the order has ended or is being refunded. */
+  account: string | null;
+  account_ending: string;
+  /** TV and electricity: the customer's mobile number, which FalconPay requires. Kept as long as `account`. */
+  contact_phone: string | null;
+  /** The bill's face value. */
   naira_kobo: string;
   chain: string;
   /** USDT the wallet pays, in that chain's base units, and its decimals. */
@@ -163,7 +171,7 @@ export interface AirtimeRow {
   decimals: number;
   /** Naira per USDT the price was worked out at. */
   rate: string;
-  /** Cracked Studios' airtime wallet, which receives the USDT. */
+  /** Cracked Studios' bills wallet, which receives the USDT. */
   pay_to: string;
   /** This wallet's EVM address, which pays and gets any refund. */
   payer: string;
@@ -174,7 +182,7 @@ export interface AirtimeRow {
   /** Its value when quoted, counted against the spending limits. */
   amount_sats: number;
   amount_usd: number | null;
-  status: AirtimeStatus;
+  status: BillOrderStatus;
   approval: string | null;
   pay_tx: string | null;
   fee_paid: string | null;
@@ -182,6 +190,9 @@ export interface AirtimeRow {
   falcon_ref: string | null;
   debit_kobo: string | null;
   discount_kobo: string | null;
+  /** Prepaid electricity: the token to enter on the meter, and its units (kWh). */
+  token: string | null;
+  energy: string | null;
   /** Purchase requests made, and when the next may go. */
   attempts: number;
   next_try_at: number | null;
@@ -468,13 +479,17 @@ CREATE TABLE IF NOT EXISTS naira_payouts (
   finished_at  INTEGER
 );
 CREATE INDEX IF NOT EXISTS naira_payouts_status ON naira_payouts(status);
--- The full phone number stays only until FalconPay has the purchase; after that just its last four digits.
-CREATE TABLE IF NOT EXISTS airtime_orders (
+-- Account and phone numbers stay only until FalconPay has the purchase; after that just the account's last four digits.
+CREATE TABLE IF NOT EXISTS bill_orders (
   id            TEXT PRIMARY KEY,
-  network       TEXT NOT NULL,
+  product       TEXT NOT NULL,
   service_id    TEXT NOT NULL,
-  phone         TEXT,
-  phone_ending  TEXT NOT NULL,
+  provider_name TEXT NOT NULL,
+  variation     TEXT,
+  plan_name     TEXT,
+  account       TEXT,
+  account_ending TEXT NOT NULL,
+  contact_phone TEXT,
   naira_kobo    TEXT NOT NULL,
   chain         TEXT NOT NULL,
   units         TEXT NOT NULL,
@@ -494,6 +509,8 @@ CREATE TABLE IF NOT EXISTS airtime_orders (
   falcon_ref    TEXT,
   debit_kobo    TEXT,
   discount_kobo TEXT,
+  token         TEXT,
+  energy        TEXT,
   attempts      INTEGER NOT NULL DEFAULT 0,
   next_try_at   INTEGER,
   refund_tx     TEXT,
@@ -503,7 +520,7 @@ CREATE TABLE IF NOT EXISTS airtime_orders (
   updated_at    INTEGER NOT NULL,
   finished_at   INTEGER
 );
-CREATE INDEX IF NOT EXISTS airtime_orders_status ON airtime_orders(status);
+CREATE INDEX IF NOT EXISTS bill_orders_status ON bill_orders(status);
 -- Public addresses only: what a self-custodial wallet's server may know of it.
 CREATE TABLE IF NOT EXISTS wallet_profile (
   id           INTEGER PRIMARY KEY CHECK (id = 1),
@@ -602,6 +619,18 @@ export class Store {
       WHERE ok = 1 AND result <> '(withheld)' AND tool IN ('find_usdt_naira_bank', 'compare_naira_routes', 'quote_usdt_naira_payout')`);
     this.db.exec(`UPDATE audit_log SET args_json = json_set(args_json, '$.bank', '***')
       WHERE args_json LIKE '%"bank"%' AND json_valid(args_json) AND json_type(args_json, '$.bank') = 'text' AND json_extract(args_json, '$.bank') <> '***'`);
+    // Airtime orders from before bills: the same orders, in the table every bill now uses.
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'airtime_orders'").get()) {
+      this.db.transaction(() => {
+        this.db.exec(`INSERT OR IGNORE INTO bill_orders (id, product, service_id, provider_name, variation, plan_name, account, account_ending, contact_phone, naira_kobo, chain, units, decimals, rate,
+            pay_to, payer, max_fee, fee_asset, fee_in, amount_sats, amount_usd, status, approval, pay_tx, fee_paid, falcon_ref, debit_kobo, discount_kobo, token, energy,
+            attempts, next_try_at, refund_tx, error, created_at, expires_at, updated_at, finished_at)
+          SELECT id, 'airtime', service_id, CASE network WHEN 'mtn' THEN 'MTN' WHEN 'airtel' THEN 'Airtel' WHEN 'glo' THEN 'Glo' ELSE network END, NULL, NULL, phone, phone_ending, NULL, naira_kobo, chain, units, decimals, rate,
+            pay_to, payer, max_fee, fee_asset, fee_in, amount_sats, amount_usd, status, approval, pay_tx, fee_paid, falcon_ref, debit_kobo, discount_kobo, NULL, NULL,
+            attempts, next_try_at, refund_tx, error, created_at, expires_at, updated_at, finished_at FROM airtime_orders`);
+        this.db.exec("DROP TABLE airtime_orders");
+      })();
+    }
     this.db
       .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
       .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);
@@ -651,7 +680,7 @@ export class Store {
     this.db.prepare("DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?").run(AUDIT_ROWS);
     this.db.prepare("DELETE FROM swaps WHERE status IN ('quoted', 'expired') AND created_at < ?").run(now() - 7 * 86_400);
     this.db.prepare("DELETE FROM bridges WHERE status IN ('quoted', 'expired') AND created_at < ?").run(now() - 7 * 86_400);
-    this.db.prepare("DELETE FROM airtime_orders WHERE status IN ('quoted', 'expired') AND created_at < ?").run(now() - 7 * 86_400);
+    this.db.prepare("DELETE FROM bill_orders WHERE status IN ('quoted', 'expired') AND created_at < ?").run(now() - 7 * 86_400);
   }
 
   close(): void {
@@ -820,56 +849,56 @@ export class Store {
       .all() as NairaPayoutRow[];
   }
 
-  // airtime
+  // bills
 
-  insertAirtime(r: AirtimeRow): void {
+  insertBill(r: BillRow): void {
     const keys = Object.keys(r);
-    this.db.prepare(`INSERT INTO airtime_orders (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(r);
+    this.db.prepare(`INSERT INTO bill_orders (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(r);
   }
 
-  getAirtime(id: string): AirtimeRow | undefined {
-    return this.db.prepare("SELECT * FROM airtime_orders WHERE id = ?").get(id) as AirtimeRow | undefined;
+  getBill(id: string): BillRow | undefined {
+    return this.db.prepare("SELECT * FROM bill_orders WHERE id = ?").get(id) as BillRow | undefined;
   }
 
-  /** Atomically moves an order between statuses. False if it wasn't in `from`, so two runs can't both take it. A state no purchase can follow drops the phone number. */
-  transitionAirtime(id: string, from: AirtimeStatus, to: AirtimeStatus): boolean {
-    const drop = AIRTIME_DONE_WITH_PHONE.includes(to) ? ", phone = NULL" : "";
-    return this.db.prepare(`UPDATE airtime_orders SET status = ?, updated_at = ?${drop} WHERE id = ? AND status = ?`).run(to, now(), id, from).changes === 1;
+  /** Atomically moves an order between statuses. False if it wasn't in `from`, so two runs can't both take it. A state no purchase can follow drops the account and phone numbers. */
+  transitionBill(id: string, from: BillOrderStatus, to: BillOrderStatus): boolean {
+    const drop = BILL_DONE_WITH_ACCOUNT.includes(to) ? ", account = NULL, contact_phone = NULL" : "";
+    return this.db.prepare(`UPDATE bill_orders SET status = ?, updated_at = ?${drop} WHERE id = ? AND status = ?`).run(to, now(), id, from).changes === 1;
   }
 
-  updateAirtime(id: string, fields: Partial<Omit<AirtimeRow, "id" | "created_at">>): void {
-    const keys = Object.keys(fields).filter((k) => k !== "updated_at" && k !== "phone");
-    const drop = fields.status !== undefined && AIRTIME_DONE_WITH_PHONE.includes(fields.status) ? ["phone = NULL"] : [];
+  updateBill(id: string, fields: Partial<Omit<BillRow, "id" | "created_at" | "account" | "contact_phone">>): void {
+    const keys = Object.keys(fields).filter((k) => k !== "updated_at" && k !== "account" && k !== "contact_phone");
+    const drop = fields.status !== undefined && BILL_DONE_WITH_ACCOUNT.includes(fields.status) ? ["account = NULL", "contact_phone = NULL"] : [];
     if (keys.length === 0 && drop.length === 0) return;
     const set = [...keys.map((k) => `${k} = @${k}`), "updated_at = @updated_at", ...finishing(fields), ...drop].join(", ");
-    this.db.prepare(`UPDATE airtime_orders SET ${set} WHERE id = @id`).run({ ...Object.fromEntries(keys.map((k) => [k, fields[k as keyof typeof fields]])), updated_at: now(), id });
+    this.db.prepare(`UPDATE bill_orders SET ${set} WHERE id = @id`).run({ ...Object.fromEntries(keys.map((k) => [k, fields[k as keyof typeof fields]])), updated_at: now(), id });
   }
 
-  listAirtime(limit: number): AirtimeRow[] {
-    return this.db.prepare("SELECT * FROM airtime_orders WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as AirtimeRow[];
+  listBills(limit: number): BillRow[] {
+    return this.db.prepare("SELECT * FROM bill_orders WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as BillRow[];
   }
 
   /** Orders whose outcome isn't final yet. */
-  unsettledAirtime(): AirtimeRow[] {
-    return this.db.prepare("SELECT * FROM airtime_orders WHERE status IN ('awaiting_approval', 'paying', 'paid', 'buying', 'processing', 'refund_pending')").all() as AirtimeRow[];
+  unsettledBills(): BillRow[] {
+    return this.db.prepare("SELECT * FROM bill_orders WHERE status IN ('awaiting_approval', 'paying', 'paid', 'buying', 'processing', 'refund_pending')").all() as BillRow[];
   }
 
-  /** Airtime bought since `since`, in kobo. An order that failed, expired or was refunded doesn't count. */
-  airtimeSince(since: number, excludeId = ""): bigint {
+  /** Spent on bills since `since`, in kobo. An order that failed, expired or was refunded doesn't count. */
+  billsSince(since: number, excludeId = ""): bigint {
     const rows = this.db
-      .prepare("SELECT naira_kobo FROM airtime_orders WHERE status IN ('paying', 'paid', 'buying', 'processing', 'completed', 'refund_pending') AND created_at >= ? AND id != ?")
-      .all(since, excludeId) as Array<Pick<AirtimeRow, "naira_kobo">>;
+      .prepare("SELECT naira_kobo FROM bill_orders WHERE status IN ('paying', 'paid', 'buying', 'processing', 'completed', 'refund_pending') AND created_at >= ? AND id != ?")
+      .all(since, excludeId) as Array<Pick<BillRow, "naira_kobo">>;
     return rows.reduce((sum, r) => sum + BigInt(r.naira_kobo), 0n);
   }
 
   /** Starts paying for an approved order if it fits the cap. One write transaction, so two approvals can't both take the last of it. */
-  startAirtime(id: string, capKobo: bigint, since: number): "started" | "over_cap" | "not_waiting" {
+  startBill(id: string, capKobo: bigint, since: number): "started" | "over_cap" | "not_waiting" {
     return this.db
       .transaction((): "started" | "over_cap" | "not_waiting" => {
-        const r = this.getAirtime(id);
+        const r = this.getBill(id);
         if (r?.status !== "awaiting_approval") return "not_waiting";
-        if (this.airtimeSince(since, id) + BigInt(r.naira_kobo) > capKobo) return "over_cap";
-        return this.transitionAirtime(id, "awaiting_approval", "paying") ? "started" : "not_waiting";
+        if (this.billsSince(since, id) + BigInt(r.naira_kobo) > capKobo) return "over_cap";
+        return this.transitionBill(id, "awaiting_approval", "paying") ? "started" : "not_waiting";
       })
       .immediate();
   }
@@ -976,14 +1005,14 @@ export class Store {
          WHERE status IN ('moving', 'swapping', 'booking', 'sending', 'processing', 'refund_pending', 'completed') AND created_at >= ? AND id != ?`,
       )
       .get(since, excludePaymentId) as { total: number };
-    // So does airtime, until its USDT comes back.
-    const airtime = this.db
+    // So do bills, until their USDT comes back.
+    const bills = this.db
       .prepare(
-        `SELECT COALESCE(SUM(amount_sats), 0) AS total FROM airtime_orders
+        `SELECT COALESCE(SUM(amount_sats), 0) AS total FROM bill_orders
          WHERE status IN ('paying', 'paid', 'buying', 'processing', 'completed', 'refund_pending') AND created_at >= ? AND id != ?`,
       )
       .get(since, excludePaymentId) as { total: number };
-    return row.total + payouts.total + airtime.total;
+    return row.total + payouts.total + bills.total;
   }
 
   // limits

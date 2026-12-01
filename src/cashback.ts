@@ -26,7 +26,7 @@ import type { IncomingPayment, WalletProvider } from "./wallet/types.js";
  * searching their transfer logs. A deposit earns cashback when Bitdrum sees it
  * within a day of it arriving. These aren't deposits: conversions between the
  * wallet's own balances, anything arriving in the wallet's own transactions
- * (swap proceeds), refunds from senders Bitdrum knows (airtime refunds among
+ * (swap proceeds), refunds from senders Bitdrum knows (bill refunds among
  * them), and cashback itself.
  *
  * One SQLite ledger serves the whole server, because the daily limit spans
@@ -367,7 +367,7 @@ export interface CashbackOptions {
   chains: Readonly<Record<string, { scan: ScanChain; reader: ChainReader }>>;
   /** USDT per token at the market, for deposits that aren't dollars. */
   price?: (chain: string, symbol: string) => Promise<number>;
-  /** Bitdrum's own wallets whose transfers aren't deposits, such as airtime refunds. */
+  /** Bitdrum's own wallets whose transfers aren't deposits, such as bill refunds. */
   knownSenders?: readonly string[];
   now?: () => number;
   log?: (msg: string) => void;
@@ -412,7 +412,7 @@ export class CashbackProgram {
       throw new Error(`the cashback key opened ${evm.address}, not the expected ${rules.address}`);
     }
     const chains = Object.fromEntries((config.evmUsdt?.chains ?? []).filter((id) => SCAN_CHAINS[id]).map((id) => [id, { scan: SCAN_CHAINS[id]!, reader: rpcReader(SCAN_CHAINS[id]!.rpc) }]));
-    const knownSenders = config.airtime ? [config.airtime.address] : [];
+    const knownSenders = config.bills ? [config.bills.address] : [];
     const program = new CashbackProgram({ rules, dataDir, payer: evmPayer(evm), chains, price: marketUsd, knownSenders, log });
     log(`Cashback on: ${rules.usd} USDT on Celo per deposit of $${rules.minDepositUsd} or more, paid from ${evm.address}`);
     void program.o.payer.balance().then(

@@ -8,7 +8,7 @@ import { UserError, errorMessage } from "./errors.js";
 import { PasskeyBridge, type Prompt } from "./passkey/bridge.js";
 import { PasskeyKeys, approvalKeyHash, checkApproval, identifyPasskey, olderRecoveryParams, readPasskeyRecord, recoveryParams, recoveryRecord, sameApprovalKey, updatePasskeyRecord, type PasskeyIdentity } from "./passkey/index.js";
 import type { RecoverySource } from "./passkey/recovery.js";
-import type { AirtimeDesk } from "./airtime.js";
+import type { BillDesk } from "./bills.js";
 import type { CashbackProgram } from "./cashback.js";
 import { createRuntime, log, type Runtime } from "./runtime.js";
 import type { WalletSource } from "./totals.js";
@@ -129,8 +129,8 @@ export interface HubOptions {
   idleMs: number;
   /** Cashback on users' deposits. The operator's own wallet doesn't earn it. */
   cashback?: CashbackProgram;
-  /** Airtime that Cracked Studios sells for USDT, for every wallet it allows. */
-  airtime?: AirtimeDesk;
+  /** Bills that Cracked Studios pays for USDT, for every wallet it allows. */
+  bills?: BillDesk;
 }
 
 interface Active {
@@ -207,8 +207,8 @@ export class Hub {
     this.slots++;
     try {
       const cashback = id === OWNER_ID ? undefined : this.opts.cashback;
-      const airtime = this.opts.airtime;
-      const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id), hostedUser: id }, { origin: this.opts.origin, signup, ...(cashback ? { cashback } : {}), ...(airtime ? { airtime } : {}) });
+      const bills = this.opts.bills;
+      const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id), hostedUser: id }, { origin: this.opts.origin, signup, ...(cashback ? { cashback } : {}), ...(bills ? { bills } : {}) });
       if (rt.passkeys) this.bridges.set(rt.passkeys.bridge.sessionToken, rt.passkeys.bridge);
       this.active.set(id, { rt, lastUsed: Date.now(), onEvict: new Set() });
       return rt;
@@ -243,7 +243,7 @@ export class Hub {
     return fs.existsSync(file(OWNER_ID)) ? [{ file: file(OWNER_ID), createdAt: null, lastSeenAt: null }, ...users] : users;
   }
 
-  /** Every wallet's user id and records file, for the Paycrest and airtime checks. Opens no wallet. */
+  /** Every wallet's user id and records file, for the Paycrest and bills checks. Opens no wallet. */
   walletFiles(): Array<{ id: string; file: string }> {
     const file = (id: string) => path.join(this.userDir(id), "lightpay.db");
     const ids = this.registry.accountDates().map((u) => u.id);

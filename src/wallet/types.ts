@@ -565,7 +565,7 @@ export interface WalletProvider {
   readonly usdtNairaPayouts?: UsdtNairaApi;
   /** Moves USDT between Celo and BNB Smart Chain, when enabled. */
   readonly bridges?: BridgeApi;
-  /** The EVM USDT balance itself, when enabled: airtime is paid straight from it. */
+  /** The EVM USDT balance itself, when enabled: bills are paid straight from it. */
   readonly evm?: EvmUsdt;
   /** `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls. */
   getBalance(opts?: { ownBalances?: boolean }): Promise<Balance>;

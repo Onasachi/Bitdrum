@@ -83,7 +83,7 @@
     <ul>
       <li>Your wallet key comes from your passkey and is never saved. While your wallet is unlocked, our server holds it in memory to sign payments.</li>
       <li>We ask for your name, email, phone, date of birth and home address only if you send Naira to a bank. We pass them to Textile and Busha and keep none of them.</li>
-      <li>If you buy airtime, we keep the phone number only until the airtime is bought. After that we keep just its last four digits.</li>
+      <li>If you pay a bill, we keep the phone, smartcard or meter number only until the bill is paid. After that we keep just its last four digits, and a prepaid meter's token for your receipt.</li>
       <li>We don't sell your data, and we don't use ads or outside analytics or tracking tools. We add up payment records into business totals that list no individual wallet.</li>
       <li>To see, correct or delete your data, email <a href="mailto:supports@crackedstudios.xyz">supports@crackedstudios.xyz</a>.</li>
     </ul>
@@ -147,7 +147,7 @@
       </article>
       <article class="card">
         <h3>Activity log</h3>
-        <p>A record of what your AI app asked your wallet to do, and the result. Approval codes, page links, bank details and the phone numbers you top up are removed from it.</p>
+        <p>A record of what your AI app asked your wallet to do, and the result. Approval codes, page links, bank details and the phone, smartcard and meter numbers on your bills are removed from it.</p>
         <dl>
           <dt>Why</dt><dd>To keep your wallet secure and look into problems.</dd>
           <dt>Legal basis</dt><dd>Legitimate interests: security and preventing fraud.</dd>
@@ -191,12 +191,12 @@
         </dl>
       </article>
       <article class="card key">
-        <h3>Phone numbers you top up with airtime</h3>
-        <p>The Nigerian mobile number, its network, the airtime amount and the USDT you paid for it, with the transaction and FalconPay's references.</p>
+        <h3>Bills you pay</h3>
+        <p>For airtime and data, the Nigerian mobile number. For TV, the smartcard number. For electricity, the meter number and whether it's prepaid. Also the provider, the plan or amount, the USDT you paid, the transaction and FalconPay's references, and a prepaid meter's token and units. For TV and electricity, your mobile number too, because FalconPay requires one.</p>
         <dl>
-          <dt>Why</dt><dd>To buy the airtime you asked for, follow it until it's delivered, and give your USDT back if it can't be.</dd>
-          <dt>Legal basis</dt><dd>Contract: we need it to sell you the airtime.</dd>
-          <dt>Kept</dt><dd><strong>The full number only until FalconPay has the purchase</strong>, or until the order ends without one. After that we keep only its last four digits, with the order's amounts and references, until you ask us to delete your account.</dd>
+          <dt>Why</dt><dd>To pay the bill you asked for, follow it until it's delivered, show you the token, and give your USDT back if it can't be paid.</dd>
+          <dt>Legal basis</dt><dd>Contract: we need it to pay the bill for you.</dd>
+          <dt>Kept</dt><dd><strong>The full account number and your mobile number only until FalconPay has the purchase</strong>, or until the order ends without one. After that we keep only the account's last four digits, with the order's amounts, references and any token, until you ask us to delete your account. For TV and electricity, the provider checks the account and gives a name for it. We show that name on your approval screen only, and don't keep it.</dd>
         </dl>
       </article>
       <article class="card">
@@ -234,7 +234,7 @@
 
   <section>
     <h2 id="ai">4. Your AI app</h2>
-    <p>Bitdrum works through an AI app such as Claude. That app sees what you type and what Bitdrum returns to it: your balances, payment history, payee names, any bank account number you give it and any phone number you ask it to top up. It doesn't receive the details you enter on Bitdrum's payout form. Your AI provider handles this data under its own privacy policy.</p>
+    <p>Bitdrum works through an AI app such as Claude. That app sees what you type and what Bitdrum returns to it: your balances, payment history, payee names, any bank account number you give it, and any phone, smartcard or meter number you ask it to pay a bill for. It doesn't receive the details you enter on Bitdrum's payout form. Your AI provider handles this data under its own privacy policy.</p>
   </section>
 
   <section>
@@ -244,7 +244,7 @@
       <li><strong><a href="https://textilecredit.com" rel="noopener">Textile</a></strong> provides swaps and Naira payouts. It receives your wallet address, amounts, your payout details and the recipient's bank details.</li>
       <li><strong>Busha Digital Limited</strong>, in Nigeria, pays the bank. It receives your payout details, the recipient's bank details, and the ID and selfie you give on its verification page. Its identity provider, Sumsub, runs that page. Read <a href="https://busha.io/privacy-policy" rel="noopener">Busha's privacy policy</a>.</li>
       <li><strong>Paycrest</strong>, if you send USDT to a Nigerian bank through it, receives the amount, your wallet address and the recipient's bank details, and passes them to the payout provider that pays the bank.</li>
-      <li><strong>FalconPay</strong>, if you buy airtime, receives the phone number, its network and the amount, and has the mobile network deliver the airtime. Cracked Studios buys it from its own FalconPay account, after your USDT has reached Cracked Studios' airtime wallet.</li>
+      <li><strong>FalconPay</strong>, if you pay a bill, receives the phone, smartcard or meter number, the provider, the plan or amount and, for TV and electricity, your mobile number. It passes them to the provider that delivers: the mobile network, the TV provider or the electricity distribution company. Cracked Studios pays from its own FalconPay account, after your USDT has reached Cracked Studios' bills wallet.</li>
       <li><strong><a href="https://layerswap.io" rel="noopener">Layerswap</a></strong>, if you move USDT between Celo and BNB Smart Chain, receives your wallet address and the amount. It holds the USDT for the seconds it takes to move it.</li>
       <li><strong>Breez, its cross-chain payment partners, and the Spark and Lightning networks</strong> move your Bitcoin and cross-chain payments. They see amounts, destinations and wallet identifiers.</li>
       <li><strong>Blockchains and their node providers</strong>, such as BNB Chain and Celo, record stablecoin payments. Your wallet address and transactions on them are public and permanent.</li>

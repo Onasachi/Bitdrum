@@ -128,15 +128,15 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
         return undefined;
       })
     : undefined;
-  // Airtime that can't start stays off, like cashback. Its desk reads users' records through the hub, made just below.
-  const airtime = config.airtime
-    ? await (await import("./airtime.js")).AirtimeDesk.open(config, { files: () => hub.walletFiles(), withStore: (id, work) => hub.withStore(id, work) }, log).catch((err) => {
-        log(`Airtime is off: ${errorMessage(err)}`);
+  // Bills that can't start stay off, like cashback. Their desk reads users' records through the hub, made just below.
+  const bills = config.bills
+    ? await (await import("./bills.js")).BillDesk.open(config, { files: () => hub.walletFiles(), withStore: (id, work) => hub.withStore(id, work) }, log).catch((err) => {
+        log(`Bills are off: ${errorMessage(err)}`);
         return undefined;
       })
     : undefined;
-  // Runtimes only need the desk, not the airtime wallet's key.
-  const hub = new Hub({ ...config, airtime: undefined }, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs, ...(cashback ? { cashback } : {}), ...(airtime ? { airtime } : {}) });
+  // Runtimes only need the desk, not the bills wallet's key.
+  const hub = new Hub({ ...config, bills: undefined }, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs, ...(cashback ? { cashback } : {}), ...(bills ? { bills } : {}) });
   const sessions = new Map<string, McpSession>();
   // Reserve before opening a runtime or connecting a transport. Opening and
   // closing transports both consume capacity until their cleanup completes.
@@ -188,7 +188,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       })
     : undefined;
 
-  const airtimeEvents = airtime?.webhook();
+  const billEvents = bills?.webhook();
 
   // Paycrest's webhook needs its API secret. Open payouts are checked every minute either way.
   const paycrestWatch = config.paycrest
@@ -294,7 +294,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       return;
     }
     if (p === "/webhooks/paycrest" && paycrestEvents) return paycrestEvents(req, res);
-    if (p === "/webhooks/falconpay" && airtimeEvents) return airtimeEvents(req, res);
+    if (p === "/webhooks/falconpay" && billEvents) return billEvents(req, res);
     if (admin && p === "/admin") {
       // A browser reuses a password for everything at or below the folder that asked for it.
       // Asking from /admin/ keeps the key off every other Bitdrum request.
@@ -379,7 +379,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
   server.on("close", () => {
     paycrestWatch?.stop();
     cashback?.stop();
-    airtime?.stop();
+    bills?.stop();
   });
   await new Promise<void>((resolve) => server.listen(opts.port, opts.host ?? "0.0.0.0", resolve));
   log(`HTTP server on :${opts.port}, home page ${opts.origin}`);
