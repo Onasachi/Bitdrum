@@ -67,6 +67,11 @@ const MENU: Record<string, MenuOption> = {
     say: "Send 10 USDT to my GTBank account as Naira",
     what_happens: "The first time, you give Busha your details on your Bitdrum page and verify your ID on Busha's own page, where your agent can't see them. Then it checks the account, and you approve once with Face ID, seeing the account holder's name, the least the bank receives and every fee. Bitdrum then moves your USDT to BNB Smart Chain if it's on Celo, swaps it to cNGN and pays the bank by itself. It keeps the amounts and transaction hashes, not your personal or bank details.",
   },
+  airtime: {
+    option: "Buy airtime",
+    say: "Buy ₦1,000 MTN airtime for 08031234567",
+    what_happens: "Tops up a Nigerian number on MTN, Airtel, Glo or 9mobile, paid from your USDT on Celo or BNB Smart Chain. You approve the number, the network and the price with Face ID. Cracked Studios, which runs Bitdrum, then buys the airtime through FalconPay. If it can't be delivered, your USDT comes back. Bitdrum keeps only the last four digits of the number.",
+  },
   backup: {
     option: "Back up my wallet",
     say: "How do I back up my wallet?",
@@ -78,7 +83,7 @@ const MENU: Record<string, MenuOption> = {
  * A personalized getting-started menu: the user's wallet state, the most
  * useful next step, and things they can ask, with exact phrases to say.
  */
-export async function buildGuide(service: PaymentService, recoveryUrl?: string, swaps = false, naira = false) {
+export async function buildGuide(service: PaymentService, recoveryUrl?: string, swaps = false, naira = false, airtime = false) {
   let state: Record<string, unknown> | null = null;
   let next: MenuOption;
   let notice: string | undefined;
@@ -102,7 +107,7 @@ export async function buildGuide(service: PaymentService, recoveryUrl?: string, 
     next = MENU.balance!;
   }
 
-  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", ...(swaps ? ["swap"] : []), ...(naira ? ["naira"] : []), "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
+  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", ...(swaps ? ["swap"] : []), ...(naira ? ["naira"] : []), ...(airtime ? ["airtime"] : []), "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
   return {
     welcome:
       "Bitdrum is your Bitcoin wallet inside Claude. Pay people in sats or Bitcoin USD over Lightning, following your approved limits and trusted-payee settings.",

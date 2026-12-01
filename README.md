@@ -76,8 +76,13 @@ Bitdrum keeps the transaction hash, the amounts, the status and Textile's transf
 
 Set `BITDRUM_PAYCREST` to a comma list of wallet addresses to try it on those wallets only, or to `on` for everyone. Bitdrum checks every open Paycrest payout once a minute with the API key, so a payout finishes even when no one asks about it. Paycrest's webhook, `https://your-host/webhooks/paycrest` in Settings > Webhooks on its dashboard, is optional and needs `PAYCREST_API_SECRET`. Leave the fee in Paycrest's dashboard empty: Bitdrum sets its fee on each order and refuses an order carrying a fee you didn't approve.
 
+**Airtime.** In hosted mode, with `BITDRUM_AIRTIME` set, Cracked Studios sells airtime for Nigerian numbers on MTN, Airtel, Glo and 9mobile, paid in USDT on Celo or BNB Smart Chain, and buys it through FalconPay. `quote_airtime` checks the number, prices the airtime at Paycrest's public rate for selling USDT and checks that FalconPay can sell it now. The human approves the number, the network and the USDT price with their passkey. The USDT goes first, to Cracked Studios' airtime wallet, and only once it has arrived does Bitdrum buy the airtime from the company's FalconPay balance. If FalconPay declines or can't deliver, the same USDT goes back from the airtime wallet. A top-up is ₦50 to ₦50,000, and a wallet can buy at most ₦50,000 in any 24 hours. Bitdrum keeps the full phone number only until FalconPay has the purchase, then just its last four digits.
+
+Set `BITDRUM_AIRTIME` to a comma list of wallet addresses to try it on those wallets only, or to `on` for everyone. It needs `FALCONPAY_SECRET_KEY` and `BITDRUM_AIRTIME_KEY`, the private key of the airtime wallet. The server spends from that wallet without asking anyone, but only to send a payment back to the wallet that made it, so sweep it often and keep a little CELO and BNB in it for refunds' network fees. FalconPay sells airtime only once a live webhook is registered: add `https://your-host/webhooks/falconpay` in FalconPay's Developer Portal and put the secret it shows as `FALCONPAY_WEBHOOK_SECRET`. Bitdrum checks every open top-up once a minute either way, and reads what an event says back from FalconPay rather than trusting it.
+
 - *"Send 5,000 cNGN to my GTBank account."* (when payouts are enabled)
 - *"Send 10 USDT from Celo to my GTBank account."* (when the Paycrest route is enabled)
+- *"Buy ₦1,000 MTN airtime for 08031234567."* (when airtime is enabled)
 
 ## What you can ask Claude
 
@@ -289,6 +294,10 @@ The cashback is paid from a wallet the server spends from without asking anyone,
 | `BITDRUM_CASHBACK_DAILY_USD` | `5` | The most paid in any 24 hours, across every wallet |
 | `PAYCREST_API_KEY` | | Paycrest Sender API key. Server only |
 | `PAYCREST_API_SECRET` | | Verifies Paycrest's webhooks. Without it the webhook is off, and Bitdrum still checks open payouts with Paycrest every minute |
+| `BITDRUM_AIRTIME` | off | Hosted mode: `on`, or a comma list of wallet addresses, turns on airtime through FalconPay. Needs mainnet, `celo` or `bsc` in `BITDRUM_EVM_CHAINS`, `FALCONPAY_SECRET_KEY` and `BITDRUM_AIRTIME_KEY` |
+| `BITDRUM_AIRTIME_KEY` | | The private key of Cracked Studios' airtime wallet, which receives what users pay and sends refunds. It must be a different wallet from cashback's |
+| `FALCONPAY_SECRET_KEY` | | FalconPay API key (`sk_live_…`, or `sk_test_…` for FalconPay's sandbox). Server only |
+| `FALCONPAY_WEBHOOK_SECRET` | | Verifies FalconPay's events. Without it an event only prompts a status check |
 | `GASFREE_API_KEY` / `GASFREE_API_SECRET` | — | Turn on the Tron USD₮ balance; set both or neither. On regtest, `TESTNET_`-prefixed (Tron Nile) |
 | `TRONGRID_API_KEY` | — | Optional TronGrid key for Tron reads |
 | `WDK_API_KEY` | — | Optional key for Tether's WDK Indexer, used to confirm Tron USD₮ settlement |

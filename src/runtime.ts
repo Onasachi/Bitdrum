@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ApprovalCodes, MacNotificationChannel, NtfyChannel, StderrChannel, type CodeChannel } from "./approvals.js";
+import type { AirtimeDesk } from "./airtime.js";
 import type { CashbackProgram } from "./cashback.js";
 import type { AppConfig } from "./config.js";
 import { Store } from "./db/index.js";
@@ -164,6 +165,8 @@ export interface RuntimeOptions {
   openBrowser?: boolean;
   /** Hosted: the server's cashback on deposits, for this user's wallet. */
   cashback?: CashbackProgram;
+  /** Hosted: the server's airtime desk, for this user's wallet. */
+  airtime?: AirtimeDesk;
 }
 
 export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}): Promise<Runtime> {
@@ -336,6 +339,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     log,
     runOperation: (work) => activity.run(work),
     ...(opts.cashback && config.hostedUser ? { cashback: opts.cashback.forUser(config.hostedUser) } : {}),
+    ...(opts.airtime && config.hostedUser ? { airtime: opts.airtime.forUser(config.hostedUser) } : {}),
   });
 
   let closing: Promise<void> | undefined;

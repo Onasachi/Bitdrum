@@ -8,6 +8,16 @@ import { fmtSats } from "./units.js";
  */
 export const PAYCREST_DAILY_CAP = 1_000_000_000n;
 
+/**
+ * Airtime: the least and most one top-up buys, in whole Naira, and the most
+ * one wallet buys in any 24 hours, in kobo. ₦50,000 is the largest single
+ * purchase Cracked Studios told FalconPay to expect (its KYB, 2026-11-28).
+ * No approval can raise them.
+ */
+export const AIRTIME_MIN_NAIRA = 50;
+export const AIRTIME_MAX_NAIRA = 50_000;
+export const AIRTIME_DAILY_KOBO = 5_000_000n;
+
 export interface PolicyInput {
   amountSats: number;
   feeSats: number;

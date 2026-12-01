@@ -26,7 +26,8 @@ import type { IncomingPayment, WalletProvider } from "./wallet/types.js";
  * searching their transfer logs. A deposit earns cashback when Bitdrum sees it
  * within a day of it arriving. These aren't deposits: conversions between the
  * wallet's own balances, anything arriving in the wallet's own transactions
- * (swap proceeds), refunds from senders Bitdrum knows, and cashback itself.
+ * (swap proceeds), refunds from senders Bitdrum knows (airtime refunds among
+ * them), and cashback itself.
  *
  * One SQLite ledger serves the whole server, because the daily limit spans
  * every wallet. It keeps amounts and transaction hashes, never addresses.
@@ -366,6 +367,8 @@ export interface CashbackOptions {
   chains: Readonly<Record<string, { scan: ScanChain; reader: ChainReader }>>;
   /** USDT per token at the market, for deposits that aren't dollars. */
   price?: (chain: string, symbol: string) => Promise<number>;
+  /** Bitdrum's own wallets whose transfers aren't deposits, such as airtime refunds. */
+  knownSenders?: readonly string[];
   now?: () => number;
   log?: (msg: string) => void;
   settleEveryMs?: number;
@@ -409,7 +412,8 @@ export class CashbackProgram {
       throw new Error(`the cashback key opened ${evm.address}, not the expected ${rules.address}`);
     }
     const chains = Object.fromEntries((config.evmUsdt?.chains ?? []).filter((id) => SCAN_CHAINS[id]).map((id) => [id, { scan: SCAN_CHAINS[id]!, reader: rpcReader(SCAN_CHAINS[id]!.rpc) }]));
-    const program = new CashbackProgram({ rules, dataDir, payer: evmPayer(evm), chains, price: marketUsd, log });
+    const knownSenders = config.airtime ? [config.airtime.address] : [];
+    const program = new CashbackProgram({ rules, dataDir, payer: evmPayer(evm), chains, price: marketUsd, knownSenders, log });
     log(`Cashback on: ${rules.usd} USDT on Celo per deposit of $${rules.minDepositUsd} or more, paid from ${evm.address}`);
     void program.o.payer.balance().then(
       (usdt) => log(`Cashback wallet holds ${usdt} USDT on Celo${usdt < rules.usd * 10 ? ": top it up" : ""}`),
@@ -539,6 +543,7 @@ export class CashbackProgram {
     const token = tokens.get(log.token.toLowerCase());
     if (!token || log.amount <= 0n) return undefined;
     if (log.from === this.o.payer.address || NOT_DEPOSITS[chain]?.some((a) => a.toLowerCase() === log.from.toLowerCase())) return undefined;
+    if (this.o.knownSenders?.some((a) => a.toLowerCase() === log.from.toLowerCase())) return undefined;
     const amount = unitsToNumber(log.amount, token.decimals);
     const at = log.at ?? (await reader.blockTime(log.block));
     let usd: number | null = DOLLARS.has(token.symbol) ? amount : null;

@@ -62,6 +62,26 @@ export interface AppConfig {
   hostedUser?: string;
   /** Cashback on deposits, paid in USDT on Celo from Bitdrum's own cashback wallet. Hosted mode only: set from `cashbackSetting`. */
   cashback?: CashbackConfig;
+  /** Airtime that Cracked Studios sells for USDT and buys through FalconPay. Hosted mode only: set from `airtimeSetting`. */
+  airtime?: AirtimeConfig;
+}
+
+export interface AirtimeConfig {
+  /** FalconPay's API key (FALCONPAY_SECRET_KEY). */
+  apiKey: string;
+  /** Signs FalconPay's webhook events (FALCONPAY_WEBHOOK_SECRET). Without it an event only prompts a status check. */
+  webhookSecret?: string;
+  /**
+   * Cracked Studios' airtime wallet (BITDRUM_AIRTIME_KEY): it receives what
+   * users pay and sends their refunds. The server spends from it without
+   * asking anyone, so it should be swept often.
+   */
+  privateKey: string;
+  address: string;
+  /** Every wallet, or the EVM addresses of those that may buy airtime (BITDRUM_AIRTIME). */
+  wallets: "all" | string[];
+  /** Where users pay: celo and bsc, as far as BITDRUM_EVM_CHAINS has them. */
+  chains: string[];
 }
 
 export interface CashbackConfig {
@@ -111,6 +131,7 @@ const KNOWN_SETTINGS = [
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
   "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "BRIDGE", "SELF_CUSTODY", "ADMIN_KEY",
   "CASHBACK_KEY", "CASHBACK_SEED", "CASHBACK_ADDRESS", "CASHBACK_USD", "CASHBACK_MIN_DEPOSIT_USD", "CASHBACK_DAILY_USD", "CASHBACK_EVERY_HOURS",
+  "AIRTIME", "AIRTIME_KEY",
 ];
 
 /**

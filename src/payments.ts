@@ -1,12 +1,15 @@
 import crypto from "node:crypto";
+import type { AirtimeHooks } from "./airtime.js";
 import { ApprovalCodes, deliverCode, type CodeChannel } from "./approvals.js";
 import type { CashbackHooks } from "./cashback.js";
 import type { ApprovalMode } from "./config.js";
-import { LIMIT_CAPS, microUsdt, now, type BridgeRow, type Currency, type LimitsRow, type NairaPayoutRow, type NairaPayoutStatus, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
+import { LIMIT_CAPS, microUsdt, now, type AirtimeRow, type BridgeRow, type Currency, type LimitsRow, type NairaPayoutRow, type NairaPayoutStatus, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import type { NairaSender } from "./naira-sender.js";
 import type { PageReply, Prompt, PromptRow } from "./passkey/bridge.js";
-import { PAYCREST_DAILY_CAP, evaluatePayment, loosensLimits } from "./policy.js";
+import { AIRTIME_DAILY_KOBO, AIRTIME_MAX_NAIRA, AIRTIME_MIN_NAIRA, PAYCREST_DAILY_CAP, evaluatePayment, loosensLimits } from "./policy.js";
+import type { EvmSendStatus } from "./wallet/evm.js";
+import { AIRTIME_NETWORKS, nigerianMobile, phoneEnding, usualNetwork, type AirtimeNetworkId } from "./wallet/falconpay.js";
 import { SATS_PER_BTC, fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
@@ -49,6 +52,12 @@ const ROUTE_STALE_SECS = 300;
 const ROUTE_POLL_MS = 3_000;
 /** Layerswap usually delivers within a minute. Past this the payout stops, and the USDT still arrives on its own. */
 const ROUTE_MOVE_WAIT_MS = 15 * 60_000;
+/** An airtime quote checks the network, the number and the balances. FalconPay is asked for a fresh price when the airtime is bought. */
+const AIRTIME_QUOTE_SECS = 300;
+/** How long buying airtime waits for its USDT payment to confirm before leaving the rest to airtime_status. */
+const AIRTIME_PAY_WAIT_MS = 45_000;
+/** An airtime payment with no transaction after this long was interrupted before any USDT left. */
+const AIRTIME_STALE_SECS = 300;
 /** A swap settles in one transaction. One unconfirmed this long stops the payout, which leaves the outcome to swap_status. */
 const ROUTE_SWAP_WAIT_MS = 5 * 60_000;
 /** The BNB a move buys comes in its own transaction, which can land after the USDT. The swap waits this long for it. */
@@ -114,7 +123,18 @@ export interface ServiceDeps {
    * Self's check, so until then the route gives no quotes.
    */
   paycrestIdentity?: () => Promise<boolean>;
+  /** Hosted: airtime that Cracked Studios sells for USDT, bought through FalconPay. */
+  airtime?: AirtimeHooks;
   log?: (msg: string) => void;
+}
+
+export interface AirtimeInput {
+  network: AirtimeNetworkId;
+  phone: string;
+  /** Whole Naira. */
+  amountNaira: number;
+  /** The network holding the USDT. Without it, the first that holds enough. */
+  chain?: string;
 }
 
 export interface QuoteInput {
@@ -168,6 +188,8 @@ export class PaymentService {
   private readonly activeNairaFees = new Set<string>();
   /** The way to Busha's ID check is open on the human's page. */
   private identityPromptOpen = false;
+  /** Airtime orders this process is paying for right now. */
+  private readonly activeAirtime = new Set<string>();
 
   constructor(private readonly deps: ServiceDeps) {}
 
@@ -218,6 +240,13 @@ export class PaymentService {
           await this.reconcileBridge(row, bridges).catch((err) => this.deps.log?.(`reconciling move ${row.id}: ${errorMessage(err)}`));
         }
       }).catch((err) => this.deps.log?.(`reconciling moves: ${errorMessage(err)}`));
+    }
+    if (this.deps.airtime) {
+      void this.operation(async () => {
+        for (const row of this.deps.store.unsettledAirtime()) {
+          await this.reconcileAirtime(row, wallet).catch((err) => this.deps.log?.(`reconciling airtime ${row.id}: ${errorMessage(err)}`));
+        }
+      }).catch((err) => this.deps.log?.(`reconciling airtime: ${errorMessage(err)}`));
     }
     this.cashbackCheck(wallet);
   }
@@ -1832,6 +1861,307 @@ export class PaymentService {
     };
   }
 
+  // ---- airtime ----
+
+  /** Whether this wallet's server sells airtime. */
+  hasAirtime(): boolean {
+    return this.deps.airtime !== undefined;
+  }
+
+  private airtimeHooks(): AirtimeHooks {
+    if (!this.deps.airtime) throw new UserError("Airtime isn't available on this wallet.");
+    return this.deps.airtime;
+  }
+
+  /**
+   * Prices airtime for a Nigerian number and checks that FalconPay sells it now,
+   * that Cracked Studios can pay for it and that this wallet's USDT covers it.
+   * Moves nothing and buys nothing.
+   */
+  async quoteAirtime(input: AirtimeInput) {
+    return this.operation(async () => {
+      const airtime = this.airtimeHooks();
+      const { store } = this.deps;
+      const phone = nigerianMobile(input.phone);
+      const naira = input.amountNaira;
+      if (!AIRTIME_NETWORKS[input.network]) throw new UserError("Airtime is sold on MTN, Airtel, Glo and 9mobile.");
+      if (!Number.isSafeInteger(naira) || naira < AIRTIME_MIN_NAIRA || naira > AIRTIME_MAX_NAIRA) {
+        throw new UserError(`A top-up is ${fmtNaira((BigInt(AIRTIME_MIN_NAIRA) * 100n).toString())} to ${fmtNaira((BigInt(AIRTIME_MAX_NAIRA) * 100n).toString())}, in whole Naira.`);
+      }
+      // The wallet's own cap first: it needs no one else's answer.
+      const used = store.airtimeSince(now() - 86_400);
+      if (used + BigInt(naira) * 100n > AIRTIME_DAILY_KOBO) throw new UserError(overAirtimeCap(used));
+      if (input.chain && !airtime.chains.includes(input.chain)) throw new UserError(`Airtime is paid in USDT on ${airtime.chains.map(chainName).join(" or ")}.`);
+      const wallet = await this.deps.wallet();
+      const evm = wallet.evm;
+      if (!evm) throw new UserError("Airtime is paid from this wallet's USDT on Celo or BNB Smart Chain, which isn't on for this wallet.");
+      if (!airtime.allowed(evm.address)) throw new UserError("Airtime isn't available on this wallet yet.");
+      const offer = await airtime.offer({ network: input.network, naira });
+      // The first network holding enough USDT for the price and its network fee.
+      const chains = input.chain ? [input.chain] : airtime.chains.filter((c) => evm.chains.some((x) => x.id === c));
+      let picked: { chain: string; price: { units: bigint; decimals: number; rate: string }; maxFee: bigint; feeAsset: string; feeIn: "native" | "usdt" } | undefined;
+      let short: unknown;
+      for (const chain of chains) {
+        try {
+          const price = await airtime.usdtPrice(chain, offer.faceKobo);
+          const q = await evm.quote(chain, airtime.payTo, microAmount(price.units, price.decimals));
+          if (q.units !== price.units) throw new UserError("Bitdrum couldn't price this payment exactly. Nothing was charged. Quote again.");
+          picked = { chain, price, maxFee: q.maxFee, feeAsset: q.feeAsset, feeIn: q.feeCurrency ? "usdt" : "native" };
+          break;
+        } catch (err) {
+          if (!(err instanceof UserError)) throw err;
+          short ??= err;
+        }
+      }
+      if (!picked) throw short ?? new UserError("This wallet has no USDT on Celo or BNB Smart Chain to pay for airtime with.");
+      const amountUsd = microAmount(picked.price.units, picked.price.decimals);
+      // Also checks the spending limits: airtime counts toward them.
+      const amountSats = await this.nairaAmountSats(wallet, amountUsd);
+      const at = now();
+      const row: AirtimeRow = {
+        id: `at_${crypto.randomUUID()}`,
+        network: input.network,
+        service_id: offer.serviceId,
+        phone,
+        phone_ending: phoneEnding(phone),
+        naira_kobo: offer.faceKobo.toString(),
+        chain: picked.chain,
+        units: picked.price.units.toString(),
+        decimals: picked.price.decimals,
+        rate: picked.price.rate,
+        pay_to: airtime.payTo,
+        payer: evm.address,
+        max_fee: picked.maxFee.toString(),
+        fee_asset: picked.feeAsset,
+        fee_in: picked.feeIn,
+        amount_sats: amountSats,
+        amount_usd: amountUsd,
+        status: "quoted",
+        approval: null,
+        pay_tx: null,
+        fee_paid: null,
+        falcon_ref: null,
+        debit_kobo: offer.debitKobo.toString(),
+        discount_kobo: offer.discountKobo.toString(),
+        attempts: 0,
+        next_try_at: null,
+        refund_tx: null,
+        error: null,
+        created_at: at,
+        expires_at: at + AIRTIME_QUOTE_SECS,
+        updated_at: at,
+        finished_at: null,
+      };
+      store.insertAirtime(row);
+      const usual = usualNetwork(phone);
+      return {
+        ...this.airtimeView(row),
+        ...(usual && usual !== input.network
+          ? { check_network: `Numbers starting ${phone.slice(0, 4)} were first given to ${AIRTIME_NETWORKS[usual].name}. Numbers can move between networks, so ask the human whether this one is on ${AIRTIME_NETWORKS[input.network].name} before buying.` }
+          : {}),
+        needs_human_approval: true,
+        next: "Call buy_airtime with this airtime_id. The human sees the phone number, the network and the price on the approval screen and approves with their passkey.",
+      };
+    });
+  }
+
+  /** Buys quoted airtime once the human approves. Every top-up asks, whatever the automatic-payment settings. */
+  async buyAirtime(id: string, ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const airtime = this.airtimeHooks();
+      const { store } = this.deps;
+      const row = store.getAirtime(id);
+      if (!row) throw new UserError(`No airtime order ${id}. Call quote_airtime first.`);
+      if (row.status !== "quoted") return { ...this.airtimeView(row), note: "This order was already started." };
+      if (row.expires_at <= now()) {
+        store.transitionAirtime(id, "quoted", "expired");
+        throw new UserError("This airtime quote expired. Call quote_airtime again.");
+      }
+      const wallet = await this.deps.wallet();
+      if (!wallet.evm) throw new UserError("Airtime is paid from this wallet's USDT, which isn't on for this wallet. Nothing was charged.");
+      // A code goes out through a notification channel or a log, which would carry the phone number.
+      if ((await this.pickMethod(ctx)) === "code") throw new UserError("Airtime needs a passkey or passphrase approval on the Bitdrum page. Nothing was charged.");
+      if (!store.transitionAirtime(id, "quoted", "awaiting_approval")) return { ...this.airtimeView(store.getAirtime(id)!), note: "This order was already started." };
+      try {
+        // What runs is this copy, as the human saw it, not whatever the database says later (audit H6).
+        return await this.approveThen(
+          ctx,
+          airtimePrompt(row),
+          "call airtime_status",
+          (approvedBy) => this.runAirtime(wallet, airtime, row, approvedBy),
+          this.custodyPlan(() =>
+            evmPayoutSignPlan(id, { chain: row.chain, recipient: row.pay_to, amount: microAmount(BigInt(row.units), row.decimals), maxFee: Number(BigInt(row.max_fee)) / 1e18, feeAsset: row.fee_asset }),
+          ),
+        );
+      } catch (err) {
+        if (store.transitionAirtime(id, "awaiting_approval", "failed")) store.updateAirtime(id, { error: "It wasn't approved, so nothing was charged." });
+        throw err;
+      }
+    });
+  }
+
+  /** Pays Cracked Studios for an approved order, then has the airtime bought. */
+  private async runAirtime(wallet: WalletProvider, airtime: AirtimeHooks, row: AirtimeRow, approvedBy: string) {
+    const { store } = this.deps;
+    const evm = wallet.evm!;
+    const stop = (error: string) => {
+      if (store.transitionAirtime(row.id, "awaiting_approval", "failed")) store.updateAirtime(row.id, { error });
+      return this.airtimeResult(store.getAirtime(row.id)!);
+    };
+    if (now() > row.expires_at + APPROVAL_WINDOW_SECS) {
+      store.transitionAirtime(row.id, "awaiting_approval", "expired");
+      throw new UserError("This approval came too late. Nothing was charged. Quote again.");
+    }
+    // Limits again at send time: other payments may have gone out while this one waited.
+    const decision = evaluatePayment({ amountSats: row.amount_sats, feeSats: 0, spentLast24h: store.spentSince(now() - 86_400, row.id), isApprovedPayee: false, limits: this.limits(), fmt: airtimeLimitFmt(row) });
+    if (!decision.allowed) return stop(`${decision.reason}. Nothing was charged.`);
+    // The company must be able to buy it before the user pays for it.
+    try {
+      await airtime.hold(row.id, BigInt(row.debit_kobo ?? row.naira_kobo));
+    } catch (err) {
+      if (err instanceof UserError) return stop(err.message);
+      throw err;
+    }
+    const started = store.startAirtime(row.id, AIRTIME_DAILY_KOBO, now() - 86_400);
+    if (started !== "started") {
+      airtime.release(row.id);
+      if (started === "over_cap") return stop(overAirtimeCap(store.airtimeSince(now() - 86_400, row.id)));
+      throw new UserError("This order was already started.");
+    }
+    store.updateAirtime(row.id, { approval: approvedBy });
+    const key = `${row.id}-pay`;
+    this.activeAirtime.add(row.id);
+    try {
+      // Exactly the approved payment: this amount, to this address, for at most this network fee.
+      const q = await evm.quote(row.chain, row.pay_to, microAmount(BigInt(row.units), row.decimals), BigInt(row.max_fee), row.fee_in === "usdt" ? "usdt" : "native");
+      if (q.units !== BigInt(row.units) || q.recipient.toLowerCase() !== row.pay_to.toLowerCase()) throw new UserError("Bitdrum couldn't build the exact payment. Nothing was charged.");
+      const sent = await evm.sendOrKeep(key, q);
+      if (sent?.txHash) store.updateAirtime(row.id, { pay_tx: sent.txHash });
+      this.recordAirtimePayment(row.id, await evm.settled(key, AIRTIME_PAY_WAIT_MS));
+    } catch (err) {
+      // If its transaction exists, its outcome is on-chain, whatever went wrong around it.
+      const s = evm.has(key) && !evm.notSent(key) ? await evm.status(key).catch(() => undefined) : undefined;
+      if (s) this.recordAirtimePayment(row.id, s);
+      else if (!evm.has(key) || evm.notSent(key)) {
+        airtime.release(row.id);
+        if (!(err instanceof UserError)) this.deps.log?.(`airtime ${row.id}: ${errorMessage(err)}`);
+        if (store.transitionAirtime(row.id, "paying", "failed")) {
+          store.updateAirtime(row.id, { error: err instanceof UserError ? err.message : "The payment stopped before any USDT left the wallet, so nothing was charged." });
+        }
+      }
+    } finally {
+      this.activeAirtime.delete(row.id);
+    }
+    if (store.getAirtime(row.id)?.status === "paid") await airtime.fulfil(row.id);
+    return this.airtimeResult(store.getAirtime(row.id)!);
+  }
+
+  /** Records what the wallet's own transaction says about an order's payment. */
+  private recordAirtimePayment(id: string, s: EvmSendStatus): void {
+    const { store } = this.deps;
+    const seen = { ...(s.txHash ? { pay_tx: s.txHash } : {}), ...(s.feePaid !== undefined ? { fee_paid: s.feePaid.toString() } : {}) };
+    if (s.status === "completed") {
+      if (store.transitionAirtime(id, "paying", "paid")) store.updateAirtime(id, seen);
+      return;
+    }
+    if (s.status === "failed" && !s.nonceTaken) {
+      this.deps.airtime?.release(id);
+      if (store.transitionAirtime(id, "paying", "failed")) store.updateAirtime(id, { ...seen, error: "The USDT payment didn't go through, so no airtime was bought and your USDT didn't move." });
+      return;
+    }
+    // Still on its way, or another transaction holds its place: its own transaction settles it.
+    if (Object.keys(seen).length > 0 && store.getAirtime(id)?.status === "paying") store.updateAirtime(id, seen);
+  }
+
+  /** Where an airtime order stands. Without an id, recent orders. */
+  async airtimeStatus(id?: string) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      if (!id) return { orders: store.listAirtime(20).map((r) => this.airtimeView(r)) };
+      const row = store.getAirtime(id);
+      if (!row) throw new UserError(`No airtime order ${id}.`);
+      await this.reconcileAirtime(row).catch((err) => this.deps.log?.(`reconciling airtime ${id}: ${errorMessage(err)}`));
+      return this.airtimeResult(store.getAirtime(id)!);
+    });
+  }
+
+  /**
+   * Settles an order whose run ended early. Its payment is read from the
+   * wallet's own transaction (the wallet opens only when that is needed);
+   * after that, the airtime desk takes it on.
+   */
+  private async reconcileAirtime(row: AirtimeRow, opened?: WalletProvider): Promise<void> {
+    const { store } = this.deps;
+    if (this.activeAirtime.has(row.id)) return;
+    if (row.status === "quoted" || row.status === "awaiting_approval") {
+      const until = row.status === "quoted" ? row.expires_at : row.expires_at + APPROVAL_WINDOW_SECS;
+      if (until < now()) store.transitionAirtime(row.id, row.status, "expired");
+      return;
+    }
+    if (row.status === "paying" && !row.pay_tx && row.updated_at < now() - AIRTIME_STALE_SECS) {
+      const evm = (opened ?? (await this.deps.wallet())).evm;
+      const key = `${row.id}-pay`;
+      if (evm?.has(key) && !evm.notSent(key)) this.recordAirtimePayment(row.id, await evm.status(key));
+      else if (evm && store.transitionAirtime(row.id, "paying", "failed")) {
+        this.deps.airtime?.release(row.id);
+        store.updateAirtime(row.id, { error: "It was interrupted before any USDT was sent, so nothing was charged." });
+      }
+    }
+    const fresh = store.getAirtime(row.id);
+    if (fresh && ["paying", "paid", "buying", "processing", "refund_pending"].includes(fresh.status)) await this.deps.airtime?.fulfil(row.id);
+  }
+
+  private airtimeView(r: AirtimeRow) {
+    const usdt = `${fmtToken(BigInt(r.units), r.decimals)} USDT`;
+    return {
+      airtime_id: r.id,
+      status: r.status,
+      network: networkName(r.network),
+      phone_ending: r.phone_ending,
+      airtime: fmtNaira(r.naira_kobo),
+      you_pay: `${usdt} on ${chainName(r.chain)}`,
+      rate: `₦${r.rate} per USDT`,
+      paid_to: `Cracked Studios, ${r.pay_to}`,
+      network_fee_at_most: `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${r.fee_asset}`,
+      ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
+      ...(r.fee_paid !== null ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${r.fee_asset}` } : {}),
+      ...(r.pay_tx ? { payment_tx: r.pay_tx } : {}),
+      ...(r.falcon_ref ? { falconpay_reference: r.falcon_ref } : {}),
+      ...(r.status === "refund_pending" ? { refund: `${usdt} is on its way back to this wallet.` } : {}),
+      ...(r.status === "refunded" ? { refund: `${usdt} came back to this wallet.`, ...(r.refund_tx ? { refund_tx: r.refund_tx } : {}) } : {}),
+      ...(r.error ? { error: r.error } : {}),
+    };
+  }
+
+  /** An order's view, with its receipt once the airtime is delivered. */
+  private airtimeResult(r: AirtimeRow) {
+    return { ...this.airtimeView(r), ...(r.status === "completed" ? { receipt: this.airtimeReceipt(r).text } : {}) };
+  }
+
+  /** Delivered airtime: what was bought, what it cost and the references. The number shows only by its last four digits. */
+  private airtimeReceipt(r: AirtimeRow) {
+    const paid = `${fmtToken(BigInt(r.units), r.decimals)} USDT on ${chainName(r.chain)}`;
+    const text = receiptText(
+      "Bitdrum airtime receipt",
+      [
+        ["Order ID", r.id],
+        ["Airtime", `${fmtNaira(r.naira_kobo)} ${networkName(r.network)}`],
+        ["Phone", `number ending ${r.phone_ending}`],
+        ["You paid", paid],
+        ["Rate", `₦${r.rate} per USDT`],
+        r.fee_paid !== null && ["Network fee", `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${r.fee_asset}`],
+        ["Sold by", `Cracked Studios (${r.pay_to})`],
+        ["Delivered by", "FalconPay"],
+        r.pay_tx && ["Transaction", `${r.pay_tx} on ${chainName(r.chain)}`],
+        r.falcon_ref && ["Reference", `FalconPay ${r.falcon_ref}`],
+        ["Finished at", finishedAt(r)],
+        ["Approved by", approver(r.approval)],
+      ],
+      ["Bitdrum keeps only the last four digits of the phone number."],
+    );
+    return { airtime_id: r.id, airtime: fmtNaira(r.naira_kobo), paid, finished_at: finishedAt(r), text };
+  }
+
   // ---- quotes & payments ----
 
   async quote(input: QuoteInput) {
@@ -2090,6 +2420,7 @@ export class PaymentService {
     if (id.startsWith("sw_")) return this.swapReceipt(completed("swap", id, store.getSwap(id)));
     if (id.startsWith("br_")) return this.bridgeReceipt(completed("move", id, store.getBridge(id)));
     if (id.startsWith("po_")) return this.nairaReceipt(completed("payout", id, store.getNairaPayout(id)));
+    if (id.startsWith("at_")) return this.airtimeReceipt(completed("airtime order", id, store.getAirtime(id)));
     const p = this.getPaymentOrThrow(id);
     if (p.status !== "sent") throw new UserError(`No receipt yet: payment is ${p.status}${p.error ? ` (${p.error})` : ""}.`);
     return this.paymentReceipt(p, store.getQuote(p.quote_id)!);
@@ -3381,6 +3712,38 @@ const paycrestLeft = (sent: bigint) => (sent < PAYCREST_DAILY_CAP ? PAYCREST_DAI
 /** Why a payout doesn't fit Paycrest's daily cap, and what the human can do instead. */
 const overPaycrestCap = (sent: bigint) =>
   `A wallet can send at most ${fmtToken(PAYCREST_DAILY_CAP, 6)} USDT through Paycrest in any 24 hours, fees included. This wallet has ${fmtToken(paycrestLeft(sent), 6)} USDT left. Nothing was sent. The Busha route can send more.`;
+
+/** Why a top-up doesn't fit the daily airtime cap. */
+const overAirtimeCap = (used: bigint) =>
+  `A wallet can buy at most ${fmtNaira(AIRTIME_DAILY_KOBO.toString())} of airtime in any 24 hours. This wallet has ${fmtNaira((used < AIRTIME_DAILY_KOBO ? AIRTIME_DAILY_KOBO - used : 0n).toString())} left. Nothing was charged.`;
+
+const networkName = (id: string) => (AIRTIME_NETWORKS as Record<string, { name: string } | undefined>)[id]?.name ?? id;
+
+function airtimeLimitFmt(r: AirtimeRow): ((sats: number) => string) | undefined {
+  return r.amount_usd !== null && r.amount_usd > 0 && r.amount_sats > 0 ? inDollars((r.amount_usd * SATS_PER_BTC) / r.amount_sats) : undefined;
+}
+
+/** The only place the full phone number appears: the human checks it here. */
+function airtimePrompt(r: AirtimeRow): Prompt {
+  return {
+    title: "Buy this airtime?",
+    rows: [
+      { label: "Airtime", value: `${fmtNaira(r.naira_kobo)} on ${networkName(r.network)}` },
+      { label: "Phone number", value: r.phone ?? `ending ${r.phone_ending}` },
+      { label: "You pay", value: `${fmtToken(BigInt(r.units), r.decimals)} USDT` },
+      { label: "Rate", value: `₦${r.rate} per USDT` },
+      { label: "Paid to", value: "Cracked Studios, which sells the airtime" },
+      { label: "Network", value: chainName(r.chain) },
+      { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${r.fee_asset}, paid from this wallet` },
+    ],
+    detail: [
+      "Check the number and the network. Airtime sent to the wrong number can't be taken back.",
+      "Cracked Studios buys the airtime through FalconPay once your USDT arrives. If it can't be delivered, the USDT comes back to this wallet.",
+    ],
+    action: "Approve with passkey",
+    tone: "pay",
+  };
+}
 
 /** The engine that runs a payout, by who pays its bank. */
 const nairaEngine = (w: WalletProvider, r: Pick<NairaPayoutRow, "provider">): NairaSettlementApi | undefined => (r.provider === "paycrest" ? w.usdtNairaPayouts : w.nairaPayouts);

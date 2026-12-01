@@ -78,7 +78,9 @@ async function serveRemote(config: AppConfig): Promise<void> {
   }
   // Cashback is read here, in hosted mode only: a bad cashback setting is logged and leaves it off.
   const cashback = (await import("./cashback.js")).cashbackSetting(process.env, config.network, config.evmUsdt?.chains ?? [], log);
-  const { server, hub } = await serveHttp(cashback ? { ...config, cashback } : config, {
+  // Airtime too, the same way.
+  const airtime = (await import("./airtime.js")).airtimeSetting(process.env, config.network, config.evmUsdt?.chains ?? [], log);
+  const { server, hub } = await serveHttp({ ...config, ...(cashback ? { cashback } : {}), ...(airtime ? { airtime } : {}) }, {
     port,
     origin,
     // Served at http://localhost (Bitdrum as its own user on this machine): reachable from this machine only.
