@@ -330,6 +330,8 @@ export class BillDesk {
   private turn: Promise<unknown> = Promise.resolve();
   private round?: Promise<number>;
   private readonly timer?: NodeJS.Timeout;
+  /** When an event with a bad signature was last logged: once in ten minutes is enough to notice. */
+  private badSignatureLoggedAt = 0;
 
   constructor(private readonly o: BillDeskOptions) {
     const every = o.watchEveryMs ?? WATCH_EVERY_MS;
@@ -512,7 +514,17 @@ export class BillDesk {
       const raw = await readBody(req);
       if (!raw) return reply(413, "too large");
       const secret = this.o.config.webhookSecret;
-      if (secret && !verifyFalconPaySignature(raw, req.headers["x-falconpay-signature"], req.headers["x-falconpay-timestamp"], secret)) return reply(401, "invalid signature");
+      if (secret && !verifyFalconPaySignature(raw, req.headers["x-falconpay-signature"], req.headers["x-falconpay-timestamp"], secret)) {
+        if (Date.now() - this.badSignatureLoggedAt > 10 * 60_000) {
+          this.badSignatureLoggedAt = Date.now();
+          const sig = req.headers["x-falconpay-signature"];
+          this.o.log(
+            `bills: an event's signature didn't match FALCONPAY_WEBHOOK_SECRET (signature header ${typeof sig !== "string" ? "missing" : sig.includes("v1=") ? "t=…,v1=…" : "present"}, ` +
+              `timestamp header ${req.headers["x-falconpay-timestamp"] ? "present" : "missing"}). If FalconPay's dashboard shows failed deliveries, check that secret on Render.`,
+          );
+        }
+        return reply(401, "invalid signature");
+      }
       let reference: unknown;
       try {
         const body = JSON.parse(raw.toString("utf8")) as { reference?: unknown; data?: { reference?: unknown } } | null;
@@ -523,6 +535,7 @@ export class BillDesk {
       const route = parseBillReference(reference);
       if (!route) return reply(200, "ignored");
       reply(200, "ok");
+      this.o.log(`bills: FalconPay event for bill ${route.orderId}`);
       const key = `${route.userId}/${route.orderId}`;
       if (Date.now() - (this.asked.get(key) ?? 0) < ASK_EVERY_MS) return;
       this.asked.set(key, Date.now());

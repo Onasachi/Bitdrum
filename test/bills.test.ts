@@ -399,10 +399,14 @@ describe("FalconPay's webhook signature", () => {
     expect(verifyFalconPaySignature(Buffer.from(`${body} `), sign(`${at}.${body}`), String(at), SECRET)).toBe(false);
   });
 
-  it("takes the collection events' one header, and the body alone when no timestamp came", () => {
+  it("takes the collection events' one header, and the body alone, as the docs' formula signs it", () => {
     expect(verifyFalconPaySignature(body, `t=${at},v1=${sign(`${at}.${body}`)}`, undefined, SECRET)).toBe(true);
     expect(verifyFalconPaySignature(body, sign(body), undefined, SECRET)).toBe(true);
     expect(verifyFalconPaySignature(body, sign(body), "", SECRET)).toBe(true);
+    // A timestamp header with a body-only signature: the docs give both ways.
+    expect(verifyFalconPaySignature(body, sign(body), String(at), SECRET)).toBe(true);
+    expect(verifyFalconPaySignature(body, sign(body), new Date().toISOString(), SECRET)).toBe(true);
+    expect(verifyFalconPaySignature(body, sign(`${new Date(at * 1000).toISOString()}.${body}`), new Date(at * 1000).toISOString(), SECRET)).toBe(true);
   });
 
   it("refuses old, odd or missing signatures", () => {
@@ -410,7 +414,9 @@ describe("FalconPay's webhook signature", () => {
     expect(verifyFalconPaySignature(body, sign(`${old}.${body}`), String(old), SECRET)).toBe(false);
     expect(verifyFalconPaySignature(body, "not-a-signature", String(at), SECRET)).toBe(false);
     expect(verifyFalconPaySignature(body, undefined, String(at), SECRET)).toBe(false);
-    expect(verifyFalconPaySignature(body, sign(body), "soon", SECRET)).toBe(false);
+    expect(verifyFalconPaySignature(body, sign(body), String(old), SECRET)).toBe(false);
+    expect(verifyFalconPaySignature(body, sign(body, "whsec_live_other"), String(at), SECRET)).toBe(false);
+    expect(verifyFalconPaySignature(body, sign(`soon.${body}`, "whsec_live_other"), "soon", SECRET)).toBe(false);
     expect(verifyFalconPaySignature(body, sign(body, ""), undefined, "")).toBe(false);
   });
 });
@@ -885,8 +891,11 @@ describe("FalconPay's events", () => {
     const body = JSON.stringify({ reference: `bd-owner-${q.bill_id}`, status: "failed", success: false });
     expect(await post(handler, body, signed(body, "whsec_live_wrong"))).toEqual({ status: 401, text: "invalid signature" });
     expect(row(s, q.bill_id).status).toBe("processing");
+    expect(s.logs.join("\n")).toMatch(/signature didn't match FALCONPAY_WEBHOOK_SECRET \(signature header present, timestamp header present\)/);
+    expect(s.logs.join("\n")).not.toContain(SECRET);
     expect(await post(handler, body, signed(body))).toEqual({ status: 200, text: "ok" });
     await vi.waitFor(() => expect(row(s, q.bill_id).status).toBe("completed"));
+    expect(s.logs).toContain(`bills: FalconPay event for bill ${q.bill_id}`);
     expect(s.chain.sent).toHaveLength(1);
   });
 

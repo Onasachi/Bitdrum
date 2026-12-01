@@ -491,10 +491,11 @@ export function parseBillReference(reference: unknown): { userId: string; orderI
 }
 
 /**
- * FalconPay signs `<timestamp>.<raw body>` with the webhook secret, the
- * timestamp in its own header. Collection events carry both in one header as
- * `t=…,v1=…`. One part of the docs gives the body alone, so that's accepted
- * when no timestamp came.
+ * FalconPay's docs give two ways it signs an event with the webhook secret:
+ * `<timestamp>.<raw body>`, the timestamp in its own header (its code sample),
+ * and the raw body alone (its formula). Collection events carry both values
+ * in one header as `t=…,v1=…`. Either, with the right secret, shows FalconPay
+ * sent it, so both are accepted: an event only ever prompts a status check.
  */
 export function verifyFalconPaySignature(raw: Buffer, signature: unknown, timestamp: unknown, secret: string, nowMs = Date.now()): boolean {
   if (!secret || typeof signature !== "string") return false;
@@ -511,9 +512,10 @@ export function verifyFalconPaySignature(raw: Buffer, signature: unknown, timest
     const expected = Buffer.from(crypto.createHmac("sha256", secret).update(data).digest("hex"), "utf8");
     return expected.length === given.length && crypto.timingSafeEqual(expected, given);
   };
-  if (ts === undefined || ts === "") return same(raw);
-  if (!/^\d{9,13}$/.test(ts)) return false;
-  const atMs = ts.length > 11 ? Number(ts) : Number(ts) * 1000;
-  if (Math.abs(nowMs - atMs) > MAX_SIGNATURE_AGE_MS) return false;
-  return same(Buffer.concat([Buffer.from(`${ts}.`, "utf8"), raw]));
+  if (ts) {
+    const atMs = /^\d{9,13}$/.test(ts) ? (ts.length > 11 ? Number(ts) : Number(ts) * 1000) : Date.parse(ts);
+    if (Number.isFinite(atMs) && Math.abs(nowMs - atMs) > MAX_SIGNATURE_AGE_MS) return false;
+    if (same(Buffer.concat([Buffer.from(`${ts}.`, "utf8"), raw]))) return true;
+  }
+  return same(raw);
 }
