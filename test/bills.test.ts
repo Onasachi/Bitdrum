@@ -920,8 +920,12 @@ describe("the bill tools", () => {
       const [a, b] = InMemoryTransport.createLinkedPair();
       const client = new Client({ name: "test", version: "1" });
       await Promise.all([createServer(rt).connect(a), client.connect(b)]);
-      const names = (await client.listTools()).tools.map((t) => t.name);
+      const tools = (await client.listTools()).tools;
+      const names = tools.map((t) => t.name);
       for (const n of ["bill_options", "quote_bill", "pay_bill", "bill_status"]) expect(names.includes(n)).toBe(on);
+      // With bills off, nothing the agent reads mentions them, so it never offers what it can't do.
+      const said = JSON.stringify({ instructions: client.getInstructions(), tools });
+      expect(/\bbills?\b|bl_/i.test(said)).toBe(on);
       if (on) {
         rt.service.quoteBill = (async () => ({ bill_id: "bl_x", meter_ending: "5678", echoed: `${METER} ${CONTACT}` })) as never;
         const shown = await client.callTool({ name: "quote_bill", arguments: { product: "electricity", provider: "kaduna-electric", account: METER, meter_type: "prepaid", amount_naira: 5000, phone: CONTACT } });
