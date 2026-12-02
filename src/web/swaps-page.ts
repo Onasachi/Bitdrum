@@ -56,7 +56,9 @@ export function swapsPage(): string {
         .map((t) => {
           const others = c.tokens.length - 1;
           const partners = t.swapsWith.length === others && others > 2 ? "Every other token here" : t.swapsWith.join(", ");
-          return `<tr><th scope="row" class="sym">${esc(t.symbol)}</th><td class="what">${esc(t.name)}</td><td class="with" data-label="Swaps with">${esc(partners)}</td><td class="addr" data-label="Contract"><a href="${esc(t.explorer)}" rel="noopener noreferrer" target="_blank">${esc(t.contract)}</a></td></tr>`;
+          const what = t.note ? `${t.name}. ${t.note}` : t.name;
+          const contract = t.contract && t.explorer ? `<a href="${esc(t.explorer)}" rel="noopener noreferrer" target="_blank">${esc(t.contract)}</a>` : esc("None: it's the network's own coin");
+          return `<tr><th scope="row" class="sym">${esc(t.symbol)}</th><td class="what">${esc(what)}</td><td class="with" data-label="Swaps with">${esc(partners)}</td><td class="addr" data-label="Contract">${contract}</td></tr>`;
         })
         .join("");
       const count = c.pairs.length === 1 ? `One pair: ${esc(c.pairs[0]!)}.` : `${c.pairs.length} pairs between ${c.tokens.length} tokens.`;
@@ -86,7 +88,7 @@ export function swapsPage(): string {
 </div></header>
 <main class="wrap">
   <h1>Supported swaps</h1>
-  <p class="intro">Swap between these tokens inside your Bitdrum wallet, through Textile FX. Your tokens stay in your wallet until the swap settles in one transaction.</p>
+  <p class="intro">Swap between these tokens inside your Bitdrum wallet, through Textile FX, or Uniswap where Textile has no price. Your tokens stay in your wallet until the swap settles in one transaction.</p>
   <p class="intro ask">Ask Claude, for example: <strong>"Swap 10 USDT to cNGN on Celo."</strong> You approve the amount and the least you'll get with your passkey.</p>
   ${sections}
   <section aria-labelledby="good-to-know">

@@ -169,6 +169,24 @@ describe("swaps", () => {
     expect(() => ledger(p).checkEvmTx(call(OWN.evm, 1n))).toThrow(/minimum/);
   });
 
+  it("checks a BNB purchase pays the coin itself to this wallet, through one unwrap", () => {
+    const d = UNISWAP.bsc!;
+    const wbnb = d.wrappedNative!;
+    const p = plan({
+      spends: [],
+      swaps: [{ chainId: BSC, venue: "uniswap", sell: BSC_USDT, buy: wbnb, maxSell: usdt(6).toString(), minBuy: (10n ** 16n).toString() }],
+      gas: [{ chainId: BSC, asset: "native", maxUnits: (10n ** 16n).toString() }],
+    });
+    const path = encodePath([BSC_USDT, wbnb], [500]);
+    const sign = (data: string): EvmSignRequest => ({ opId: "swap", tx: tx(d.router, data, { gasLimit: 400_000n }) });
+    ledger(p).checkEvmTx(sign(swapCall(d, path, OWN.evm, usdt(6), 10n ** 16n, Math.floor(NOW / 1000) + 600).data));
+    expect(() => ledger(p).checkEvmTx(sign(swapCall(d, path, OTHER, usdt(6), 10n ** 16n, Math.floor(NOW / 1000) + 600).data))).toThrow(/pays someone else/);
+    // WBNB paid straight to the wallet, as a Celo swap would be: the page refuses it.
+    const ROUTER02 = new Interface(["function exactInput((bytes,address,uint256,uint256)) payable returns (uint256)", "function multicall(uint256,bytes[]) payable returns (bytes[])"]);
+    const straight = ROUTER02.encodeFunctionData("multicall", [Math.floor(NOW / 1000) + 600, [ROUTER02.encodeFunctionData("exactInput", [[path, OWN.evm, usdt(6), 10n ** 16n]])]]);
+    expect(() => ledger(p).checkEvmTx(sign(straight))).toThrow(/plain swap and unwrap/);
+  });
+
   it("refuses a swap nobody approved", () => {
     const c = swapCall(UNISWAP.celo!, encodePath([CELO_USDT, CELO_CNGN], [500]), OWN.evm, usdt(2), 1n, Math.floor(NOW / 1000) + 600);
     expect(() => ledger().checkEvmTx({ opId: "swap", tx: tx(c.to, c.data, { chainId: CELO }) })).toThrow(/didn't approve a swap/);

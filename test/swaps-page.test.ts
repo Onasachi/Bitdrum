@@ -38,14 +38,19 @@ describe("the list of supported swaps", () => {
     expect(catalog.map((c) => c.chain)).toEqual(["celo", "bsc"]);
     for (const c of catalog) {
       const venue = SWAP_VENUES[c.chain]!;
-      expect(c.pairs).toEqual(venue.pairs.map(([a, b]) => `${a} ↔ ${b}`));
-      expect(c.tokens.map((t) => t.contract)).toEqual(venue.tokens.map((t) => t.address));
+      expect(c.pairs).toEqual([...venue.pairs.map(([a, b]) => `${a} ↔ ${b}`), ...(venue.uniswapOnly ?? []).map(([a, b]) => `${a} → ${b}`)]);
+      // A network's own coin has no contract to show: the one it's listed under is its wrapped token.
+      expect(c.tokens.map((t) => t.contract)).toEqual(venue.tokens.map((t) => (t.native ? undefined : t.address)));
       for (const t of c.tokens) {
         expect(t.name).not.toBe(t.symbol);
         expect(t.swapsWith.length).toBeGreaterThan(0);
-        expect(t.explorer).toMatch(new RegExp(`^https://(celoscan\\.io|bscscan\\.com)/token/${t.contract}$`));
+        if (t.contract) expect(t.explorer).toMatch(new RegExp(`^https://(celoscan\\.io|bscscan\\.com)/token/${t.contract}$`));
+        else expect(t.explorer).toBeUndefined();
       }
     }
+    const bsc = catalog.find((c) => c.chain === "bsc")!;
+    expect(bsc.pairs).toEqual(["cNGN ↔ USDT", "USDT → BNB"]);
+    expect(bsc.tokens.find((t) => t.symbol === "BNB")).toMatchObject({ swapsWith: ["USDT"], note: "Bought with USDT through Uniswap, not sold. It arrives as BNB itself." });
     const celo = catalog[0]!;
     expect(celo.tokens.find((t) => t.symbol === "cNGN")!.swapsWith).toEqual(["USDT", "G$"]);
     expect(celo.tokens.find((t) => t.symbol === "USDT")!.swapsWith).toHaveLength(14);
@@ -66,11 +71,15 @@ describe("the supported swaps page", () => {
       expect(html).toContain(`>${c.name}</h2>`);
       for (const t of c.tokens) {
         expect(html).toContain(`>${t.symbol.replace("$", "$")}</th>`);
-        expect(html).toContain(t.contract);
+        if (t.contract) expect(html).toContain(t.contract);
         expect(html).toContain(t.name.replace("'", "&#39;"));
+        if (t.note) expect(html).toContain(t.note.replace(/'/g, "&#39;"));
       }
     }
     for (const note of SWAP_NOTES) expect(html).toContain(note.replace(/'/g, "&#39;"));
+    expect(html).toContain("None: it&#39;s the network&#39;s own coin");
+    // WBNB's address isn't shown: sending WBNB isn't sending BNB.
+    expect(html).not.toContain(SWAP_VENUES.bsc!.tokens.find((t) => t.symbol === "BNB")!.address);
     expect((await fetch(`${base}/swaps`, { method: "HEAD" })).status).toBe(200);
   });
 

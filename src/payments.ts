@@ -12,7 +12,7 @@ import type { EvmSendStatus } from "./wallet/evm.js";
 import { BILL_PRODUCTS, accountEnding, billAccount, mobileNetwork, nigerianMobile, usualNetwork, type BillCustomer, type BillProduct } from "./wallet/falconpay.js";
 import { SATS_PER_BTC, fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
-import { SWAP_VENUES, swapToken } from "./wallet/swap-pairs.js";
+import { DEFAULT_MARKET_GAP_BPS, SWAP_VENUES, marketGapBps, swapToken, uniswapOnly } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
 import type { Balance, BridgeApi, BridgePlan, BridgePreview, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaRoutePrice, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, SwapQuoteResult, SwapShortfall, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 import { signingScope, type SigningScope } from "./signer/remote.js";
@@ -705,7 +705,8 @@ export class PaymentService {
    */
   async quoteSwap(input: SwapQuoteInput) {
     return this.operation(async () => {
-      const swaps = (await this.deps.wallet()).swaps;
+      const wallet = await this.deps.wallet();
+      const swaps = wallet.swaps;
       if (!swaps) throw new UserError("Swaps aren't enabled on this wallet.");
       let q: SwapQuoteResult;
       try {
@@ -713,7 +714,9 @@ export class PaymentService {
       } catch (err) {
         const s = shortfallOf(err);
         if (!s) throw err;
-        return notReadyView(s);
+        // Buying the gas coin with none to pay the fee: a move from Celo brings the first of it.
+        const firstGas = s.fee && s.buy === s.fee.gasCoin && s.chain === "bsc" && wallet.bridges;
+        return { ...notReadyView(s), ...(firstGas ? { tip: `To get the first ${s.buy} without sending any, move a little USDT from Celo with quote_bridge: when this wallet holds too little ${s.buy}, part of what arrives comes as ${s.buy}.` } : {}) };
       }
       const at = now();
       const row: SwapRow = {
@@ -744,7 +747,8 @@ export class PaymentService {
         route: q.route ?? null,
       };
       this.deps.store.insertSwap(row);
-      return { ...this.swapView(row), needs_human_approval: true, next: "Call swap with this swap_id. The human approves it." };
+      const under = q.marketBuyUnits === undefined ? undefined : underMarket(row, q.marketBuyUnits);
+      return { ...this.swapView(row), ...(under ? { under_market_rate: under } : {}), needs_human_approval: true, next: under ? "Tell the human this price is under the market rate, then call swap with this swap_id. The human approves it." : "Call swap with this swap_id. The human approves it." };
     });
   }
 
@@ -831,7 +835,7 @@ export class PaymentService {
       swap_id: r.id,
       status: r.status,
       chain: r.chain,
-      through: uniswap ? "Uniswap (Textile had no usable price)" : "Textile FX",
+      through: uniswap ? (onlyUniswap(r.chain, r.sell_symbol, r.buy_symbol) ? "Uniswap" : "Uniswap (Textile had no usable price)") : "Textile FX",
       you_sell: `${fmtToken(BigInt(r.sell_units), sell.decimals)} ${sell.symbol}`,
       you_get_about: `${fmtToken(BigInt(r.quoted_buy_units), buy.decimals)} ${buy.symbol}`,
       you_get_at_least: `${fmtToken(BigInt(r.min_buy_units), buy.decimals)} ${buy.symbol}`,
@@ -3469,7 +3473,7 @@ function notReadyView(s: SwapShortfall) {
     can_swap_now: false,
     chain: s.chain,
     price_now: `${fmtToken(s.sellUnits, s.sellDecimals)} ${s.sell} would get about ${fmtToken(s.buyUnits, s.buyDecimals)} ${s.buy}`,
-    through: s.venue === "uniswap" ? "Uniswap (Textile has no usable price right now)" : "Textile FX",
+    through: s.venue === "uniswap" ? (onlyUniswap(s.chain, s.sell, s.buy) ? "Uniswap" : "Uniswap (Textile has no usable price right now)") : "Textile FX",
     missing: [
       ...(short ? [`${fmtToken(s.sellUnits - s.heldUnits, s.sellDecimals)} more ${s.sell}: the wallet holds ${fmtToken(s.heldUnits, s.sellDecimals)} of the ${fmtToken(s.sellUnits, s.sellDecimals)} to swap`] : []),
       ...(s.fee
@@ -3485,12 +3489,33 @@ function notReadyView(s: SwapShortfall) {
 /** What actually pays the fee: from the choice the swap runs with, never a stored label. */
 const swapFeeAsset = (r: SwapRow) => (r.fee_in === "usdt" ? "USDT" : (EVM_CHAINS[r.chain]?.gas ?? "gas coin"));
 
+/** Whether only Uniswap trades this direction, so Textile was never asked. */
+function onlyUniswap(chain: string, sellSymbol: string, buySymbol: string): boolean {
+  const venue = Object.hasOwn(SWAP_VENUES, chain) ? SWAP_VENUES[chain] : undefined;
+  const sell = venue && swapToken(venue, sellSymbol);
+  const buy = venue && swapToken(venue, buySymbol);
+  return Boolean(venue && sell && buy && uniswapOnly(venue, sell, buy));
+}
+
+/**
+ * How far under the market rate a quote is, as "7.2%", when that's more than
+ * Bitdrum's usual 2%: only a token allowed more (G$) gets there.
+ */
+function underMarket(r: SwapRow, marketBuyUnits: bigint): string | undefined {
+  const quoted = BigInt(r.quoted_buy_units);
+  if (marketBuyUnits <= 0n || quoted >= marketBuyUnits) return undefined;
+  const bps = Number(((marketBuyUnits - quoted) * 10_000n) / marketBuyUnits);
+  return bps > DEFAULT_MARKET_GAP_BPS ? `${(bps / 100).toFixed(1)}%` : undefined;
+}
+
 /** Every value here is computed by Bitdrum. */
 function swapPrompt(r: SwapRow, market: SwapMarket): Prompt {
   const venue = SWAP_VENUES[r.chain]!;
   const sell = swapToken(venue, r.sell_symbol)!;
   const buy = swapToken(venue, r.buy_symbol)!;
   const uniswap = r.venue === "uniswap";
+  const under = underMarket(r, market.marketBuyUnits);
+  const wide = (sell.marketGapBps ?? 0) >= (buy.marketGapBps ?? 0) ? sell : buy;
   return {
     title: "Swap in your wallet?",
     rows: [
@@ -3498,14 +3523,18 @@ function swapPrompt(r: SwapRow, market: SwapMarket): Prompt {
       { label: "You get", value: `at least ${fmtToken(BigInt(r.min_buy_units), buy.decimals)} ${buy.symbol}` },
       { label: "Expected", value: `about ${fmtToken(BigInt(r.quoted_buy_units), buy.decimals)} ${buy.symbol}` },
       { label: "Market rate", value: `about ${fmtToken(market.marketBuyUnits, buy.decimals)} ${buy.symbol} (${market.sources.join(", ")})` },
-      ...(uniswap ? [{ label: "Through", value: "Uniswap, as Textile has no usable price right now" }] : []),
+      ...(uniswap ? [{ label: "Through", value: onlyUniswap(r.chain, r.sell_symbol, r.buy_symbol) ? "Uniswap" : "Uniswap, as Textile has no usable price right now" }] : []),
       { label: "Network", value: chainName(r.chain) },
       { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${swapFeeAsset(r)}, paid from this wallet` },
       uniswap
         ? { label: "Pool fees", value: `${routeFees(r.route ?? "")}, included` }
         : { label: "Textile fee", value: `${fmtToken(BigInt(r.textile_fee_units), sell.decimals)} ${sell.symbol}, included` },
     ],
-    detail: ["The result stays in this wallet. If the price falls below the minimum, nothing is swapped."],
+    detail: [
+      ...(under ? [`That's ${under} under the market rate. Bitdrum allows up to ${marketGapBps(sell, buy) / 100}% for ${wide.symbol}, which trades under its listed price on ${chainName(r.chain)}.`] : []),
+      ...(buy.native ? [`The ${buy.symbol} arrives as ${buy.symbol} itself, which pays ${chainName(r.chain)}'s network fees.`] : []),
+      "The result stays in this wallet. If the price falls below the minimum, nothing is swapped.",
+    ],
     action: "Approve with passkey",
     tone: "pay",
   };

@@ -172,6 +172,8 @@ export interface SwapQuoteResult extends SwapPlan {
   textileFeeUnits: bigint;
   feeAsset: string;
   venue: SwapVenueName;
+  /** What the independent market rate would give for the same amount, in units of the bought token. */
+  marketBuyUnits?: bigint;
 }
 
 /** Fields of a swap's record as it moves along. */

@@ -1,9 +1,9 @@
-import { AbiCoder, Interface, formatUnits, getAddress, parseUnits, zeroPadValue } from "ethers";
+import { AbiCoder, Interface, formatUnits, getAddress, id as topicOf, parseUnits, zeroPadValue } from "ethers";
 import { UserError, errorMessage } from "../errors.js";
 import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
 import { type EvmSendStatus, type EvmUsdt, gasText } from "./evm.js";
 import type { MarketPrices } from "./market.js";
-import { SWAP_VENUES, swapOffer, swapPair, swapToken, type SwapToken, type SwapVenue } from "./swap-pairs.js";
+import { SWAP_VENUES, marketGapBps, swapOffer, swapPair, swapToken, uniswapOnly, type SwapToken, type SwapVenue } from "./swap-pairs.js";
 import { NoQuote, type RfqBody, type RfqFirm, type RfqPreview, type TextileClient } from "./textile.js";
 import type { FeeChoice, SwapApi, SwapMarket, SwapPlan, SwapProgress, SwapQuoteInput, SwapQuoteResult, SwapShortfall, SwapVenueName } from "./types.js";
 import { UNISWAP, UniswapV3, checkRoute, checkSwapCall, swapCall, type UniswapPricer, type UniswapRoute } from "./uniswap.js";
@@ -12,8 +12,9 @@ import { ORDER, REACTOR, checkSwapTx, same, type DecodedOrder } from "./swap-che
 export { checkSwapTx, type SwapCheck } from "./swap-check.js";
 
 /**
- * Swaps through Textile's RFQ venue, from this wallet's own EVM key, and
- * through Uniswap on Celo when Textile has no usable price.
+ * Swaps through Textile's RFQ venue, from this wallet's own EVM key, through
+ * Uniswap on Celo when Textile has no usable price, and through Uniswap only
+ * for the directions Textile doesn't trade (USDT to BNB).
  *
  * Textile sets the price and returns the transaction to sign, and neither is
  * taken on trust. The price must be close to an independent market rate. The
@@ -28,12 +29,13 @@ export { checkSwapTx, type SwapCheck } from "./swap-check.js";
  * minimum.
  */
 
-/** The price may move this much between the quote and the firm price, and the human approves that floor. */
+/**
+ * The price may move this much between the quote and the firm price, and the
+ * human approves that floor. How far under the independent market rate a
+ * price may be is per pair (`marketGapBps`: 2%, or a token's own), and the
+ * approved floor may be that plus this.
+ */
 const SLIPPAGE_BPS = 100n;
-/** How far below the independent market rate Textile's price may be. */
-const MAX_QUOTE_GAP_BPS = 200n;
-/** How far below it the approved floor may be: the price gap plus the slippage above. */
-const MAX_FLOOR_GAP_BPS = 300n;
 /** Gas the fee cap is sized for. Real swaps used 173k to 348k on these chains in November 2026. */
 const APPROVE_GAS = 120_000n;
 const SWAP_GAS = 600_000n;
@@ -54,13 +56,15 @@ const PERMIT2_ADDRESS = "0x000000000022D473030F116dDEE9F6B43aC78BA3";
 const DEADLINE_MARGIN_SECS = 300n;
 /** A Uniswap swap that hasn't been included by then can never run. */
 const UNISWAP_DEADLINE_SECS = 600;
-/** Gas a Uniswap swap's fee cap is sized for. 25,000 G$ through three pools used 684k on a Celo fork on 2026-11-24 (G$ is a Superfluid token, with costly transfers); a fourth pool adds more. */
-const UNISWAP_SWAP_GAS = 1_000_000n;
+/** Gas a swap's fee cap is sized for on `chain`, through `venue`. */
+const swapGas = (chain: string, venue: SwapVenueName): bigint => (venue === "uniswap" ? BigInt(UNISWAP[chain]!.swapGas) : SWAP_GAS);
 
 const ERC20 = new Interface(["function approve(address spender, uint256 amount) returns (bool)"]);
 const FEE_CONTROLLER = new Interface(["function FEE_BPS() view returns (uint256)"]);
 const PERMIT2 = new Interface(["function nonceBitmap(address owner, uint256 word) view returns (uint256)"]);
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+/** A wrapped coin's unwrap: Withdrawal(address indexed src, uint256 wad). */
+const WITHDRAWAL_TOPIC = topicOf("Withdrawal(address,uint256)");
 
 
 /** An amount of `token` in its base units, to six decimals or the token's own, whichever is fewer. */
@@ -106,6 +110,8 @@ interface Priced {
   /** Textile's fee in the sold token. Uniswap's pool fees are inside the route's price. */
   feeUnits: bigint;
   route?: UniswapRoute;
+  /** What the independent market rate would give. */
+  marketBuyUnits: bigint;
 }
 
 
@@ -140,16 +146,19 @@ export class SwapEngine implements SwapApi {
     return { venue, chain };
   }
 
-  private tokens(venue: SwapVenue, chain: EvmChain, sellSymbol: string, buySymbol: string): { sell: SwapToken; buy: SwapToken } {
+  /** The two pinned tokens, and whether only Uniswap prices this direction. */
+  private tokens(venue: SwapVenue, chain: EvmChain, sellSymbol: string, buySymbol: string): { sell: SwapToken; buy: SwapToken; only: boolean } {
     const sell = swapToken(venue, sellSymbol);
     const buy = swapToken(venue, buySymbol);
     if (!sell || !buy || sell === buy) throw new UserError(`On ${chain.name} you can swap ${swapOffer(venue)}.`);
+    if (uniswapOnly(venue, sell, buy)) return { sell, buy, only: true };
+    if (sell.native) throw new UserError(`Bitdrum buys ${sell.symbol} but doesn't sell it. On ${chain.name} you can swap ${swapOffer(venue)}.`);
     if (!swapPair(venue, sell, buy)) {
       const usdt = swapToken(venue, "USDT");
-      const viaUsdt = usdt && swapPair(venue, sell, usdt) && swapPair(venue, usdt, buy);
+      const viaUsdt = usdt && swapPair(venue, sell, usdt) && (swapPair(venue, usdt, buy) || uniswapOnly(venue, usdt, buy));
       throw new UserError(`Textile doesn't trade ${sell.symbol} for ${buy.symbol} on ${chain.name}.${viaUsdt ? ` Swap ${sell.symbol} to USDT first, then USDT to ${buy.symbol}.` : ` You can swap ${swapOffer(venue)}.`}`);
     }
-    return { sell, buy };
+    return { sell, buy, only: false };
   }
 
   /** What `sellUnits` buys at the independent market rate, in base units of `buy`. */
@@ -167,7 +176,7 @@ export class SwapEngine implements SwapApi {
    */
   async quote(input: SwapQuoteInput): Promise<SwapQuoteResult> {
     const { venue, chain } = this.place(input.chain);
-    const { sell, buy } = this.tokens(venue, chain, input.sell, input.buy);
+    const { sell, buy, only } = this.tokens(venue, chain, input.sell, input.buy);
     if (!Number.isFinite(input.amount) || input.amount <= 0) throw new UserError("A swap amount must be positive.");
     const sellUnits = swapUnits(input.amount, sell);
     const rpc = this.evm.rpcFor(chain);
@@ -177,7 +186,7 @@ export class SwapEngine implements SwapApi {
     reads.catch(() => {});
     let priced: Priced;
     try {
-      priced = await this.price(venue, chain, sell, buy, sellUnits);
+      priced = await this.price(venue, chain, sell, buy, sellUnits, only);
     } catch (err) {
       if (!(err instanceof NoPrice)) throw err;
       const held = await reads.then(([h]) => h, () => undefined);
@@ -187,7 +196,7 @@ export class SwapEngine implements SwapApi {
     const spender = priced.venue === "uniswap" ? UNISWAP[chain.id]!.router : venue.reactor;
     const allowance = await rpc.allowance(sell.address, me, spender);
     const steps = allowance === sellUnits ? 1n : 2n;
-    const gas = (steps === 2n ? APPROVE_GAS : 0n) + (priced.venue === "uniswap" ? UNISWAP_SWAP_GAS : SWAP_GAS);
+    const gas = (steps === 2n ? APPROVE_GAS : 0n) + swapGas(chain.id, priced.venue);
     const fee = await this.feePlan(chain, gas, steps, native, held, sell, sellUnits);
     if (held < sellUnits || "short" in fee) {
       throw new SwapNotReady({
@@ -217,37 +226,43 @@ export class SwapEngine implements SwapApi {
       ...fee.ok,
       venue: priced.venue,
       ...(priced.route ? { route: priced.route.path } : {}),
+      marketBuyUnits: priced.marketBuyUnits,
     };
   }
 
   /**
-   * Textile's price when it has one within 2% of the independent market rate;
-   * else, where Uniswap is pinned, Uniswap's best route, held to the same 2%.
+   * Textile's price when it has one within the pair's allowance (2%, or a
+   * token's own) of the independent market rate; else, where Uniswap is the
+   * fallback, Uniswap's best route, held to the same allowance. A direction
+   * only Uniswap trades is never asked of Textile.
    */
-  private async price(venue: SwapVenue, chain: EvmChain, sell: SwapToken, buy: SwapToken, sellUnits: bigint): Promise<Priced> {
+  private async price(venue: SwapVenue, chain: EvmChain, sell: SwapToken, buy: SwapToken, sellUnits: bigint, only: boolean): Promise<Priced> {
     // Asked alongside Textile: whichever venue prices the swap is held to it.
     const marketRead = this.marketBuy(venue, sell, buy, sellUnits);
     marketRead.catch(() => {});
-    const fair = async (units: bigint) => units * 10_000n >= (await marketRead).marketBuyUnits * (10_000n - MAX_QUOTE_GAP_BPS);
+    const gap = BigInt(marketGapBps(sell, buy));
+    const fair = async (units: bigint) => units * 10_000n >= (await marketRead).marketBuyUnits * (10_000n - gap);
 
     let preview: RfqPreview | undefined;
     let textileMiss: UserError | undefined;
-    try {
-      preview = await this.textile.preview({ chainId: chain.chainId, sellToken: sell.address, buyToken: buy.address, sellAmount: sellUnits.toString() });
-    } catch (err) {
-      if (!(err instanceof UserError)) throw err;
-      textileMiss = err;
+    if (!only) {
+      try {
+        preview = await this.textile.preview({ chainId: chain.chainId, sellToken: sell.address, buyToken: buy.address, sellAmount: sellUnits.toString() });
+      } catch (err) {
+        if (!(err instanceof UserError)) throw err;
+        textileMiss = err;
+      }
     }
     let textileWorse = false;
     if (preview) {
       if (preview.takerPays > sellUnits || preview.buyAmount === 0n) textileMiss = new UserError("Textile's price didn't match that amount. Nothing was swapped.");
-      else if (await fair(preview.buyAmount)) return { venue: "textile", buyUnits: preview.buyAmount, feeUnits: preview.feeAmount };
+      else if (await fair(preview.buyAmount)) return { venue: "textile", buyUnits: preview.buyAmount, feeUnits: preview.feeAmount, marketBuyUnits: (await marketRead).marketBuyUnits };
       else textileWorse = true;
     }
 
     let route: UniswapRoute | undefined;
     let unreadable = false;
-    const tried = this.uniswap !== null && UNISWAP[chain.id] !== undefined;
+    const tried = this.uniswap !== null && UNISWAP[chain.id] !== undefined && (only || venue.uniswapFallback === true);
     if (tried) {
       route = await this.uniswap!.bestRoute(chain.id, sell.address, buy.address, sellUnits).catch((err) => {
         this.log?.(`Uniswap couldn't price ${sell.symbol} to ${buy.symbol}: ${errorMessage(err)}`);
@@ -261,10 +276,15 @@ export class SwapEngine implements SwapApi {
           route = undefined;
         }
       }
-      if (route && (await fair(route.amountOut))) return { venue: "uniswap", buyUnits: route.amountOut, feeUnits: 0n, route };
+      if (route && (await fair(route.amountOut))) return { venue: "uniswap", buyUnits: route.amountOut, feeUnits: 0n, route, marketBuyUnits: (await marketRead).marketBuyUnits };
     }
 
-    const worse = " more than 2% worse than the independent market rate, so Bitdrum won't use";
+    const worse = ` more than ${Number(gap) / 100}% worse than the independent market rate, so Bitdrum won't use`;
+    if (only) {
+      if (route) throw new UserError(`Uniswap's price is${worse} it. Nothing was swapped.`);
+      if (unreadable) throw new UserError(`${chain.name} didn't answer for Uniswap's prices of ${sell.symbol} to ${buy.symbol}. Nothing was swapped. Try again in a minute.`);
+      throw new NoPrice(`No Uniswap pool route prices ${sell.symbol} to ${buy.symbol} on ${chain.name} right now. Nothing was swapped.`);
+    }
     if (textileWorse && route) throw new UserError(`Textile's and Uniswap's prices are both${worse} them. Nothing was swapped.`);
     if (textileWorse) throw new UserError(`Textile's price is${worse} it. Nothing was swapped.`);
     if (route) throw new UserError(`Textile has no price for this right now, and Uniswap's is${worse} it. Nothing was swapped.`);
@@ -280,10 +300,10 @@ export class SwapEngine implements SwapApi {
    */
   async plan(input: SwapQuoteInput): Promise<SwapQuoteResult> {
     const { venue, chain } = this.place(input.chain);
-    const { sell, buy } = this.tokens(venue, chain, input.sell, input.buy);
+    const { sell, buy, only } = this.tokens(venue, chain, input.sell, input.buy);
     const sellUnits = swapUnits(input.amount, sell);
-    const priced = await this.price(venue, chain, sell, buy, sellUnits);
-    const fee = await this.evm.gasBudget(chain.id, APPROVE_GAS + (priced.venue === "uniswap" ? UNISWAP_SWAP_GAS : SWAP_GAS), "native");
+    const priced = await this.price(venue, chain, sell, buy, sellUnits, only);
+    const fee = await this.evm.gasBudget(chain.id, APPROVE_GAS + swapGas(chain.id, priced.venue), "native");
     return {
       chain: chain.id,
       chainName: chain.name,
@@ -297,12 +317,14 @@ export class SwapEngine implements SwapApi {
       ...fee,
       venue: priced.venue,
       ...(priced.route ? { route: priced.route.path } : {}),
+      marketBuyUnits: priced.marketBuyUnits,
     };
   }
 
   async previewBuy(input: SwapQuoteInput): Promise<bigint> {
     const { venue, chain } = this.place(input.chain);
-    const { sell, buy } = this.tokens(venue, chain, input.sell, input.buy);
+    const { sell, buy, only } = this.tokens(venue, chain, input.sell, input.buy);
+    if (only) throw new UserError(`Textile doesn't price ${sell.symbol} to ${buy.symbol}.`);
     const sellUnits = swapUnits(input.amount, sell);
     const preview = await this.textile.preview({ chainId: chain.chainId, sellToken: sell.address, buyToken: buy.address, sellAmount: sellUnits.toString() });
     if (preview.takerPays > sellUnits || preview.buyAmount === 0n) throw new UserError("Textile's price didn't match that amount.");
@@ -313,7 +335,7 @@ export class SwapEngine implements SwapApi {
     const { venue, chain } = this.place(plan.chain);
     const { sell, buy } = this.tokens(venue, chain, plan.sell, plan.buy);
     const market = await this.marketBuy(venue, sell, buy, plan.sellUnits);
-    if (plan.minBuyUnits * 10_000n < market.marketBuyUnits * (10_000n - MAX_FLOOR_GAP_BPS)) {
+    if (plan.minBuyUnits * 10_000n < market.marketBuyUnits * (10_000n - BigInt(marketGapBps(sell, buy)) - SLIPPAGE_BPS)) {
       throw new UserError("This swap's minimum is too far below the independent market rate, so Bitdrum won't run it. Nothing was swapped. Quote again.");
     }
     return market;
@@ -365,7 +387,8 @@ export class SwapEngine implements SwapApi {
   async execute(id: string, plan: SwapPlan, note: (p: SwapProgress) => void): Promise<SwapProgress> {
     if (plan.venue === "uniswap") return this.executeUniswap(id, plan, note);
     const { venue, chain } = this.place(plan.chain);
-    const { sell, buy } = this.tokens(venue, chain, plan.sell, plan.buy);
+    const { sell, buy, only } = this.tokens(venue, chain, plan.sell, plan.buy);
+    if (only) throw new UserError(`Textile doesn't trade ${sell.symbol} for ${buy.symbol}. Nothing was swapped. Quote again.`);
     const me = this.evm.address;
     const rpc = this.evm.rpcFor(chain);
     const key = `${id}-swap`;
@@ -436,10 +459,10 @@ export class SwapEngine implements SwapApi {
    */
   private async executeUniswap(id: string, plan: SwapPlan, note: (p: SwapProgress) => void): Promise<SwapProgress> {
     const { venue, chain } = this.place(plan.chain);
-    const { sell, buy } = this.tokens(venue, chain, plan.sell, plan.buy);
+    const { sell, buy, only } = this.tokens(venue, chain, plan.sell, plan.buy);
     const d = UNISWAP[chain.id];
     const route = plan.route;
-    if (!d || !route || !this.uniswap) throw new UserError("Uniswap isn't available for this swap now. Nothing was swapped. Quote again.");
+    if (!d || !route || !this.uniswap || !(only || venue.uniswapFallback)) throw new UserError("Uniswap isn't available for this swap now. Nothing was swapped. Quote again.");
     try {
       checkRoute(d, route, sell.address, buy.address);
     } catch {
@@ -465,7 +488,7 @@ export class SwapEngine implements SwapApi {
       if ((await rpc.allowance(sell.address, me, d.router)) !== plan.sellUnits) {
         const approveKey = `${id}-approve`;
         const extra = plan.feeIn === "usdt" ? FEE_CURRENCY_GAS : 0n;
-        const cap = (plan.maxFee * (APPROVE_GAS + extra)) / (APPROVE_GAS + UNISWAP_SWAP_GAS + 2n * extra);
+        const cap = (plan.maxFee * (APPROVE_GAS + extra)) / (APPROVE_GAS + swapGas(chain.id, "uniswap") + 2n * extra);
         const q = await this.evm.quoteCall(chain.id, sell.address, ERC20.encodeFunctionData("approve", [d.router, plan.sellUnits]), plan.feeIn, cap);
         const approval = await this.evm.sendOrKeep(approveKey, q);
         if (approval?.txHash) note({ approve_tx: approval.txHash });
@@ -569,12 +592,16 @@ export class SwapEngine implements SwapApi {
     if (s.status !== "completed") return { status: "failed", ...tx, ...fee, error: "The swap didn't execute, so your tokens didn't move." };
 
     const receipt = s.txHash ? await this.evm.rpcFor(chain).receipt(s.txHash).catch(() => null) : null;
-    const moved = (token: string, topic: 1 | 2) =>
+    const word = (a: string) => zeroPadValue(a, 32).toLowerCase();
+    const logged = (token: string, topic0: string, at: 1 | 2, who: string) =>
       (receipt?.logs ?? [])
-        .filter((l) => same(l.address, token) && l.topics[0] === TRANSFER_TOPIC && l.topics[topic]?.toLowerCase() === zeroPadValue(this.evm.address, 32).toLowerCase())
+        .filter((l) => same(l.address, token) && l.topics[0] === topic0 && l.topics[at]?.toLowerCase() === word(who))
         .reduce((sum, l) => sum + BigInt(l.data), 0n);
+    const moved = (token: string, topic: 1 | 2) => logged(token, TRANSFER_TOPIC, topic, this.evm.address);
     if (!receipt?.logs) return { status: "completed", ...tx, ...fee };
-    const bought = moved(buy.address, 2);
+    // The chain's own coin arrives with no log of its own: what the router unwrapped is what it paid out, in the same call.
+    const router = UNISWAP[chainId]?.router;
+    const bought = buy.native ? (router ? logged(buy.address, WITHDRAWAL_TOPIC, 1, router) : 0n) : moved(buy.address, 2);
     return {
       status: "completed",
       ...tx,

@@ -150,7 +150,8 @@ interface Token {
 export function scanTokens(chain: string): Token[] {
   const venue = SWAP_VENUES[chain];
   const main = EVM_CHAINS[chain];
-  const tokens: Token[] = venue ? venue.tokens.map((t) => ({ symbol: t.symbol, address: t.address, decimals: t.decimals })) : main ? [{ symbol: "USDT", address: main.usdt, decimals: main.decimals }] : [];
+  // A chain's own coin (BNB) moves without a token log: what it lists is its wrapped token, which isn't a deposit.
+  const tokens: Token[] = venue ? venue.tokens.filter((t) => !t.native).map((t) => ({ symbol: t.symbol, address: t.address, decimals: t.decimals })) : main ? [{ symbol: "USDT", address: main.usdt, decimals: main.decimals }] : [];
   const bridged = EVM_CHAINS[`${chain}-bridged`];
   if (bridged) tokens.push({ symbol: "USDT", address: bridged.usdt, decimals: bridged.decimals });
   return tokens;

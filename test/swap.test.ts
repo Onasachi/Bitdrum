@@ -42,6 +42,7 @@ const PERMIT2 = new Interface(["function nonceBitmap(address owner, uint256 word
 const ROUTER = new Interface([
   "function exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum) params) payable returns (uint256 amountOut)",
   "function multicall(uint256 deadline, bytes[] data) payable returns (bytes[] results)",
+  "function unwrapWETH9(uint256 amountMinimum, address recipient) payable",
 ]);
 const MULTICALL = new Interface(["function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)"]);
 const BALANCE_OF = new Interface(["function balanceOf(address owner) view returns (uint256)"]);
@@ -52,6 +53,7 @@ const ORDER =
   "tuple(address token,uint256 amount,uint256 maxAmount) input,tuple(address token,uint256 amount,address recipient)[] outputs)";
 const coder = AbiCoder.defaultAbiCoder();
 const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const WITHDRAWAL = "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65";
 
 interface PlainOrder {
   info: [string, string, bigint, bigint, string, string];
@@ -168,13 +170,17 @@ class SwapChain implements EvmRpc {
   }
 
   private fee = (paid: bigint) => (paid * 2n) / 10_000n;
-  /** A Uniswap router call, read as SwapRouter02 would. */
+  /** A Uniswap router call, read as SwapRouter02 would: a swap, and maybe an unwrap of the wrapped coin it bought. */
   private routed(data: string) {
     const outer = ROUTER.parseTransaction({ data })!;
-    const [inner] = outer.args[1] as string[];
+    const [inner, unwrap] = outer.args[1] as string[];
     const p = ROUTER.parseTransaction({ data: inner! })!.args[0] as unknown as { path: string; recipient: string; amountIn: bigint; amountOutMinimum: bigint };
     const { tokens } = decodePath(p.path);
-    return { deadline: outer.args[0] as bigint, sell: tokens[0]!, buy: tokens.at(-1)!, recipient: p.recipient, amountIn: p.amountIn, minOut: p.amountOutMinimum, out: this.uniswapOut(tokens[0]!, tokens.at(-1)!, p.amountIn) };
+    const u = unwrap ? (ROUTER.parseTransaction({ data: unwrap })!.args as unknown as [bigint, string]) : undefined;
+    return {
+      deadline: outer.args[0] as bigint, sell: tokens[0]!, buy: tokens.at(-1)!, recipient: p.recipient, amountIn: p.amountIn, minOut: p.amountOutMinimum, out: this.uniswapOut(tokens[0]!, tokens.at(-1)!, p.amountIn),
+      ...(u ? { unwrapMin: u[0], unwrapTo: getAddress(u[1]) } : {}),
+    };
   }
   private fails(from: string, to: string, data: string): string | null {
     if (data.startsWith(ERC20.getFunction("approve")!.selector)) return null;
@@ -184,6 +190,7 @@ class SwapChain implements EvmRpc {
       if (this.bal(r.sell, from) < r.amountIn) return "insufficient balance";
       if ((this.allowed.get(`${this.k(r.sell, from)}|${getAddress(this.router)}`) ?? 0n) < r.amountIn) return "insufficient allowance";
       if (r.out < r.minOut) return "Too little received";
+      if (r.unwrapTo && (getAddress(r.recipient) !== getAddress(this.router) || r.out < r.unwrapMin!)) return "Insufficient WETH9";
       return null;
     }
     if (getAddress(to) !== getAddress(this.venue.reactor)) return "unknown contract";
@@ -218,6 +225,12 @@ class SwapChain implements EvmRpc {
           move(r.sell, from, POOL, r.amountIn);
           this.fund(r.buy, POOL, this.bal(r.buy, POOL) + r.out);
           move(r.buy, POOL, r.recipient, r.out);
+          if (r.unwrapTo) {
+            // The router unwraps what it holds and sends the coin itself, which leaves no token log of its own.
+            this.fund(r.buy, r.recipient, this.bal(r.buy, r.recipient) - r.out);
+            logs.push({ address: r.buy, topics: [WITHDRAWAL, zeroPadValue(this.router, 32)], data: toBeHex(r.out, 32) });
+            this.coins.set(r.unwrapTo, (this.coins.get(r.unwrapTo) ?? 0n) + r.out);
+          }
         } else {
           for (const o of ordersIn(tx.data)) {
             this.usedNonces.add(`${getAddress(o.info[1])}:${o.info[2]}`);
@@ -946,6 +959,54 @@ describe("the swap service", () => {
     expect(out.received).toMatch(/USDT$/);
     expect(s.store.getSwap(q.swap_id)).toMatchObject({ venue: "uniswap", status: "completed" });
   });
+
+  it("shows the human that BNB comes through Uniswap and arrives as BNB itself", async () => {
+    const u = fakeBnbUniswap();
+    const s = await service({ market: bnbMarket, uniswap: u.pricer });
+    s.chain.uniswapOut = u.pays;
+    const q = await ready(s.svc.quoteSwap({ chain: "bsc", sell: "USDT", buy: "BNB", amount: 6 }));
+    expect(q).toMatchObject({ through: "Uniswap", you_sell: "6 USDT", you_get_about: "0.01 BNB", pool_fees_included: "0.05%" });
+    expect("under_market_rate" in q).toBe(false);
+    const out = (await s.svc.swap(q.swap_id)) as { status: string; received: string };
+    const rows = Object.fromEntries(s.prompts[0]!.rows!.map((r) => [r.label, r.value]));
+    expect(rows["Through"]).toBe("Uniswap");
+    expect(rows["You get"]).toBe("at least 0.0099 BNB");
+    expect(s.prompts[0]!.detail).toContain("The BNB arrives as BNB itself, which pays BNB Smart Chain's network fees.");
+    expect(out).toMatchObject({ status: "completed", received: "0.01 BNB" });
+  });
+
+  it("tells the agent and the human how far under the market a G$ sale is", async () => {
+    const u = fakeUniswap({ pct: 93n });
+    const s = await service({ chainId: "celo", noMakers: true, uniswap: u.pricer });
+    s.chain.uniswapOut = u.pays;
+    s.chain.fund(swapToken(SWAP_VENUES.celo!, "G$")!.address, ME, 25_000n * 10n ** 18n);
+    const q = await ready(s.svc.quoteSwap({ chain: "celo", sell: "G$", buy: "USDT", amount: 25_000 }));
+    expect(q).toMatchObject({ under_market_rate: "7.0%", next: expect.stringMatching(/^Tell the human this price is under the market rate, then call swap/) });
+    expect((await s.svc.swap(q.swap_id)) as { status: string }).toMatchObject({ status: "completed" });
+    expect(s.prompts[0]!.detail![0]).toBe("That's 7.0% under the market rate. Bitdrum allows up to 10% for G$, which trades under its listed price on Celo.");
+    // Within 2%, nothing extra is said.
+    const fair = await service({ chainId: "celo", noMakers: true, uniswap: fakeUniswap({ pct: 99n }).pricer });
+    fair.chain.fund(swapToken(SWAP_VENUES.celo!, "G$")!.address, ME, 25_000n * 10n ** 18n);
+    expect("under_market_rate" in (await ready(fair.svc.quoteSwap({ chain: "celo", sell: "G$", buy: "USDT", amount: 25_000 })))).toBe(false);
+  });
+
+  it("shows a way to the first BNB when the wallet has none for the fee, where moves between networks are on", async () => {
+    const u = fakeBnbUniswap();
+    const s = await setup("bsc", { coin: 0n, market: bnbMarket, uniswap: u.pricer });
+    const quote = (bridges?: unknown) => {
+      const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000 }), s.evm, async () => ({}), s.engine, undefined, undefined, bridges as never);
+      const svc = new PaymentService({
+        store: new Store(path.join(s.dir, `swap-${bridges ? "b" : "n"}.db`)), wallet: async () => wallet, approvalMode: "passkey", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [], autoApprove: true,
+        passkey: { approve: async () => {} },
+      });
+      return svc.quoteSwap({ chain: "bsc", sell: "USDT", buy: "BNB", amount: 6 }) as Promise<Record<string, unknown>>;
+    };
+    const withMoves = await quote({});
+    expect(withMoves).toMatchObject({ can_swap_now: false, through: "Uniswap", price_now: "6 USDT would get about 0.01 BNB" });
+    expect(withMoves.tip).toBe("To get the first BNB without sending any, move a little USDT from Celo with quote_bridge: when this wallet holds too little BNB, part of what arrives comes as BNB.");
+    expect((await quote()).tip).toBeUndefined();
+    expect(s.chain.sent).toHaveLength(0);
+  });
 });
 
 /** Every Celo swap token, priced as these tests' market prices it: 1,440 of anything per USDT. */
@@ -980,6 +1041,33 @@ function fakeUniswap(o: { pct?: bigint; later?: bigint; none?: boolean } = {}) {
     },
   };
   return { pricer, calls, pays: (sell: string, buy: string, amountIn: bigint) => marketOut(sell, buy, amountIn, o.later ?? o.pct) };
+}
+
+/** BNB as these tests' market prices it: 600 USDT each. Both have 18 decimals on BNB Smart Chain. */
+const bnbFor = (usdtUnits: bigint, pct = 100n) => (usdtUnits * pct) / (600n * 100n);
+const bnbMarket = {
+  rate: async (_v: SwapVenue, sell: SwapToken, buy: SwapToken) => ({
+    rate: sell.symbol === "USDT" && buy.symbol === "BNB" ? 1 / 600 : sell.symbol === "USDT" ? 1440 : 1 / 1440,
+    sources: ["CoinGecko", "DefiLlama"],
+  }),
+};
+
+/** Uniswap on BNB Smart Chain: one USDT/WBNB pool paying `pct`% of the market. */
+function fakeBnbUniswap(o: { pct?: bigint; none?: boolean } = {}) {
+  const calls = { best: 0, quote: 0 };
+  const pricer: UniswapPricer = {
+    bestRoute: async (_chain, sell, buy, amountIn) => {
+      calls.best++;
+      if (o.none) return undefined;
+      const tokens = [getAddress(sell), getAddress(buy)];
+      return { tokens, fees: [500], path: encodePath(tokens, [500]), amountOut: bnbFor(amountIn, o.pct) };
+    },
+    quotePath: async (_chain, _path, amountIn) => {
+      calls.quote++;
+      return bnbFor(amountIn, o.pct);
+    },
+  };
+  return { pricer, calls, pays: (_sell: string, _buy: string, amountIn: bigint) => bnbFor(amountIn, o.pct) };
 }
 
 describe("quoting before the wallet is ready", () => {
@@ -1066,18 +1154,37 @@ describe("the Uniswap fallback", () => {
     expect(s.textile.calls.map((c) => c.path)).toEqual(["/rfq/preview"]);
   });
 
-  it("holds Uniswap to the same 2% market check", async () => {
-    const s = await withG({ u: fakeUniswap({ pct: 97n }) });
+  it("holds Uniswap to the same market check: 2% under the market, or 10% for G$", async () => {
+    const s = await withG({ u: fakeUniswap({ pct: 89n }) });
     await expect(s.engine.quote({ chain: "celo", sell: "G$", buy: "USDT", amount: 25_000 })).rejects.toThrow(
+      /^Textile has no price for this right now, and Uniswap's is more than 10% worse than the independent market rate, so Bitdrum won't use it\. Nothing was swapped\.$/,
+    );
+    const w = await withG({ u: fakeUniswap({ pct: 97n }) });
+    w.chain.fund(t("wBRL").address, ME, 100n * 10n ** 18n);
+    await expect(w.engine.quote({ chain: "celo", sell: "wBRL", buy: "USDT", amount: 50 })).rejects.toThrow(
       /^Textile has no price for this right now, and Uniswap's is more than 2% worse than the independent market rate, so Bitdrum won't use it\. Nothing was swapped\.$/,
     );
   });
 
-  it("uses Uniswap when Textile's own price is more than 2% under the market, and refuses when both are", async () => {
-    const good = await withG({ noMakers: false, rate: 1500n });
+  it("sells G$ up to 10% under the market, as Celo's pools price it, with the floor held to that and the slippage", async () => {
+    // Celo's pools paid 7.2% under CoinGecko's G$ price on 2026-12-02.
+    const s = await withG({ u: fakeUniswap({ pct: 93n }) });
+    const q = await s.engine.quote({ chain: "celo", sell: "G$", buy: "USDT", amount: 25_000 });
+    const market = marketOut(t("G$").address, t("USDT").address, G);
+    expect(q).toMatchObject({ venue: "uniswap", buyUnits: (market * 93n) / 100n, marketBuyUnits: market });
+    await expect(s.engine.marketCheck(plain(q))).resolves.toMatchObject({ marketBuyUnits: market });
+    await expect(s.engine.marketCheck({ ...plain(q), minBuyUnits: (market * 88n) / 100n })).rejects.toThrow(/too far below the independent market rate/);
+    expect((await s.engine.execute("sw_gd", plain(q), () => {})).status).toBe("completed");
+    // Buying G$ already gets more than the market rate.
+    const buy = await withG({ u: fakeUniswap({ pct: 107n }) });
+    expect((await buy.engine.quote({ chain: "celo", sell: "USDT", buy: "G$", amount: 3 })).venue).toBe("uniswap");
+  });
+
+  it("uses Uniswap when Textile's own price is too far under the market, and refuses when both are", async () => {
+    const good = await withG({ noMakers: false, rate: 1700n });
     expect((await good.engine.quote({ chain: "celo", sell: "G$", buy: "USDT", amount: 25_000 })).venue).toBe("uniswap");
-    const bad = await withG({ noMakers: false, rate: 1500n, u: fakeUniswap({ pct: 97n }) });
-    await expect(bad.engine.quote({ chain: "celo", sell: "G$", buy: "USDT", amount: 25_000 })).rejects.toThrow(/Textile's and Uniswap's prices are both more than 2% worse/);
+    const bad = await withG({ noMakers: false, rate: 1700n, u: fakeUniswap({ pct: 85n }) });
+    await expect(bad.engine.quote({ chain: "celo", sell: "G$", buy: "USDT", amount: 25_000 })).rejects.toThrow(/Textile's and Uniswap's prices are both more than 10% worse/);
     // Textile within 2% is used, and Uniswap isn't asked.
     const textile = await withG({ noMakers: false });
     expect((await textile.engine.quote({ chain: "celo", sell: "G$", buy: "USDT", amount: 25_000 })).venue).toBe("textile");
@@ -1155,6 +1262,125 @@ describe("the Uniswap fallback", () => {
     const edited = { ...plain(q), route: encodePath([t("G$").address, OTHER, t("USDT").address], [500, 100]) };
     await expect(s.engine.execute("sw_edit", edited, () => {})).rejects.toThrow(/route failed Bitdrum's check/);
     expect(s.chain.sent).toHaveLength(0);
+  });
+});
+
+describe("buying BNB on BNB Smart Chain", () => {
+  const bsc = SWAP_VENUES.bsc!;
+  const d = UNISWAP.bsc!;
+  const usdt = swapToken(bsc, "USDT")!;
+  const bnb = swapToken(bsc, "BNB")!;
+  const cngn = swapToken(bsc, "cNGN")!;
+  async function buying(o: Parameters<typeof setup>[1] & { u?: ReturnType<typeof fakeBnbUniswap> } = {}) {
+    const u = o.u ?? fakeBnbUniswap();
+    const s = await setup("bsc", { market: bnbMarket, uniswap: u.pricer, ...o });
+    s.chain.uniswapOut = u.pays;
+    return { ...s, u };
+  }
+
+  it("buys BNB through Uniswap without asking Textile: exact approval, then the swap and one unwrap to this wallet", async () => {
+    const s = await buying();
+    const q = await s.engine.quote({ chain: "bsc", sell: "USDT", buy: "BNB", amount: 6 });
+    expect(q).toMatchObject({ venue: "uniswap", sell: "USDT", buy: "BNB", buyUnits: 10n ** 16n, minBuyUnits: (10n ** 16n * 99n) / 100n, textileFeeUnits: 0n, feeIn: "native", feeAsset: "BNB" });
+    expect(decodePath(q.route!).tokens).toEqual([usdt.address, bnb.address]);
+    const coin = await s.chain.balance(ME);
+    const out = await s.engine.execute("sw_bnb", plain(q), () => {});
+    expect(out).toMatchObject({ status: "completed", sold_units: USDT(6n).toString(), bought_units: (10n ** 16n).toString() });
+    expect(out.error).toBeUndefined();
+    // BNB itself arrived, and no WBNB stayed with the wallet or the router.
+    expect((await s.chain.balance(ME)) - coin).toBe(10n ** 16n);
+    expect(s.chain.bal(bnb.address, ME)).toBe(0n);
+    expect(s.chain.bal(bnb.address, d.router)).toBe(0n);
+
+    expect(s.chain.sent).toHaveLength(2);
+    const [approve, swap] = s.chain.sent;
+    expect(approve!.to).toBe(usdt.address);
+    const [spender, amount] = ERC20.decodeFunctionData("approve", approve!.data) as unknown as [string, bigint];
+    expect([spender, amount]).toEqual([d.router, USDT(6n)]);
+    expect(swap!.to).toBe(d.router);
+    const calls = ROUTER.parseTransaction({ data: swap!.data })!.args[1] as string[];
+    expect(calls).toHaveLength(2);
+    const p = ROUTER.parseTransaction({ data: calls[0]! })!.args[0] as unknown as { recipient: string; amountIn: bigint; amountOutMinimum: bigint };
+    expect([getAddress(p.recipient), p.amountIn, p.amountOutMinimum]).toEqual([d.router, USDT(6n), q.minBuyUnits]);
+    const [min, to] = ROUTER.parseTransaction({ data: calls[1]! })!.args as unknown as [bigint, string];
+    expect([min, getAddress(to)]).toEqual([q.minBuyUnits, ME]);
+    expect(s.textile.calls).toHaveLength(0);
+  });
+
+  it("buys only: selling BNB, or swapping another token for it, is refused before any price is asked", async () => {
+    const s = await buying();
+    await expect(s.engine.quote({ chain: "bsc", sell: "BNB", buy: "USDT", amount: 0.01 })).rejects.toThrow(
+      /^Bitdrum buys BNB but doesn't sell it\. On BNB Smart Chain you can swap between USDT and cNGN, and from USDT to BNB\.$/,
+    );
+    s.chain.fund(cngn.address, ME, CNGN(10_000n));
+    await expect(s.engine.quote({ chain: "bsc", sell: "cNGN", buy: "BNB", amount: 1000 })).rejects.toThrow(/^Textile doesn't trade cNGN for BNB on BNB Smart Chain\. Swap cNGN to USDT first, then USDT to BNB\.$/);
+    expect(s.u.calls.best).toBe(0);
+    expect(s.textile.calls).toHaveLength(0);
+    const celo = await setup("celo");
+    await expect(celo.engine.quote({ chain: "celo", sell: "USDT", buy: "BNB", amount: 1 })).rejects.toThrow(/^On Celo you can swap between USDT and any of/);
+  });
+
+  it("holds Uniswap's BNB price to the 2% market check, and says when no pool prices it", async () => {
+    const cheap = await buying({ u: fakeBnbUniswap({ pct: 97n }) });
+    await expect(cheap.engine.quote({ chain: "bsc", sell: "USDT", buy: "BNB", amount: 6 })).rejects.toThrow(
+      /^Uniswap's price is more than 2% worse than the independent market rate, so Bitdrum won't use it\. Nothing was swapped\.$/,
+    );
+    const none = await buying({ u: fakeBnbUniswap({ none: true }) });
+    await expect(none.engine.quote({ chain: "bsc", sell: "USDT", buy: "BNB", amount: 6 })).rejects.toThrow(
+      /^No Uniswap pool route prices USDT to BNB on BNB Smart Chain right now\. Nothing was swapped\. The USDT stays in this wallet: ask for a quote again later\.$/,
+    );
+    const down = fakeBnbUniswap();
+    down.pricer.bestRoute = async () => {
+      throw new Error("The operation was aborted due to timeout");
+    };
+    const silent = await buying({ u: down });
+    await expect(silent.engine.quote({ chain: "bsc", sell: "USDT", buy: "BNB", amount: 6 })).rejects.toThrow(
+      /^BNB Smart Chain didn't answer for Uniswap's prices of USDT to BNB\. Nothing was swapped\. Try again in a minute\.$/,
+    );
+    expect([cheap, none, silent].every((x) => x.textile.calls.length === 0)).toBe(true);
+  });
+
+  it("leaves Textile's pair there to Textile, and runs a stored swap only through its own venue", async () => {
+    const s = await buying({ noMakers: true });
+    await expect(s.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 5 })).rejects.toThrow(/^No one is pricing USDT to cNGN on BNB Smart Chain right now: Textile's market makers aren't quoting it\. Nothing/);
+    expect(s.u.calls.best).toBe(0);
+    const viaUniswap = { chain: "bsc", sell: "USDT", buy: "cNGN", sellUnits: USDT(5n), minBuyUnits: 1n, maxFee: 10n ** 15n, feeIn: "native" as const, venue: "uniswap" as const, route: encodePath([usdt.address, cngn.address], [100]) };
+    await expect(s.engine.execute("sw_cngn_uni", viaUniswap, () => {})).rejects.toThrow(/^Uniswap isn't available for this swap now\. Nothing was swapped\. Quote again\.$/);
+    const q = await (await buying()).engine.quote({ chain: "bsc", sell: "USDT", buy: "BNB", amount: 6 });
+    await expect(s.engine.execute("sw_bnb_textile", { ...plain(q), venue: "textile" }, () => {})).rejects.toThrow(/^Textile doesn't trade USDT for BNB\. Nothing was swapped\. Quote again\.$/);
+    expect(s.chain.sent).toHaveLength(0);
+  });
+
+  it("without BNB for the network fee, gives the price and says what's missing", async () => {
+    const s = await buying({ coin: 0n });
+    const err = (await s.engine.quote({ chain: "bsc", sell: "USDT", buy: "BNB", amount: 6 }).catch((e: Error) => e)) as SwapNotReady;
+    expect(err).toBeInstanceOf(SwapNotReady);
+    expect(err.shortfall).toMatchObject({ venue: "uniswap", buy: "BNB", buyUnits: 10n ** 16n, fee: { gasCoin: "BNB" } });
+    expect(err.shortfall.fee!.inUsdt).toBeUndefined();
+    expect(err.message).toMatch(/^Not enough BNB for the BNB Smart Chain network fee to swap yet\. Nothing was swapped\. Right now 6 USDT would get about 0\.01 BNB through Uniswap\./);
+    expect(s.chain.sent).toHaveLength(0);
+  });
+
+  it("checks a BNB swap is exactly the swap to the router and one unwrap to this wallet", () => {
+    const path = encodePath([usdt.address, bnb.address], [500]);
+    const check = { sell: usdt.address, buy: bnb.address, recipient: ME, amountIn: 5n, minOut: 4n };
+    const ok = swapCall(d, path, ME, 5n, 4n, 2_000_000_000);
+    expect(() => checkSwapCall(d, ok.to, ok.data, check)).not.toThrow();
+    const multicall = (calls: string[]) => ROUTER.encodeFunctionData("multicall(uint256,bytes[])", [2_000_000_000, calls]);
+    const swapTo = (to: string, min = 4n) => ROUTER.encodeFunctionData("exactInput", [[path, to, 5n, min]]);
+    const unwrapTo = (to: string, min = 4n) => ROUTER.encodeFunctionData("unwrapWETH9", [min, to]);
+    // WBNB paid to the wallet would leave it holding WBNB, not BNB.
+    expect(() => checkSwapCall(d, ok.to, multicall([swapTo(ME)]), check)).toThrow(/one plain swap and unwrap/);
+    expect(() => checkSwapCall(d, ok.to, multicall([swapTo(ME), unwrapTo(ME)]), check)).toThrow(/pays someone else/);
+    expect(() => checkSwapCall(d, ok.to, multicall([swapTo(d.router), unwrapTo(OTHER)]), check)).toThrow(/pays someone else/);
+    expect(() => checkSwapCall(d, ok.to, multicall([swapTo(d.router), unwrapTo(ME, 3n)]), check)).toThrow(/minimum is below/);
+    expect(() => checkSwapCall(d, ok.to, multicall([swapTo(d.router, 3n), unwrapTo(ME)]), check)).toThrow(/minimum is below/);
+    expect(() => checkSwapCall(d, ok.to, multicall([swapTo(d.router), unwrapTo(ME), unwrapTo(ME)]), check)).toThrow(/one plain swap and unwrap/);
+    expect(() => checkSwapCall(d, ok.to, multicall([swapTo(d.router), swapTo(d.router)]), check)).toThrow(/doesn't pay the coin out/);
+    expect(() => checkSwapCall(d, OTHER, ok.data, check)).toThrow(/pinned router/);
+    // A swap that buys a token rather than the coin never unwraps.
+    const toCngn = swapCall(d, encodePath([usdt.address, cngn.address], [100]), ME, 5n, 4n, 2_000_000_000);
+    expect(ROUTER.parseTransaction({ data: toCngn.data })!.args[1]).toHaveLength(1);
   });
 });
 
@@ -1258,13 +1484,19 @@ describe("finding a Uniswap route", () => {
 
   it("pins every contract with a valid checksum, and hubs that are also swap tokens are the same contracts", () => {
     for (const dep of Object.values(UNISWAP)) {
-      for (const a of [dep.factory, dep.quoter, dep.router, dep.multicall, ...dep.hubs.map((h) => h.address)]) expect(getAddress(a)).toBe(a);
+      for (const a of [dep.factory, dep.quoter, dep.router, dep.multicall, ...dep.hubs.map((h) => h.address), ...(dep.wrappedNative ? [dep.wrappedNative] : [])]) expect(getAddress(a)).toBe(a);
     }
-    expect(Object.keys(UNISWAP)).toEqual(["celo"]);
-    for (const h of d.hubs) {
-      const s = swapToken(SWAP_VENUES.celo!, h.symbol);
-      if (s) expect(s.address).toBe(h.address);
+    expect(Object.keys(UNISWAP)).toEqual(["celo", "bsc"]);
+    for (const [chain, dep] of Object.entries(UNISWAP)) {
+      for (const h of dep.hubs) {
+        const s = swapToken(SWAP_VENUES[chain]!, h.symbol);
+        if (s) expect(s.address).toBe(h.address);
+      }
     }
+    // BNB is bought as its wrapped token, which the router unwraps; CELO is a token itself.
+    expect(UNISWAP.bsc!.wrappedNative).toBe(swapToken(SWAP_VENUES.bsc!, "BNB")!.address);
+    expect(UNISWAP.bsc!.hubs.find((h) => h.symbol === "WBNB")!.address).toBe(UNISWAP.bsc!.wrappedNative);
+    expect(UNISWAP.celo!.wrappedNative).toBeUndefined();
   });
 
   it("returns nothing when no pool path exists, and lists pools once for a while", async () => {
@@ -1273,7 +1505,7 @@ describe("finding a Uniswap route", () => {
     const listed = counts.getPool;
     await uni.bestRoute("celo", tok("VGBP"), tok("USDT"), 10n ** 18n);
     expect(counts.getPool).toBe(listed);
-    expect(await uni.bestRoute("bsc", tok("G$"), tok("USDT"), 1n)).toBeUndefined();
+    expect(await uni.bestRoute("polygon", tok("G$"), tok("USDT"), 1n)).toBeUndefined();
   });
 });
 
@@ -1386,7 +1618,11 @@ describe("turning swaps on", () => {
         const listed = JSON.parse(((await client.callTool({ name: "list_swaps", arguments: {} })).content as Array<{ text: string }>)[0]!.text);
         expect(listed.chains.map((c: { chain: string }) => c.chain)).toEqual(["celo", "bsc"]);
         expect(listed.chains[0].pairs).toHaveLength(15);
-        expect(listed.chains[1].pairs).toEqual(["cNGN ↔ USDT"]);
+        expect(listed.chains[1].pairs).toEqual(["cNGN ↔ USDT", "USDT → BNB"]);
+        const bnb = listed.chains[1].tokens.find((t: { symbol: string }) => t.symbol === "BNB");
+        expect(bnb).toMatchObject({ swaps_with: ["USDT"], note: "Bought with USDT through Uniswap, not sold. It arrives as BNB itself." });
+        expect(bnb.contract).toBeUndefined();
+        expect(listed.chains[1].tokens.find((t: { symbol: string }) => t.symbol === "USDT").swaps_with).toEqual(["cNGN", "BNB"]);
         expect(listed.chains[0].tokens.find((t: { symbol: string }) => t.symbol === "wARS")).toMatchObject({ name: "Argentine peso", swaps_with: ["USDT"] });
         // A wallet on this machine has no hosted page to point to.
         expect(listed.page).toBeUndefined();

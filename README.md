@@ -58,11 +58,15 @@ Both are off until you configure them (see [Configuration](#configuration)). You
 
 ### Swaps, through Textile and Uniswap
 
-With a [Textile](https://fx-docs.textilecredit.com/) API key, Bitdrum can swap inside your wallet along every corridor Textile FX runs on BNB Smart Chain and Celo. On BNB Smart Chain that's USD₮ and cNGN (a Naira stablecoin). On Celo it's USD₮ against cNGN, USDC, USAT, CELO, WETH, G$ (GoodDollar), wARS, wBRL, wCOP, COPM, wMXN, IDRX, VGBP and VCHF, plus cNGN against G$. Other pairs take two swaps through USD₮, and Textile's market makers decide which directions they quote at any moment. The hosted service lists every pair at `/swaps`, and the `list_swaps` tool gives Claude the same list. You approve the amount and the least you'll receive with Face ID, every time. The price comes from Textile's market makers and settles in one on-chain transaction, so a swap either happens in full or not at all.
+With a [Textile](https://fx-docs.textilecredit.com/) API key, Bitdrum can swap inside your wallet along every corridor Textile FX runs on BNB Smart Chain and Celo. On BNB Smart Chain that's USD₮ and cNGN (a Naira stablecoin), and Bitdrum also buys BNB with USD₮ there through Uniswap. On Celo it's USD₮ against cNGN, USDC, USAT, CELO, WETH, G$ (GoodDollar), wARS, wBRL, wCOP, COPM, wMXN, IDRX, VGBP and VCHF, plus cNGN against G$. Other pairs take two swaps through USD₮, and Textile's market makers decide which directions they quote at any moment. The hosted service lists every pair at `/swaps`, and the `list_swaps` tool gives Claude the same list. You approve the amount and the least you'll receive with Face ID, every time. The price comes from Textile's market makers and settles in one on-chain transaction, so a swap either happens in full or not at all.
 
 Textile sends back the transaction to sign, and Bitdrum doesn't take its word for it: it checks that the transaction calls Textile's known contract, spends no more than you approved and pays you at least your minimum, then simulates it before signing. It also compares Textile's price with independent market prices and refuses one more than 2% worse. Swaps are off until you set `TEXTILE_LIVE_API`.
 
 On Celo, when Textile's market makers have no price for a swap, or only one more than 2% below the market, Bitdrum prices it on Uniswap v3 instead. It reads Uniswap's own contracts through the Celo node, with no API in between, and tries routes of up to four pools through USD₮, USDC, USDm, USDGLO and CELO. That price must pass the same 2% check, and the approval screen says the swap goes through Uniswap. Bitdrum writes that transaction itself: one exact-input swap on Uniswap's pinned router, along pinned tokens only, paying your wallet at least your minimum or reverting. Its token approval covers exactly the amount being swapped.
+
+G$ is held to 10% instead of 2%. Celo's Uniswap pools pay about 7% less for G$ than CoinGecko's price at every size, so selling G$ could never pass 2%. When a quote is more than 2% under the market, the quote and the approval screen say by how much.
+
+On BNB Smart Chain, USD₮ to BNB goes through Uniswap v3 only, as Textile doesn't trade BNB. The swap pays Uniswap's pinned router, which unwraps the WBNB in the same transaction, so BNB itself arrives in your wallet, at least your minimum, or nothing moves. The approval screen and the passkey page accept only that exact call. Selling BNB isn't offered. Its network fee is paid in BNB too, so a wallet with none can't buy its first BNB this way. Moving USD₮ over from Celo with `quote_bridge` brings some.
 
 A quote works before the tokens arrive. It gives the price right now and what to send, the network fee included, so nobody sends a token Bitdrum can't swap.
 
@@ -186,7 +190,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 | `list_payout_routes` | Chains and assets a stablecoin address can be paid on |
 | `quote_payment` | Amount in sats or USD, converted at the live rate; fees, payout estimate and limit check. `pay_from` picks the source balance (`sats`, `tron_usdt`, `evm_usdt`). Moves no money |
 | `pay` | Start a payment; the human approves it |
-| `quote_swap` / `swap` / `swap_status` | Swap USDT and cNGN inside the wallet, when enabled. The human approves every swap |
+| `quote_swap` / `swap` / `swap_status` | Swap USDT with cNGN and the other listed tokens, or USDT to BNB, inside the wallet, when enabled. The human approves every swap |
 | `find_naira_bank` / `naira_sender_details` / `naira_verify_identity` / `compare_naira_routes` / `find_usdt_naira_bank` / `quote_usdt_naira_payout` / `quote_naira_payout` / `naira_payout` / `naira_payout_status` | Send cNGN to a Nigerian bank account, when enabled. The human approves every payout |
 | `payment_status` / `get_receipt` / `list_payments` | Status, receipt and history, kept apart for each balance: Bitcoin (sats, USD, fee, preimage or destination-chain tx) and EVM USDT (USDT, chain, network fee, transaction, nothing in sats). Every payment, swap, move between networks, Naira payout and deposit claim returns its receipt when it finishes, and `get_receipt` gives it again by the transaction's id. A Naira payout's receipt never shows the bank account, which Bitdrum doesn't keep |
 | `get_limits` / `set_limits` | Spending policy |
@@ -200,7 +204,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 - **Switching between sats and Bitcoin USD:** Breez's conversion fee and slippage (default limit 0.1%).
 - **USD₮ from your Tron balance** (`pay_from: "tron_usdt"`): the GasFree fee, in USD₮. No Bitdrum fee. The first payment from a new GasFree address also pays a one-time activation fee.
 - **USD₮ from your EVM balance** (`pay_from: "evm_usdt"`): the chain's gas. No Bitdrum fee. On Celo, `pay_fee_in` chooses whether gas comes out of USD₮ (CIP-64) or CELO.
-- **Swaps:** Textile's fee (0.02% on BNB Smart Chain and Celo), already inside the quoted price, plus the chain's gas. No Bitdrum fee.
+- **Swaps:** Textile's fee (0.02% on BNB Smart Chain and Celo), or Uniswap's pool fees on a Uniswap swap, already inside the quoted price, plus the chain's gas. No Bitdrum fee.
 - **Naira payouts:** Busha's fee, already inside what the bank receives, plus BNB gas. No Textile fee. If the operator sets `BITDRUM_NAIRA_FEE_ADDRESS`, a Bitdrum fee of 0.25% of the payout, at least ₦10 and at most ₦500, is added on top in cNGN. You see it before you approve, and it's sent in its own transaction only after the bank has been paid.
 - **Naira payouts from USDT, through Paycrest:** Paycrest's fee per order (0.02 USDT on Celo and 0.04 on BNB Smart Chain in November 2026), plus gas. The same Bitdrum fee applies if the operator sets one: its USDT value at the quoted rate is inside the one deposit and comes back if the payout fails.
 - **Stablecoin payouts funded from your sats** (`pay_from: "sats"`): the provider's fee plus a **0.5% Bitdrum fee**, shown as the service fee in every quote and receipt.
@@ -280,7 +284,7 @@ The cashback is paid from a wallet the server spends from without asking anyone,
 | `BITDRUM_PARTNER_FEE_PCT` | `0.5` | Label for the sats-funded payout fee (see Fees) |
 | `BITDRUM_EVM_CHAINS` | — | Turns on the EVM USD₮ balance: `all`, or a list like `ethereum,plasma,stable`. Mainnet only. A value it doesn't recognize stops the server at startup |
 | `EVM_RPC_<CHAIN>` | a public RPC | Your own RPC URL for one chain, e.g. `EVM_RPC_ARBITRUM` |
-| `TEXTILE_LIVE_API` | — | Turns on swaps between USDT and cNGN. Needs mainnet and `BITDRUM_EVM_CHAINS` to include `bsc` or `celo` |
+| `TEXTILE_LIVE_API` | — | Turns on swaps: USDT with cNGN and the other listed tokens, and USDT to BNB. Needs mainnet and `BITDRUM_EVM_CHAINS` to include `bsc` or `celo` |
 | `BITDRUM_NAIRA_PAYOUTS` | off | `on` turns on payouts from cNGN to Nigerian banks. Needs `TEXTILE_LIVE_API` and `bsc` in `BITDRUM_EVM_CHAINS` |
 | `BITDRUM_NAIRA_FEE_RATE` | `0.25` | Bitdrum's fee on Naira payouts, in percent. Applies once `BITDRUM_NAIRA_FEE_ADDRESS` is set |
 | `BITDRUM_NAIRA_FEE_NGN` | `10` | The least that fee can be, in Naira |

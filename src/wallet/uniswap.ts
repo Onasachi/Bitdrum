@@ -2,10 +2,11 @@ import { Interface, dataLength, getAddress } from "ethers";
 import { RpcError, type EvmRpc } from "./evm.js";
 import { FEE_TIERS, UNISWAP, encodePath, same, type UniswapDeployment } from "./uniswap-core.js";
 
-export { FEE_TIERS, UNISWAP, checkRoute, checkSwapCall, decodePath, encodePath, routeFeeBps, swapCall, type SwapCallCheck, type UniswapDeployment } from "./uniswap-core.js";
+export { FEE_TIERS, UNISWAP, checkRoute, checkSwapCall, decodePath, encodePath, routeFeeBps, swapCall, unwraps, type SwapCallCheck, type UniswapDeployment } from "./uniswap-core.js";
 
 /**
- * Uniswap v3, where Bitdrum swaps when Textile has no usable price.
+ * Uniswap v3, where Bitdrum swaps on Celo when Textile has no usable price,
+ * and where it buys BNB on BNB Smart Chain, which Textile doesn't trade.
  *
  * Bitdrum finds the route and prices it with Uniswap's own quoter contract,
  * reading the chain, with no API in between. It builds the swap transaction

@@ -240,11 +240,12 @@ export function createServer(rt: Runtime): McpServer {
   if (rt.config.textile) {
     tool(
       "quote_swap",
-      "Price a swap inside this wallet through Textile FX. Moves nothing. Returns a swap_id to start with `swap`. " +
+      "Price a swap inside this wallet through Textile FX, or Uniswap. Moves nothing. Returns a swap_id to start with `swap`. " +
         "On Celo (celo): between USDT and any of cNGN (Nigerian naira), USDC, USAT (Tether's US dollar), CELO, WETH, G$ (GoodDollar), wARS (Argentine peso), wBRL (Brazilian real), " +
         "wCOP or COPM (Colombian peso), wMXN (Mexican peso), IDRX (Indonesian rupiah), VGBP (British pound) or VCHF (Swiss franc); and between cNGN and G$. " +
-        "On BNB Smart Chain (bsc): between USDT and cNGN. Other pairs take two swaps through USDT. Textile's market makers decide what they'll quote, so a pair can have no price in one direction for a while; " +
-        "on Celo Bitdrum then prices it on Uniswap instead, held to the same 2% market check. " +
+        "On BNB Smart Chain (bsc): between USDT and cNGN, and from USDT to BNB through Uniswap, paid out as BNB itself (selling BNB isn't offered). Other pairs take two swaps through USDT. " +
+        "Textile's market makers decide what they'll quote, so a pair can have no price in one direction for a while; on Celo Bitdrum then prices it on Uniswap instead, held to the same market check: " +
+        "at most 2% under the independent market rate, or 10% for G$, which trades under its listed price on Celo. When a quote is more than 2% under, it says so in under_market_rate: tell the human. " +
         "It prices before the wallet holds anything: call it before the human sends a token to swap, to check there's a price now. " +
         "If the wallet isn't ready it returns can_swap_now false, the price now, and what to send, network fee included.",
       {
@@ -265,7 +266,7 @@ export function createServer(rt: Runtime): McpServer {
           chain: c.chain,
           name: c.name,
           pairs: c.pairs,
-          tokens: c.tokens.map((t) => ({ symbol: t.symbol, name: t.name, swaps_with: t.swapsWith, contract: t.contract })),
+          tokens: c.tokens.map((t) => ({ symbol: t.symbol, name: t.name, swaps_with: t.swapsWith, ...(t.contract ? { contract: t.contract } : {}), ...(t.note ? { note: t.note } : {}) })),
         })),
         good_to_know: SWAP_NOTES,
         // Only the hosted service serves the page.

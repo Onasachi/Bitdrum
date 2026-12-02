@@ -60,7 +60,7 @@ const MENU: Record<string, MenuOption> = {
   swap: {
     option: "Swap tokens",
     say: "What can I swap?",
-    what_happens: "Lists every token you can swap, on Celo and BNB Smart Chain: USDT with cNGN, USDC, CELO and local-currency tokens like the Argentine peso. Then say, for example, \"Swap 10 USDT to cNGN on Celo\", and approve the amount and the least you'll get with Face ID. Ask for a price before sending a token to swap: Bitdrum says what to send, network fee included.",
+    what_happens: "Lists every token you can swap, on Celo and BNB Smart Chain: USDT with cNGN, USDC, CELO and local-currency tokens like the Argentine peso, and USDT to BNB. Then say, for example, \"Swap 10 USDT to cNGN on Celo\", and approve the amount and the least you'll get with Face ID. Ask for a price before sending a token to swap: Bitdrum says what to send, network fee included.",
   },
   naira: {
     option: "Send Naira to a bank",

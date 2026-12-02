@@ -19,12 +19,26 @@ export interface UniswapDeployment {
   multicall: string;
   /** Tokens a route may pass through, besides the two being swapped. */
   hubs: ReadonlyArray<{ symbol: string; address: string }>;
+  /**
+   * The chain's wrapped coin, where the coin itself isn't a token (WBNB on
+   * BNB Smart Chain). Bitdrum never holds it: a route that ends there pays the
+   * router, which unwraps all of it to the wallet in the same transaction.
+   */
+  wrappedNative?: string;
+  /** Gas a swap's network fee cap is sized for on this chain. */
+  swapGas: number;
 }
 
 /**
  * Celo's deployment, checked on-chain on 2026-11-24: the router's and the
  * quoter's `factory()` both return this factory, and each address has code.
- * BNB Smart Chain has no Uniswap v3 cNGN/USDT pool, so it has no fallback.
+ * 25,000 G$ through three pools used 684k gas on a Celo fork (G$ is a
+ * Superfluid token, with costly transfers), and a fourth pool adds more.
+ *
+ * BNB Smart Chain's, checked the same way on 2026-12-02, plus the router's
+ * `WETH9()` returning WBNB. It has no cNGN pool, so it isn't a fallback for
+ * Textile there: it only buys BNB. Its USDT/WBNB pools held about 1.6 million
+ * USDT that day and priced BNB within 0.06% of CoinGecko, from 1 to 1,000 USDT.
  */
 export const UNISWAP: Readonly<Record<string, UniswapDeployment>> = Object.freeze({
   celo: {
@@ -39,6 +53,20 @@ export const UNISWAP: Readonly<Record<string, UniswapDeployment>> = Object.freez
       { symbol: "USDGLO", address: "0x4F604735c1cF31399C6E711D5962b2B3E0225AD3" },
       { symbol: "CELO", address: "0x471EcE3750Da237f93B8E339c536989b8978a438" },
     ],
+    swapGas: 1_000_000,
+  },
+  bsc: {
+    factory: "0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7",
+    quoter: "0x78D78E420Da98ad378D7799bE8f4AF69033EB077",
+    router: "0xB971eF87ede563556b2ED4b1C0b0019111Dd85d2",
+    multicall: "0xcA11bde05977b3631167028862bE2a173976CA11",
+    hubs: [
+      { symbol: "USDT", address: "0x55d398326f99059fF775485246999027B3197955" },
+      { symbol: "USDC", address: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d" },
+      { symbol: "WBNB", address: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c" },
+    ],
+    wrappedNative: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c",
+    swapGas: 400_000,
   },
 });
 
@@ -46,7 +74,14 @@ export const UNISWAP: Readonly<Record<string, UniswapDeployment>> = Object.freez
 export const ROUTER = new Interface([
   "function exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum) params) payable returns (uint256 amountOut)",
   "function multicall(uint256 deadline, bytes[] data) payable returns (bytes[] results)",
+  "function unwrapWETH9(uint256 amountMinimum, address recipient) payable",
 ]);
+
+const MULTICALL_FN = "multicall(uint256,bytes[])";
+const UNWRAP_FN = "unwrapWETH9(uint256,address)";
+
+/** Whether a swap buying `buy` must unwrap: it's the chain's wrapped coin, so the wallet gets the coin itself. */
+export const unwraps = (d: UniswapDeployment, buy: string): boolean => d.wrappedNative !== undefined && same(buy, d.wrappedNative);
 
 export function encodePath(tokens: readonly string[], fees: readonly number[]): string {
   if (tokens.length !== fees.length + 1 || fees.length === 0) throw new Error("A path needs one fee between each pair of tokens.");
@@ -102,10 +137,18 @@ export function checkRoute(d: UniswapDeployment, path: string, sell: string, buy
   return r;
 }
 
-/** The router call for a swap: exactly `amountIn` in, at least `minOut` out, paid to `recipient`, void after `deadline` (unix seconds). */
+/**
+ * The router call for a swap: exactly `amountIn` in, at least `minOut` out,
+ * paid to `recipient`, void after `deadline` (unix seconds). A route ending at
+ * the chain's wrapped coin pays the router, which then unwraps everything it
+ * holds of it, at least `minOut`, to `recipient`: one transaction, so the coin
+ * arrives or nothing moves.
+ */
 export function swapCall(d: UniswapDeployment, path: string, recipient: string, amountIn: bigint, minOut: bigint, deadline: number): { to: string; data: string } {
-  const inner = ROUTER.encodeFunctionData("exactInput", [[path, getAddress(recipient), amountIn, minOut]]);
-  return { to: d.router, data: ROUTER.encodeFunctionData("multicall(uint256,bytes[])", [deadline, [inner]]) };
+  const unwrap = unwraps(d, decodePath(path).tokens.at(-1)!);
+  const swap = ROUTER.encodeFunctionData("exactInput", [[path, unwrap ? d.router : getAddress(recipient), amountIn, minOut]]);
+  const calls = unwrap ? [swap, ROUTER.encodeFunctionData(UNWRAP_FN, [minOut, getAddress(recipient)])] : [swap];
+  return { to: d.router, data: ROUTER.encodeFunctionData(MULTICALL_FN, [deadline, calls]) };
 }
 
 export interface SwapCallCheck {
@@ -119,33 +162,45 @@ export interface SwapCallCheck {
 /**
  * Reads a router call back and refuses it unless it is exactly one
  * exactInput on a pinned route, for the approved amount, paying this wallet
- * at least the approved minimum. Bitdrum builds the call itself: this guards
+ * at least the approved minimum. Buying the chain's own coin, it must instead
+ * be that swap paying the router, then one unwrap of at least the minimum to
+ * this wallet, and nothing else. Bitdrum builds the call itself: this guards
  * against a mistake in that code, or a stored swap that was edited.
  */
 export function checkSwapCall(d: UniswapDeployment, to: string, data: string, c: SwapCallCheck): void {
   const refuse = (why: string) => new Error(`The Uniswap swap failed Bitdrum's check (${why}).`);
   if (!same(to, d.router)) throw refuse("it doesn't call the pinned router");
-  let inner: string;
+  const unwrap = unwraps(d, c.buy);
+  const plain = unwrap ? "it isn't one plain swap and unwrap" : "it isn't one plain swap";
+  let calls: string[];
   try {
     const outer = ROUTER.parseTransaction({ data });
-    if (!outer || outer.signature !== "multicall(uint256,bytes[])") throw new Error("not multicall");
-    const calls = outer.args[1] as string[];
-    if (calls.length !== 1) throw new Error("not one call");
-    inner = calls[0]!;
-    if (ROUTER.encodeFunctionData("multicall(uint256,bytes[])", [outer.args[0], [inner]]).toLowerCase() !== data.toLowerCase()) throw new Error("not canonical");
+    if (!outer || outer.signature !== MULTICALL_FN) throw new Error("not multicall");
+    calls = [...(outer.args[1] as string[])];
+    if (calls.length !== (unwrap ? 2 : 1)) throw new Error("wrong number of calls");
+    if (ROUTER.encodeFunctionData(MULTICALL_FN, [outer.args[0], calls]).toLowerCase() !== data.toLowerCase()) throw new Error("not canonical");
   } catch {
-    throw refuse("it isn't one plain swap");
+    throw refuse(plain);
   }
+  const inner = calls[0]!;
   const call = ROUTER.parseTransaction({ data: inner });
   if (!call || call.name !== "exactInput") throw refuse("it isn't an exact-input swap");
   const p = call.args[0] as unknown as { path: string; recipient: string; amountIn: bigint; amountOutMinimum: bigint };
-  if (ROUTER.encodeFunctionData("exactInput", [[p.path, p.recipient, p.amountIn, p.amountOutMinimum]]).toLowerCase() !== inner.toLowerCase()) throw refuse("it isn't one plain swap");
+  if (ROUTER.encodeFunctionData("exactInput", [[p.path, p.recipient, p.amountIn, p.amountOutMinimum]]).toLowerCase() !== inner.toLowerCase()) throw refuse(plain);
   try {
     checkRoute(d, p.path, c.sell, c.buy);
   } catch (err) {
     throw refuse((err as Error).message.replace(/^The swap's route /, "its route ").replace(/\.$/, ""));
   }
-  if (!same(p.recipient, c.recipient)) throw refuse("it pays someone else");
+  // Buying the coin, the router holds the wrapped token for the unwrap that follows.
+  if (!same(p.recipient, unwrap ? d.router : c.recipient)) throw refuse("it pays someone else");
   if (p.amountIn !== c.amountIn) throw refuse("it spends a different amount than you approved");
   if (p.amountOutMinimum < c.minOut) throw refuse("its minimum is below the one you approved");
+  if (!unwrap) return;
+  const u = ROUTER.parseTransaction({ data: calls[1]! });
+  if (!u || u.signature !== UNWRAP_FN) throw refuse("it doesn't pay the coin out to this wallet");
+  const [amountMinimum, recipient] = u.args as unknown as [bigint, string];
+  if (ROUTER.encodeFunctionData(UNWRAP_FN, [amountMinimum, recipient]).toLowerCase() !== calls[1]!.toLowerCase()) throw refuse(plain);
+  if (!same(recipient, c.recipient)) throw refuse("it pays someone else");
+  if (amountMinimum < c.minOut) throw refuse("its minimum is below the one you approved");
 }
