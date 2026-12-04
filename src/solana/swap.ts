@@ -17,7 +17,7 @@ import { SolanaTokens, type SolanaToken, type TokenCheck } from "./check.js";
 import type { SolanaTokenData } from "./coingecko.js";
 import type { Jupiter, JupiterQuote } from "./jupiter.js";
 import { tokenAccountAmount, type SolanaChain } from "./rpc.js";
-import { WSOL_MINT, associatedTokenAddress, transactionId } from "./tx.js";
+import { WSOL_MINT, associatedTokenAddress, lookupTableAddresses, parseTransaction, transactionId, writableAccounts } from "./tx.js";
 import { checkSwapTransaction, UnsafeSolanaTransaction, type SwapSide } from "./verify.js";
 
 /** Jupiter's price may be at most this far under CoinGecko's. */
@@ -32,6 +32,10 @@ export const MAX_PRIORITY_LAMPORTS = 100_000n;
 export const BASE_FEE_LAMPORTS = 5_000n;
 /** A token account's size, which sets the rent to open one. */
 const TOKEN_ACCOUNT_BYTES = 165;
+/** Blocks a transaction stays valid after its blockhash, with margin: Solana allows 150. */
+const MAX_BLOCKHASH_AGE = 300;
+/** Token accounts watched while simulating: every other one must come out unchanged. */
+const MAX_WATCHED = 40;
 /** How long a sent swap is followed before its blockhash is checked for expiry. */
 const POLL_MS = 2_000;
 const FOLLOW_FOR_MS = 120_000;
@@ -122,6 +126,7 @@ export interface SolanaBalance {
 
 const toUnits = (amount: number, decimals: number): bigint => {
   if (!Number.isFinite(amount) || amount <= 0) throw new UserError("The amount must be more than zero.");
+  if (amount >= 1e15) throw new UserError("That amount is too large to swap.");
   const [whole, frac = ""] = amount.toFixed(Math.min(decimals, 20)).split(".");
   const units = BigInt(whole! + frac.padEnd(decimals, "0").slice(0, decimals));
   if (units === 0n) throw new UserError(`That's less than the smallest amount of this token (${decimals} decimals).`);
@@ -245,10 +250,12 @@ export class SolanaSwaps {
     }
     await this.simulate(built.transaction, sell, buy, plan, checked.priorityLamports);
 
+    // A blockhash lasts about 150 blocks: Jupiter's word on its expiry is held to that, so a swap can't stay open for ever.
+    const lastValid = Math.min(built.lastValidBlockHeight, (await this.deps.rpc.blockHeight()) + MAX_BLOCKHASH_AGE);
     const signed = await this.deps.signer.sign(built.transaction);
     const signature = transactionId(signed);
-    note({ status: "swapping", signature, last_valid_block_height: built.lastValidBlockHeight });
-    return this.follow(signed, signature, built.lastValidBlockHeight, sell, buy, plan);
+    note({ status: "swapping", signature, last_valid_block_height: lastValid });
+    return this.follow(signed, signature, lastValid, sell, buy, plan);
   }
 
   /** Where a swap stands from its signature. Undefined: it may still land, or was never sent. */
@@ -337,14 +344,23 @@ export class SolanaSwaps {
 
   /** Runs the transaction against the chain as it is now and checks what it would do to this wallet. */
   private async simulate(tx: Uint8Array, sell: SolanaToken, buy: SolanaToken, plan: SolanaSwapPlan, priority: bigint): Promise<void> {
-    const watch = [this.address, ...(sell.native ? [] : [this.accountFor(sell)]), ...(buy.native ? [] : [this.accountFor(buy)])];
+    const swapped = [...(sell.native ? [] : [this.accountFor(sell)]), ...(buy.native ? [] : [this.accountFor(buy)])];
+    const watch = [this.address, ...swapped];
     const before = await Promise.all(watch.map((a, i) => (i === 0 ? this.deps.rpc.balance(a) : this.deps.rpc.account(a).then((x) => (x ? tokenAccountAmount(x.data) : 0n)))));
-    const sim = await this.deps.rpc.simulate(tx, watch);
+    // Any other token account of this wallet that the transaction may write to must come out of it exactly as it went in.
+    // (Simulation reports only accounts the transaction lists, and it can't change any other.)
+    const writable = new Set(await this.writable(tx));
+    const others = (await this.deps.rpc.tokenBalances(this.address)).filter((t) => !swapped.includes(t.account) && writable.has(t.account)).slice(0, MAX_WATCHED);
+    const sim = await this.deps.rpc.simulate(tx, [...watch, ...others.map((t) => t.account)]);
     if (sim.err) {
       const slipped = sim.logs.some((l) => /SlippageToleranceExceeded|0x1771/.test(l));
       throw new UserError(slipped ? "The price moved below your minimum just now. Nothing was swapped. Quote again." : `Solana says this swap would fail right now (${JSON.stringify(sim.err)}). Nothing was swapped.`);
     }
-    const after = sim.accounts.map((a, i) => (i === 0 ? (a?.lamports ?? 0n) : a ? tokenAccountAmount(a.data) : 0n));
+    const after = sim.accounts.slice(0, watch.length).map((a, i) => (i === 0 ? (a?.lamports ?? 0n) : a ? tokenAccountAmount(a.data) : 0n));
+    others.forEach((t, k) => {
+      const a = sim.accounts[watch.length + k];
+      if (!a || tokenAccountAmount(a.data) !== t.amount) throw new UserError("Simulating the swap showed it touching another token in your wallet. Nothing was signed or swapped.");
+    });
     const fees = BASE_FEE_LAMPORTS + priority + plan.rentLamports;
     const solBefore = before[0] as bigint;
     const solAfter = after[0]!;
@@ -357,6 +373,20 @@ export class SolanaSwaps {
     if (!buy.native) {
       if (after[i]! - (before[i] as bigint) < plan.minBuyUnits) throw new UserError("Simulating the swap showed less arriving than the minimum you approved. Nothing was signed or swapped.");
     } else if (solAfter + fees < solBefore + plan.minBuyUnits) throw new UserError("Simulating the swap showed less SOL arriving than the minimum you approved. Nothing was signed or swapped.");
+  }
+
+  /** Every account the transaction may change, with its lookup tables read from the chain. */
+  private async writable(tx: Uint8Array): Promise<string[]> {
+    const m = parseTransaction(tx).message;
+    const tables = new Map<string, string[]>();
+    await Promise.all(
+      m.lookups.map(async (l) => {
+        const a = await this.deps.rpc.account(l.table);
+        if (!a) throw new UserError("A lookup table Jupiter's transaction uses doesn't exist. Nothing was signed or swapped.");
+        tables.set(l.table, lookupTableAddresses(a.data));
+      }),
+    );
+    return writableAccounts(m, tables);
   }
 
   /** Sends until the transaction lands or its blockhash expires, re-sending every few seconds as Solana expects. */

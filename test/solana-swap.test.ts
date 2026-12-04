@@ -22,6 +22,7 @@ import { FakeWallet } from "../src/wallet/fake.js";
 
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const BONK = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+const USDT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 const KEY = solanaKey(sha256(new TextEncoder().encode("bitdrum solana test fixture key")));
 const ME = KEY.address;
 const RENT = 1_488_440n;
@@ -31,6 +32,8 @@ const fixture = JSON.parse(readFileSync(new URL("./fixtures/solana/jupiter-usdc-
   outAmount: string;
   slippageBps: number;
   swapTransaction: string;
+  /** The transaction's lookup tables as they were on-chain, up to the last entry it uses. */
+  lookupTables: Record<string, string[]>;
 };
 const QUOTED = BigInt(fixture.outAmount);
 // BONK's price that makes the fixture's quote exactly CoinGecko's market rate for 2 USDC.
@@ -55,6 +58,7 @@ class FakeChain implements SolanaChain {
     [USDC, mintAccount({ decimals: 6, mintAuthority: "BJE5MMbqXjVwjAF7oxwPYXnTXDyspzZyt4vwenNw5ruG", freezeAuthority: "7dGbd2QZcCKcTndnHcTL8q7SMVXAkp688NTQYwrRCrar" })],
     [BONK, mintAccount()],
     [WSOL_MINT, mintAccount({ decimals: 9 })],
+    [USDT, mintAccount({ decimals: 6 })],
   ]);
   /** What the swap does: token deltas by mint, SOL delta, its fee. */
   effect = { tokens: new Map<string, bigint>([[USDC, -2_000_000n], [BONK, QUOTED]]), sol: -(5_000n + 20_000n + RENT), fee: 25_000n };
@@ -64,6 +68,8 @@ class FakeChain implements SolanaChain {
   sent: Uint8Array[] = [];
   height = 100;
   landsAs: "confirmed" | "never" = "confirmed";
+  /** Lookup tables, by address, as the chain holds them. */
+  tables = new Map(Object.entries(fixture.lookupTables).map(([k, v]) => [k, [...v]]));
   private landedSnapshot?: LandedTransaction;
 
   private mintOf(address: string): string | undefined {
@@ -79,6 +85,12 @@ class FakeChain implements SolanaChain {
     return [...this.tokens].map(([mint, amount]) => ({ account: associatedTokenAddress(ME, mint), mint, amount, decimals: this.mints.get(mint)?.decimals ?? 0, program: TOKEN_PROGRAM }));
   }
   async account(address: string) {
+    const table = this.tables.get(address);
+    if (table) {
+      const data = new Uint8Array(56 + 32 * table.length);
+      table.forEach((a, i) => data.set(base58.decode(a), 56 + 32 * i));
+      return { owner: "AddressLookupTab1e1111111111111111111111111", lamports: RENT, data };
+    }
     const mint = this.mintOf(address);
     if (!mint || !this.tokens.has(mint)) return undefined;
     return { owner: TOKEN_PROGRAM, lamports: RENT, data: tokenAccountData(mint, ME, this.tokens.get(mint)!) };
@@ -333,6 +345,31 @@ describe("swaps on Solana", () => {
     expect(out.status).toBe("failed");
     expect(out.error).toMatch(/less arriving than the minimum you approved/);
     expect(s.chain.sent).toHaveLength(0);
+  });
+
+  it("signs nothing when simulating shows another token in the wallet changing", async () => {
+    const s = setup();
+    s.chain.tokens.set(USDT, 50_000_000n);
+    // A transaction that may write to this wallet's USDT account, through one of its lookup tables.
+    const lookup = parseTransaction(base64.decode(fixture.swapTransaction)).message.lookups.find((l) => l.writable.length > 0)!;
+    s.chain.tables.get(lookup.table)![lookup.writable[0]!] = associatedTokenAddress(ME, USDT);
+    s.chain.simulated = (after) => after.set(USDT, 0n);
+    const q = (await s.svc.quoteSolanaSwap({ sell: "USDC", buy: BONK, amount: 2 })) as unknown as Quoted;
+    const out = (await s.svc.solanaSwap(q.swap_id)) as { status: string; error: string };
+    expect(out.status).toBe("failed");
+    expect(out.error).toMatch(/touching another token in your wallet/);
+    expect(s.chain.sent).toHaveLength(0);
+    // Left alone, the same swap goes through.
+    const ok = setup();
+    ok.chain.tokens.set(USDT, 50_000_000n);
+    const q2 = (await ok.svc.quoteSolanaSwap({ sell: "USDC", buy: BONK, amount: 2 })) as unknown as Quoted;
+    expect(((await ok.svc.solanaSwap(q2.swap_id)) as { status: string }).status).toBe("completed");
+  });
+
+  it("refuses a token that calls itself USDC but isn't Circle's", async () => {
+    const s = setup();
+    s.gecko.market.set(BONK, bonkMarket({ symbol: "USDC", name: "USD Coin" }));
+    await expect(s.svc.quoteSolanaSwap({ sell: "USDC", buy: BONK, amount: 2 })).rejects.toThrow(/calls itself USDC but isn't Circle's USDC/);
   });
 
   it("holds a fresh route to the approved minimum", async () => {

@@ -125,6 +125,9 @@ export class SolanaTokens {
     if (account.program === TOKEN_2022_PROGRAM && !token.native) {
       refusals.push("It runs on the Token-2022 program, whose issuers can add rules such as transfer fees, freezing by default or a delegate that takes tokens back. Bitdrum doesn't buy those yet.");
     }
+    // A token borrowing a known one's name: the human could take it for the real one.
+    const posing = !trusted && KNOWN_SOLANA_TOKENS.find((k) => [market?.symbol, market?.name].some((n) => n !== undefined && n.trim().toLowerCase() === k.symbol.toLowerCase()));
+    if (posing) refusals.push(`It calls itself ${posing.symbol} but isn't ${posing.issuer ? `${posing.issuer}'s ` : ""}${posing.symbol} (${posing.mint}), so it could be mistaken for it.`);
     if (account.freezeAuthority && !trusted) refusals.push(`Its issuer can freeze holders' tokens (freeze authority ${account.freezeAuthority}), so you might not be able to sell it.`);
     if (account.mintAuthority && !trusted) warnings.push(`Its issuer can still create more of it (mint authority ${account.mintAuthority}), which would dilute holders.`);
     if (!market) refusals.push("CoinGecko has no data on it, so Bitdrum can't check its price or liquidity.");

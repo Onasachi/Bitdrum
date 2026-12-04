@@ -210,6 +210,37 @@ export function staticKey(message: SolanaMessage, index: number): string | undef
   return index < message.staticKeys.length ? message.staticKeys[index] : undefined;
 }
 
+/** An address lookup table's addresses, from its account: a 56-byte header, then 32 bytes per address. */
+export function lookupTableAddresses(data: Uint8Array): string[] {
+  if (data.length < 56 || (data.length - 56) % 32 !== 0) throw new Error("That account isn't an address lookup table.");
+  const out: string[] = [];
+  for (let o = 56; o < data.length; o += 32) out.push(base58.encode(data.subarray(o, o + 32)));
+  return out;
+}
+
+/**
+ * Every account the transaction may change: its writable static keys, and
+ * the writable addresses it loads from lookup tables (`tables`: each table's
+ * addresses, as the chain holds them). Accounts outside this list can't change.
+ */
+export function writableAccounts(m: SolanaMessage, tables: ReadonlyMap<string, readonly string[]>): string[] {
+  const out: string[] = [];
+  m.staticKeys.forEach((k, i) => {
+    const signer = i < m.requiredSignatures;
+    if (signer ? i < m.requiredSignatures - m.readonlySigned : i < m.staticKeys.length - m.readonlyUnsigned) out.push(k);
+  });
+  for (const l of m.lookups) {
+    const addresses = tables.get(l.table);
+    if (!addresses) throw new Error(`The lookup table ${l.table} couldn't be read.`);
+    for (const i of l.writable) {
+      const a = addresses[i];
+      if (a === undefined) throw new Error(`The lookup table ${l.table} has no entry ${i}.`);
+      out.push(a);
+    }
+  }
+  return out;
+}
+
 /**
  * Adds this wallet's signature to a transaction that needs only it. Refuses
  * one paid for by another account or needing another signer: whatever else
