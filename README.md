@@ -12,7 +12,7 @@ It runs on two stacks: [Breez SDK – Spark](https://sdk-doc-spark.breez.technol
 https://bitdrum.xyz/mcp
 ```
 
-Built for the Bitcoin Build-a-thon 2026, Track 1 (Greenfield).
+Built for the Bitcoin Build-a-thon 2026, Track 1 (Greenfield). Its Solana token checks and swaps were added for [Long Tail](https://superteam.fun/earn/hackathon/long-tail), CoinGecko and Superteam's Solana hackathon: see [what's new for Long Tail](#long-tail-hackathon-coingecko--superteam-115-december-2026).
 
 ## Three balances: sats, Bitcoin USD and USD₮
 
@@ -69,6 +69,18 @@ G$ is held to 10% instead of 2%. Celo's Uniswap pools pay about 7% less for G$ t
 On BNB Smart Chain, USD₮ to BNB goes through Uniswap v3 only, as Textile doesn't trade BNB. The swap pays Uniswap's pinned router, which unwraps the WBNB in the same transaction, so BNB itself arrives in your wallet, at least your minimum, or nothing moves. The approval screen and the passkey page accept only that exact call. Selling BNB isn't offered. Its network fee is paid in BNB too, so a wallet with none can't buy its first BNB this way. Moving USD₮ over from Celo with `quote_bridge` brings some.
 
 A quote works before the tokens arrive. It gives the price right now and what to send, the network fee included, so nobody sends a token Bitdrum can't swap.
+
+### Solana: check a token, then swap it through Jupiter
+
+Every wallet also has a Solana address, from the same recovery phrase at Phantom's path (`m/44'/501'/0'/0'`), so the same 12 words open it in Phantom, Solflare or Backpack. `get_balance` shows its SOL and tokens, priced by CoinGecko, and `fund_wallet` with method `solana` gives the address.
+
+`check_solana_token` checks any Solana token before you buy it. From Solana itself it reads whether anyone can still create more of the token (its mint authority) or freeze holders' tokens (its freeze authority). From [CoinGecko's on-chain API](https://docs.coingecko.com/) it takes the price, liquidity and top pools, the number of holders and how much the 10 largest own, GeckoTerminal's trust score and the honeypot flag. Every figure comes with its source link. Given a name instead of a mint address, it lists the matching tokens, most liquid first, because scam tokens copy names.
+
+Bitdrum refuses to buy a token whose issuer can freeze it, one CoinGecko flags as a honeypot, one CoinGecko can't price, one with under $10,000 in its pools, or one on the Token-2022 program, whose issuers can add transfer fees or take tokens back. The approval screen warns you when someone can still create more of it, when its 10 largest holders own over half, when GeckoTerminal scores it under 30, or when its developer holds over 10%. USDC and USDT are exempt from the authority rules: Circle and Tether hold those powers by design.
+
+`quote_solana_swap` prices a swap through [Jupiter](https://jup.ag) and holds it to CoinGecko's market price: Bitdrum refuses a route that pays more than 2% under what CoinGecko's prices say the same amount is worth. You approve with Face ID the amount, a minimum 1% under the quote, the market rate and the token check. Bitdrum then takes a fresh route held to that minimum, and checks the transaction Jupiter builds instruction by instruction before signing it. The transaction may only spend the approved amount from your account, pay your own account at least the minimum, open your own token accounts, wrap exactly the SOL being sold, and take no platform fee. Bitdrum then simulates it on Solana and checks what it would do to your balances. Only then does it sign and send it, and the receipt links the transaction on Solscan.
+
+Solana's network fees are paid in SOL, so a wallet needs a little SOL first, even to swap other tokens. With `COINGECKO_API_KEY`, Bitdrum uses CoinGecko's paid API. Without one, or once the key stops working, it uses GeckoTerminal's free API, which serves the same on-chain data. Solana is off until you set `BITDRUM_SOLANA`. Wallets that sign only in your browser (`BITDRUM_SELF_CUSTODY`) don't get Solana yet.
 
 ### Naira payouts, through Textile and Busha
 
@@ -191,6 +203,8 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 | `quote_payment` | Amount in sats or USD, converted at the live rate; fees, payout estimate and limit check. `pay_from` picks the source balance (`sats`, `tron_usdt`, `evm_usdt`). Moves no money |
 | `pay` | Start a payment; the human approves it |
 | `quote_swap` / `swap` / `swap_status` | Swap USDT with cNGN and the other listed tokens, or USDT to BNB, inside the wallet, when enabled. The human approves every swap |
+| `check_solana_token` | Checks a Solana token with CoinGecko's data and the chain before buying it: price, liquidity, pools, holders, mint and freeze authority, each with its source. Lists the matches for a name. Moves nothing |
+| `quote_solana_swap` / `solana_swap` / `solana_swap_status` | Swap SOL, USDC, USDT or any Solana token through Jupiter, held to CoinGecko's market price, when enabled. The human approves every swap |
 | `find_naira_bank` / `naira_sender_details` / `naira_verify_identity` / `compare_naira_routes` / `find_usdt_naira_bank` / `quote_usdt_naira_payout` / `quote_naira_payout` / `naira_payout` / `naira_payout_status` | Send cNGN to a Nigerian bank account, when enabled. The human approves every payout |
 | `payment_status` / `get_receipt` / `list_payments` | Status, receipt and history, kept apart for each balance: Bitcoin (sats, USD, fee, preimage or destination-chain tx) and EVM USDT (USDT, chain, network fee, transaction, nothing in sats). Every payment, swap, move between networks, Naira payout and deposit claim returns its receipt when it finishes, and `get_receipt` gives it again by the transaction's id. A Naira payout's receipt never shows the bank account, which Bitdrum doesn't keep |
 | `get_limits` / `set_limits` | Spending policy |
@@ -205,6 +219,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 - **USD₮ from your Tron balance** (`pay_from: "tron_usdt"`): the GasFree fee, in USD₮. No Bitdrum fee. The first payment from a new GasFree address also pays a one-time activation fee.
 - **USD₮ from your EVM balance** (`pay_from: "evm_usdt"`): the chain's gas. No Bitdrum fee. On Celo, `pay_fee_in` chooses whether gas comes out of USD₮ (CIP-64) or CELO.
 - **Swaps:** Textile's fee (0.02% on BNB Smart Chain and Celo), or Uniswap's pool fees on a Uniswap swap, already inside the quoted price, plus the chain's gas. No Bitdrum fee.
+- **Solana swaps:** the pools' fees, already inside Jupiter's price, plus Solana's network fee in SOL (at most 0.000105 SOL), and the rent to open your account for a token you've never held (about 0.0015 SOL, once). No Bitdrum fee.
 - **Naira payouts:** Busha's fee, already inside what the bank receives, plus BNB gas. No Textile fee. If the operator sets `BITDRUM_NAIRA_FEE_ADDRESS`, a Bitdrum fee of 0.25% of the payout, at least ₦10 and at most ₦500, is added on top in cNGN. You see it before you approve, and it's sent in its own transaction only after the bank has been paid.
 - **Naira payouts from USDT, through Paycrest:** Paycrest's fee per order (0.02 USDT on Celo and 0.04 on BNB Smart Chain in November 2026), plus gas. The same Bitdrum fee applies if the operator sets one: its USDT value at the quoted rate is inside the one deposit and comes back if the payout fails.
 - **Stablecoin payouts funded from your sats** (`pay_from: "sats"`): the provider's fee plus a **0.5% Bitdrum fee**, shown as the service fee in every quote and receipt.
@@ -291,6 +306,10 @@ The cashback is paid from a wallet the server spends from without asking anyone,
 | `BITDRUM_NAIRA_FEE_MAX_NGN` | `500` | The most that fee can be, in Naira |
 | `BITDRUM_NAIRA_FEE_ADDRESS` | off | Turns the fee on and receives it, in cNGN on BNB Smart Chain or in USDT on the Paycrest route |
 | `BITDRUM_PAYCREST` | off | `on`, or a comma list of wallet addresses, turns on USDT payouts through Paycrest. Needs `PAYCREST_API_KEY` and `BITDRUM_NAIRA_PAYOUTS=on` |
+| `BITDRUM_SOLANA` | off | `on`, or a comma list of wallet addresses (EVM), turns on Solana token checks and swaps. Mainnet only. The home page mentions Solana only when it's `on` |
+| `COINGECKO_API_KEY` | — | CoinGecko's paid API for Solana prices and token data. Without it, GeckoTerminal's free API |
+| `SOLANA_RPC_URL` | Solana's public RPC | Your own Solana RPC URL. The public one limits requests |
+| `JUPITER_API_KEY` | — | Jupiter's keyed API, with higher limits. Without it, Jupiter's free API |
 | `BITDRUM_CASHBACK_KEY` | off | Hosted mode: the cashback wallet's private key, which turns on cashback on deposits. Needs mainnet and `celo` in `BITDRUM_EVM_CHAINS` |
 | `BITDRUM_CASHBACK_SEED` | off | Instead of the key: the cashback wallet's recovery phrase (its first account) |
 | `BITDRUM_CASHBACK_ADDRESS` | — | The address the cashback key must open. If it opens another, cashback stays off |
@@ -311,6 +330,48 @@ The cashback is paid from a wallet the server spends from without asking anyone,
 | `BITDRUM_WALLET` | `breez` | `wdk` for the experimental Tether WDK Spark backend; `fake` for an offline demo |
 
 A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a "did you mean" message instead of silently using defaults. `.env` in the repo root or `src/` is loaded automatically; `LIGHTPAY_*` names from before the rename still work.
+
+## Long Tail hackathon (CoinGecko × Superteam, 1–15 December 2026)
+
+Bitdrum existed before this hackathon: its first commit is from 29 October 2026. For Long Tail we built one new, separate feature from 4 December 2026, for the **AI Agents** track: **Solana token checks and swaps, grounded in CoinGecko's data.** Claude is the agent. Bitdrum gives it tools whose every figure is traceable to CoinGecko or to Solana itself, and it refuses to trade where the data says the human could be trapped or overcharged.
+
+**What's new:**
+
+- `src/solana/`, all new:
+  - `keys.ts` derives the Solana key;
+  - `tx.ts` reads and signs transactions;
+  - `verify.ts` checks Jupiter's transaction before signing;
+  - `rpc.ts`, `jupiter.ts` and `coingecko.ts` are the clients;
+  - `check.ts` is the token check;
+  - `swap.ts` is the swap engine;
+  - `service.ts` holds the views, approval screen and receipts;
+  - `with-solana.ts` adds Solana to the wallet.
+- The tools `check_solana_token`, `quote_solana_swap`, `solana_swap` and `solana_swap_status`; `fund_wallet` method `solana`; the Solana part of `get_balance`; and receipts for Solana swaps (`ss_…`).
+- The `solana_swaps` table, the `BITDRUM_SOLANA` setting, and the wiring in `src/wallet/index.ts`, `src/payments.ts`, `src/server.ts`, `src/guide.ts`, the home page and the privacy page.
+- Tests: `test/solana.test.ts`, `test/solana-swap.test.ts`, and real Jupiter transactions in `test/fixtures/solana/`.
+- Every commit for it starts with "Solana" (`git log --grep '^Solana'`).
+
+**What was already there and is reused:**
+- the MCP server and the hosted service;
+- passkey approvals and receipts;
+- the market check on Bitdrum's Celo and BNB Chain swaps, which already compared prices with CoinGecko's free public API.
+
+**How it uses CoinGecko:**
+- Every Solana swap is held to CoinGecko's on-chain prices.
+- Every token bought gets CoinGecko's token data: liquidity, top pools, holders, GeckoTerminal score and honeypot flag.
+- Search by name finds the token's mint.
+- Balances are priced with it.
+
+**How it uses Solana:**
+- Each wallet has its own Solana address.
+- A swap is a Jupiter transaction that this wallet signs and sends on Solana mainnet, after Bitdrum has checked and simulated it.
+- Mint and freeze authorities are read from Solana itself.
+
+**To try it:**
+1. Add the connector `https://bitdrum.xyz/mcp` in Claude.
+2. Create a wallet with your passkey.
+3. Ask "Is BONK safe to buy?". The check needs no funds.
+4. To swap, ask for your Solana address, send it a little SOL and a few USDC, then ask "Swap 2 USDC for BONK" and approve with Face ID.
 
 ## Back up your wallet
 

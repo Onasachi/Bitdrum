@@ -304,6 +304,7 @@
           <li>Hold Bitcoin USD instead of sats</li>
           <li>Send USDC or USDT to another chain</li>
           <!--swaps--><li>Swap tokens</li><!--/swaps-->
+          <!--solana--><li>Check and buy Solana tokens</li><!--/solana-->
           <!--naira--><li>Send Naira to a bank</li><!--/naira-->
           <li>Receipts and history</li>
           <li>Safety limits</li>
@@ -370,6 +371,10 @@
           <h3>Hold and swap stablecoins</h3>
           <p>Hold USD₮ at one address across 21 EVM chains, swap USD₮ with cNGN, USDC, CELO and local-currency tokens on Celo and BNB Smart Chain, and buy BNB with USD₮. Textile's market makers price most swaps — Uniswap steps in on Celo when they have no fair price, and prices BNB — and a swap is refused if it's more than 2% off the market (10% for G$, which trades under its listed price).</p>
         </div><!--/swaps-->
+        <!--solana--><div class="rail card">
+          <h3>Check a Solana token, then buy it</h3>
+          <p>Ask about any Solana token and Bitdrum checks it with CoinGecko's data and the chain: its price, liquidity and holders, and whether its issuer can still create more of it or freeze yours, each with its source. Then swap through Jupiter at your own Solana address, held to CoinGecko's market price: Bitdrum refuses a price more than 2% under it, and tokens whose issuer can freeze them. It checks every transaction Jupiter builds before signing it.</p>
+        </div><!--/solana-->
         <!--naira--><div class="rail card">
           <h3>Naira to a Nigerian bank</h3>
           <p>Send cNGN or USDT straight to a Nigerian account. You see the account holder's name, the least the bank will pay and any fee on top before you approve, and two routes are priced side by side so you can take the better one.</p>
@@ -408,7 +413,7 @@
         </details>
         <details>
           <summary>What does it cost?</summary>
-          <p>Bitdrum takes no fee on Lightning payments — you pay the ordinary routing fee, usually a few sats — and none on a payment from your own USD₮ balance. Moving between sats and Bitcoin USD carries a small conversion fee. A stablecoin payout funded from your sats carries 0.5%.<!--swaps--> Swaps carry no Bitdrum fee: the venue's own fee is already inside the price you see — Textile's 0.02%, or Uniswap's pool fees when a swap goes through Uniswap.<!--/swaps--><!--naira--> Naira payouts carry 0.25%, at least ₦10 and never more than ₦500.<!--/naira--> Every quote shows what you'll pay before you approve.</p>
+          <p>Bitdrum takes no fee on Lightning payments — you pay the ordinary routing fee, usually a few sats — and none on a payment from your own USD₮ balance. Moving between sats and Bitcoin USD carries a small conversion fee. A stablecoin payout funded from your sats carries 0.5%.<!--swaps--> Swaps carry no Bitdrum fee: the venue's own fee is already inside the price you see — Textile's 0.02%, or Uniswap's pool fees when a swap goes through Uniswap.<!--/swaps--><!--solana--> Solana swaps carry none either: the pools' fees are inside Jupiter's price, and you pay Solana's network fee in SOL.<!--/solana--><!--naira--> Naira payouts carry 0.25%, at least ₦10 and never more than ₦500.<!--/naira--> Every quote shows what you'll pay before you approve.</p>
         </details>
       </div>
     </div>

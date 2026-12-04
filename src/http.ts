@@ -106,13 +106,14 @@ interface McpSession {
  */
 const escAttr = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
-/** The landing page with the origin filled in, and the hashes its CSP allows for its inline scripts. Only promises swaps and Naira payouts where they are on. */
-function landingPage(origin: string, swaps: boolean, naira: boolean): { html: string; hashes: string[] } {
+/** The landing page with the origin filled in, and the hashes its CSP allows for its inline scripts. Only promises swaps, Solana and Naira payouts where they are on. */
+function landingPage(origin: string, swaps: boolean, naira: boolean, solana = false): { html: string; hashes: string[] } {
   const html = fs
     .readFileSync(LANDING_FILE, "utf8")
     .replaceAll("__ORIGIN__", escAttr(origin))
     .replace(/<!--swaps-->([\s\S]*?)<!--\/swaps-->/g, swaps ? "$1" : "")
-    .replace(/<!--naira-->([\s\S]*?)<!--\/naira-->/g, naira ? "$1" : "");
+    .replace(/<!--naira-->([\s\S]*?)<!--\/naira-->/g, naira ? "$1" : "")
+    .replace(/<!--solana-->([\s\S]*?)<!--\/solana-->/g, solana ? "$1" : "");
   const hashes = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => crypto.createHash("sha256").update(m[1]!).digest("base64"));
   return { html, hashes };
 }
@@ -174,7 +175,8 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     allowRegister: hourlyLimiter(REGISTRATIONS_PER_IP_PER_HOUR, REGISTRATIONS_PER_HOUR, opts.trustedProxyIps),
     allowToken: hourlyLimiter(1_200, 12_000, opts.trustedProxyIps) });
 
-  const landing = landingPage(opts.origin, Boolean(config.textile), Boolean(config.nairaPayouts));
+  // On only where every wallet gets it: a list of wallets is a trial, not something to promise.
+  const landing = landingPage(opts.origin, Boolean(config.textile), Boolean(config.nairaPayouts), config.solana?.wallets === "all");
   const swaps = config.textile ? swapsPage() : undefined;
   const privacy = fs.readFileSync(PRIVACY_FILE, "utf8");
   const recovery = new RecoveryPage(hub.recoverySource());

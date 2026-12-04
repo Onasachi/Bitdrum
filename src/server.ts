@@ -146,7 +146,7 @@ export function createServer(rt: Runtime): McpServer {
     "get_started",
     "Tutorial and menu: the user's wallet summary, the best next step, and what they can ask (check balance, Lightning invoice, pay someone, Bitcoin USD, receipts, limits). Call it when the user is new or asks for help, a menu or what Bitdrum can do.",
     {},
-    () => buildGuide(s, recoveryUrl(), Boolean(rt.config.textile), Boolean(rt.config.nairaPayouts), s.hasBills()),
+    () => buildGuide(s, recoveryUrl(), Boolean(rt.config.textile), Boolean(rt.config.nairaPayouts), s.hasBills(), solana),
     { readOnlyHint: true },
   );
 

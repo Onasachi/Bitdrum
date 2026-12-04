@@ -75,6 +75,11 @@ describe("hosted HTTP server hardening (audit M14, L3, L5, L13)", () => {
     expect(res.headers.get("x-frame-options")).toBe("DENY");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     expect(html).toContain("https://bitdrum.example/mcp");
+    // Solana is mainnet only, and the page promises it only where it's on.
+    expect(html).not.toContain("Check a Solana token");
+    expect(html).not.toContain("<!--solana-->");
+    const source = fs.readFileSync("src/web/landing.html", "utf8");
+    expect(source.split("<!--solana-->").length).toBe(source.split("<!--/solana-->").length);
   });
 
   it("puts the same headers on notice pages", async () => {

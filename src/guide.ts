@@ -72,6 +72,13 @@ const MENU: Record<string, MenuOption> = {
     say: "Buy ₦5,000 of electricity for my Kaduna Electric prepaid meter",
     what_happens: "Buys airtime or data for a Nigerian number, pays DStv, GOtv or StarTimes, or buys electricity for a prepaid or postpaid meter, paid from your USDT on Celo or BNB Smart Chain. You approve the number, the provider and the price with Face ID, with the name the provider gives for a meter or smartcard. Cracked Studios, which runs Bitdrum, then pays it through FalconPay, and a prepaid meter's token comes back on your receipt. If it can't be paid, your USDT comes back. Bitdrum keeps only the last four digits of the number.",
   },
+  solana: {
+    option: "Check and buy Solana tokens",
+    say: "Is BONK safe to buy? Then swap 2 USDC for it",
+    what_happens:
+      "Checks any Solana token with CoinGecko's data and the chain: its price, liquidity, holders, and whether its issuer can still create more of it or freeze yours, each with its source. " +
+      "Then swaps through Jupiter at your own Solana address, held to CoinGecko's market price: Bitdrum won't swap at more than 2% under it, and refuses tokens that could trap you. You approve the amount, the minimum and the token check with Face ID. Network fees on Solana are paid in SOL.",
+  },
   backup: {
     option: "Back up my wallet",
     say: "How do I back up my wallet?",
@@ -83,7 +90,7 @@ const MENU: Record<string, MenuOption> = {
  * A personalized getting-started menu: the user's wallet state, the most
  * useful next step, and things they can ask, with exact phrases to say.
  */
-export async function buildGuide(service: PaymentService, recoveryUrl?: string, swaps = false, naira = false, bills = false) {
+export async function buildGuide(service: PaymentService, recoveryUrl?: string, swaps = false, naira = false, bills = false, solana = false) {
   let state: Record<string, unknown> | null = null;
   let next: MenuOption;
   let notice: string | undefined;
@@ -107,7 +114,7 @@ export async function buildGuide(service: PaymentService, recoveryUrl?: string, 
     next = MENU.balance!;
   }
 
-  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", ...(swaps ? ["swap"] : []), ...(naira ? ["naira"] : []), ...(bills ? ["bills"] : []), "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
+  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", ...(swaps ? ["swap"] : []), ...(solana ? ["solana"] : []), ...(naira ? ["naira"] : []), ...(bills ? ["bills"] : []), "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
   return {
     welcome:
       "Bitdrum is your Bitcoin wallet inside Claude. Pay people in sats or Bitcoin USD over Lightning, following your approved limits and trusted-payee settings.",
