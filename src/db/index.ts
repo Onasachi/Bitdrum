@@ -238,6 +238,42 @@ export interface SwapRow {
   finished_at?: number | null;
 }
 
+/**
+ * A swap on Solana through Jupiter. Amounts are base units as decimal
+ * strings; SOL amounts and fees are lamports. `check` is the bought token's
+ * check as the human saw it, as JSON.
+ */
+export interface SolanaSwapRow {
+  id: string;
+  sell_mint: string;
+  sell_symbol: string;
+  sell_decimals: number;
+  buy_mint: string;
+  buy_symbol: string;
+  buy_decimals: number;
+  sell_units: string;
+  quoted_buy_units: string;
+  min_buy_units: string;
+  market_buy_units: string;
+  venues: string;
+  max_fee_lamports: string;
+  rent_lamports: string;
+  check_json: string | null;
+  status: SwapStatus;
+  approval: string | null;
+  signature: string | null;
+  last_valid_block_height: number | null;
+  sold_units: string | null;
+  bought_units: string | null;
+  fee_paid: string | null;
+  rent_paid: string | null;
+  error: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+  finished_at: number | null;
+}
+
 export type BridgeStatus = "quoted" | "awaiting_approval" | "starting" | "sending" | "bridging" | "completed" | "refund_pending" | "refunded" | "stuck" | "failed" | "expired";
 
 /** A move of this wallet's own USDT between networks, through Layerswap. Amounts are base units as decimal strings. */
@@ -418,6 +454,37 @@ CREATE TABLE IF NOT EXISTS swaps (
   finished_at       INTEGER
 );
 CREATE INDEX IF NOT EXISTS swaps_status ON swaps(status);
+CREATE TABLE IF NOT EXISTS solana_swaps (
+  id                      TEXT PRIMARY KEY,
+  sell_mint               TEXT NOT NULL,
+  sell_symbol             TEXT NOT NULL,
+  sell_decimals           INTEGER NOT NULL,
+  buy_mint                TEXT NOT NULL,
+  buy_symbol              TEXT NOT NULL,
+  buy_decimals            INTEGER NOT NULL,
+  sell_units              TEXT NOT NULL,
+  quoted_buy_units        TEXT NOT NULL,
+  min_buy_units           TEXT NOT NULL,
+  market_buy_units        TEXT NOT NULL,
+  venues                  TEXT NOT NULL,
+  max_fee_lamports        TEXT NOT NULL,
+  rent_lamports           TEXT NOT NULL,
+  check_json              TEXT,
+  status                  TEXT NOT NULL,
+  approval                TEXT,
+  signature               TEXT,
+  last_valid_block_height INTEGER,
+  sold_units              TEXT,
+  bought_units            TEXT,
+  fee_paid                TEXT,
+  rent_paid               TEXT,
+  error                   TEXT,
+  created_at              INTEGER NOT NULL,
+  expires_at              INTEGER NOT NULL,
+  updated_at              INTEGER NOT NULL,
+  finished_at             INTEGER
+);
+CREATE INDEX IF NOT EXISTS solana_swaps_status ON solana_swaps(status);
 CREATE TABLE IF NOT EXISTS bridges (
   id                   TEXT PRIMARY KEY,
   from_chain           TEXT NOT NULL,
@@ -753,6 +820,38 @@ export class Store {
   /** Swaps that were running when their outcome was last recorded. */
   unsettledSwaps(): SwapRow[] {
     return this.db.prepare("SELECT * FROM swaps WHERE status IN ('awaiting_approval', 'approving', 'swapping')").all() as SwapRow[];
+  }
+
+  // swaps on Solana
+
+  insertSolanaSwap(s: SolanaSwapRow): void {
+    const keys = Object.keys(s);
+    this.db.prepare(`INSERT INTO solana_swaps (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(s);
+  }
+
+  getSolanaSwap(id: string): SolanaSwapRow | undefined {
+    return this.db.prepare("SELECT * FROM solana_swaps WHERE id = ?").get(id) as SolanaSwapRow | undefined;
+  }
+
+  /** Atomically moves a Solana swap between statuses. False if it wasn't in `from`, so two calls can't both run it. */
+  transitionSolanaSwap(id: string, from: SwapStatus, to: SwapStatus): boolean {
+    return this.db.prepare("UPDATE solana_swaps SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+  }
+
+  updateSolanaSwap(id: string, fields: Partial<Omit<SolanaSwapRow, "id" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at", ...finishing(fields)].join(", ");
+    this.db.prepare(`UPDATE solana_swaps SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  listSolanaSwaps(limit: number): SolanaSwapRow[] {
+    return this.db.prepare("SELECT * FROM solana_swaps WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as SolanaSwapRow[];
+  }
+
+  /** Solana swaps that were running when their outcome was last recorded. */
+  unsettledSolanaSwaps(): SolanaSwapRow[] {
+    return this.db.prepare("SELECT * FROM solana_swaps WHERE status IN ('awaiting_approval', 'approving', 'swapping')").all() as SolanaSwapRow[];
   }
 
   // moves between networks

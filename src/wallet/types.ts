@@ -1,6 +1,7 @@
 import type { NairaSender } from "../naira-sender.js";
 import type { PageReply } from "../passkey/bridge.js";
 import type { EvmUsdt } from "./evm.js";
+import type { SolanaBalance, SolanaSwaps } from "../solana/swap.js";
 /**
  * Wallet key material, from a passkey or the encrypted mnemonic. Same shape
  * as the Breez SDK's `Seed`, defined here so no backend's types leak into the
@@ -97,6 +98,8 @@ export interface Balance {
   tronUsdt?: number | null;
   /** USDT on EVM chains, one address on all of them, when that balance is enabled. Null: couldn't be read. */
   evmUsdt?: { address: string; chains: EvmUsdtChainBalance[] } | null;
+  /** SOL and tokens on Solana, at the wallet's Solana address, when that layer is on. Null: Solana didn't answer. */
+  solana?: SolanaBalance | null;
   /** Opened on empty storage and hasn't finished its first sync: these amounts may be too low. */
   syncing?: boolean;
 }
@@ -505,7 +508,7 @@ export interface WalletPaymentUpdate {
   payout?: PayoutUpdate;
 }
 
-export type FundingMethod = "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt";
+export type FundingMethod = "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt" | "solana";
 
 /** Money that came into the wallet from outside: a deposit, never a conversion between its own balances. */
 export interface IncomingPayment {
@@ -569,6 +572,8 @@ export interface WalletProvider {
   readonly bridges?: BridgeApi;
   /** The EVM USDT balance itself, when enabled: bills are paid straight from it. */
   readonly evm?: EvmUsdt;
+  /** Swaps on Solana through Jupiter, checked against CoinGecko, when enabled. */
+  readonly solana?: SolanaSwaps;
   /** `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls. */
   getBalance(opts?: { ownBalances?: boolean }): Promise<Balance>;
   /** USD per BTC. */
@@ -592,6 +597,6 @@ export interface WalletProvider {
   /** Lightning, Spark and on-chain Bitcoin deposits since `since` (unix seconds), oldest first. Conversions to and from Bitcoin USD aren't deposits. */
   receivedSince?(since: number): Promise<IncomingPayment[]>;
   /** Public addresses this wallet's keys control, for its profile. Never a key. */
-  publicAddresses?(): Promise<{ evm?: string; tron?: string }>;
+  publicAddresses?(): Promise<{ evm?: string; tron?: string; solana?: string }>;
   close(): Promise<void>;
 }

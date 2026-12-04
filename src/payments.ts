@@ -18,6 +18,12 @@ import type { Balance, BridgeApi, BridgePlan, BridgePreview, BridgeQuoteInput, B
 import { signingScope, type SigningScope } from "./signer/remote.js";
 import { bridgeSignPlan, evmPayoutSignPlan, nairaSignPlan, routeSignPlan, swapSignPlan, tronPayoutSignPlan } from "./signer/plans.js";
 import type { SignPlan } from "./signer/plan.js";
+import type { SolanaSwapRow } from "./db/index.js";
+import { checkView, knownToken } from "./solana/check.js";
+import { isSolanaAddress } from "./solana/keys.js";
+import type { SolanaSwapNotReady, SolanaSwapPlan, SolanaSwaps } from "./solana/swap.js";
+import { solanaBalanceView, solanaNotReadyView, solanaSwapPlan, solanaSwapPrompt, solanaSwapReceipt, solanaSwapRow, solanaSwapView } from "./solana/service.js";
+import { WSOL_MINT } from "./solana/tx.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -185,6 +191,7 @@ export class PaymentService {
   private shown = new Map<string, string>();
   /** Swaps this process is running right now. */
   private activeSwaps = new Set<string>();
+  private activeSolanaSwaps = new Set<string>();
   /** Moves between networks this process is running right now. */
   private activeBridges = new Set<string>();
   /** Naira payouts this process is running right now. */
@@ -234,6 +241,14 @@ export class PaymentService {
           await this.reconcileSwap(row, swaps).catch((err) => this.deps.log?.(`reconciling swap ${row.id}: ${errorMessage(err)}`));
         }
       }).catch((err) => this.deps.log?.(`reconciling swaps: ${errorMessage(err)}`));
+    }
+    if (wallet.solana) {
+      const solana = wallet.solana;
+      void this.operation(async () => {
+        for (const row of this.deps.store.unsettledSolanaSwaps()) {
+          await this.reconcileSolanaSwap(row, solana).catch((err) => this.deps.log?.(`reconciling Solana swap ${row.id}: ${errorMessage(err)}`));
+        }
+      }).catch((err) => this.deps.log?.(`reconciling Solana swaps: ${errorMessage(err)}`));
     }
     if (wallet.nairaPayouts || wallet.usdtNairaPayouts) {
       void this.operation(async () => {
@@ -526,6 +541,7 @@ export class PaymentService {
         // Separate balances, spent only by pay_from "tron_usdt" / "evm_usdt"; not in the totals above.
         ...(bal.tronUsdt !== undefined ? { tron_usdt: bal.tronUsdt } : {}),
         ...(bal.evmUsdt !== undefined ? { evm_usdt: evmBalanceView(bal.evmUsdt) } : {}),
+        ...(bal.solana !== undefined ? { solana: bal.solana === null ? null : solanaBalanceView(bal.solana) } : {}),
         ...(this.cashbackView(wallet)),
       };
     });
@@ -538,9 +554,20 @@ export class PaymentService {
     return { cashback: this.deps.cashback.view() };
   }
 
-  async fund(method: "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt", amountSats?: number, amountUsd?: number) {
+  async fund(method: "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt" | "solana", amountSats?: number, amountUsd?: number) {
     return this.operation(async () => {
       const wallet = await this.deps.wallet();
+      if (method === "solana") {
+        if (amountSats !== undefined || amountUsd !== undefined) throw new UserError("A Solana address takes no amount.");
+        const solana = this.solanaOf(wallet);
+        return {
+          method,
+          payment_request: solana.address,
+          instructions:
+            "Send SOL, USDC or USDT on Solana to this address, or any Solana token you want to swap. Also send a little SOL (0.01 SOL is plenty): Solana's network fees are paid in SOL, even to swap other tokens. " +
+            "Only send on Solana: this is the wallet's own Solana address, from the same recovery phrase, so the human can also open it in Phantom or Solflare by restoring that phrase.",
+        };
+      }
       if (method === "evm_usdt") {
         if (amountSats !== undefined || amountUsd !== undefined) throw new UserError("An EVM USDT deposit address takes no amount.");
         const req = await wallet.receive("evm_usdt");
@@ -848,6 +875,158 @@ export class PaymentService {
       ...(r.swap_tx ? { tx_hash: r.swap_tx } : {}),
       ...(r.error ? { error: r.error } : {}),
     };
+  }
+
+  // ---- swaps on Solana (src/solana) ----
+
+  /** This wallet's Solana layer, or why it has none. */
+  private solanaOf(wallet: WalletProvider): SolanaSwaps {
+    if (wallet.solana) return wallet.solana;
+    throw new UserError(
+      this.deps.passkey?.selfCustodial
+        ? "Solana isn't available for this wallet yet: it signs only in your browser, and Solana signing there isn't built yet."
+        : "Solana isn't enabled on this wallet.",
+    );
+  }
+
+  /**
+   * Checks a Solana token before buying it, from the chain and CoinGecko's
+   * on-chain data, every figure with its source. Given a name or symbol, it
+   * lists the matching tokens instead, so the human picks the one they mean.
+   */
+  async checkSolanaToken(query: string) {
+    return this.operation(async () => {
+      const solana = this.solanaOf(await this.deps.wallet());
+      const q = query.trim();
+      if (!isSolanaAddress(q) && !knownToken(q)) {
+        const matches = await solana.tokens.search(q);
+        if (matches.length === 0) return { matches: [], note: `CoinGecko has no Solana token matching "${q}".` };
+        return {
+          matches,
+          next: "Several tokens can share a name. Show the human these, most liquid first, and call check_solana_token again with the mint of the one they mean.",
+        };
+      }
+      const check = await solana.tokens.check(await solana.tokens.resolve(q));
+      return {
+        ...checkView(check),
+        next:
+          check.verdict === "refused"
+            ? "Tell the human why Bitdrum won't buy it."
+            : `To buy it, call quote_solana_swap with buy set to its mint${check.verdict === "caution" ? ", after telling the human the warnings" : ""}.`,
+      };
+    });
+  }
+
+  /** Prices a swap on Solana through Jupiter, held to CoinGecko's market price. Moves nothing. */
+  async quoteSolanaSwap(input: { sell: string; buy: string; amount: number }) {
+    return this.operation(async () => {
+      const solana = this.solanaOf(await this.deps.wallet());
+      let q;
+      try {
+        q = await solana.quote(input);
+      } catch (err) {
+        // Read by its name: the engine stays out of this module.
+        if ((err as Error | undefined)?.name === "SolanaSwapNotReady") return solanaNotReadyView(err as SolanaSwapNotReady);
+        throw err;
+      }
+      const row = solanaSwapRow(`ss_${shortId()}`, q, now());
+      this.deps.store.insertSolanaSwap(row);
+      const caution = q.check?.verdict === "caution";
+      return {
+        ...solanaSwapView(row),
+        needs_human_approval: true,
+        next: caution
+          ? "Tell the human the token check's warnings, then call solana_swap with this swap_id. The human approves it."
+          : "Call solana_swap with this swap_id. The human approves it, seeing the token check.",
+      };
+    });
+  }
+
+  /** Runs a quoted Solana swap once the human approves. Always asks: no automatic-payment setting covers swaps. */
+  async solanaSwap(id: string, ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      const row = store.getSolanaSwap(id);
+      if (!row) throw new UserError(`No Solana swap ${id}. Call quote_solana_swap first.`);
+      if (row.status !== "quoted") return { ...solanaSwapView(row), note: "This swap was already started." };
+      if (row.expires_at <= now()) {
+        store.transitionSolanaSwap(id, "quoted", "expired");
+        throw new UserError("This quote expired. Call quote_solana_swap again for a fresh price.");
+      }
+      const solana = this.solanaOf(await this.deps.wallet());
+      const plan = solanaSwapPlan(row);
+      // Checked again for the screen the human approves on: a token can change after its quote.
+      const check = row.buy_mint === WSOL_MINT ? undefined : await solana.tokens.check(await solana.tokens.resolve(row.buy_mint));
+      if (check?.verdict === "refused") {
+        if (store.transitionSolanaSwap(id, "quoted", "failed")) store.updateSolanaSwap(id, { error: `Since the quote, it no longer passes Bitdrum's check: ${check.refusals.join(" ")}` });
+        throw new UserError(`Bitdrum won't buy ${row.buy_symbol} now: ${check.refusals.join(" ")} Nothing was swapped.`);
+      }
+      if (!store.transitionSolanaSwap(id, "quoted", "awaiting_approval")) return { ...solanaSwapView(store.getSolanaSwap(id)!), note: "This swap was already started." };
+      try {
+        return await this.approveThen(ctx, solanaSwapPrompt(row, check), "call solana_swap_status", (approvedBy) => this.runSolanaSwap(solana, row, plan, approvedBy));
+      } catch (err) {
+        if (store.transitionSolanaSwap(id, "awaiting_approval", "failed")) store.updateSolanaSwap(id, { error: "It wasn't approved, so your tokens didn't move." });
+        throw err;
+      }
+    });
+  }
+
+  private async runSolanaSwap(solana: SolanaSwaps, row: SolanaSwapRow, plan: SolanaSwapPlan, approvedBy: string) {
+    const { store } = this.deps;
+    if (now() > row.expires_at + APPROVAL_WINDOW_SECS) {
+      store.transitionSolanaSwap(row.id, "awaiting_approval", "expired");
+      throw new UserError("This approval came too late for the quoted price. Nothing was swapped. Quote again.");
+    }
+    if (!store.transitionSolanaSwap(row.id, "awaiting_approval", "approving")) throw new UserError("This swap was already started.");
+    store.updateSolanaSwap(row.id, { approval: approvedBy });
+    this.activeSolanaSwaps.add(row.id);
+    try {
+      store.updateSolanaSwap(row.id, await solana.execute(plan, (p) => store.updateSolanaSwap(row.id, p)));
+    } catch (err) {
+      // Once it's signed and sent its outcome is on-chain, whatever went wrong around it.
+      const sent = store.getSolanaSwap(row.id)!;
+      const onChain = sent.signature ? await solana.settle(plan, sent.signature, sent.last_valid_block_height).catch(() => undefined) : undefined;
+      if (!(err instanceof UserError)) this.deps.log?.(`Solana swap ${row.id}: ${errorMessage(err)}`);
+      store.updateSolanaSwap(
+        row.id,
+        onChain ?? (sent.signature ? { status: "swapping" } : { status: "failed", error: err instanceof UserError ? err.message : "The swap stopped before it went out, so your tokens didn't move." }),
+      );
+    } finally {
+      this.activeSolanaSwaps.delete(row.id);
+    }
+    return this.solanaSwapResult(store.getSolanaSwap(row.id)!);
+  }
+
+  /** One Solana swap's status, or the most recent ones. */
+  async solanaSwapStatus(id?: string) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      if (!id) return { swaps: store.listSolanaSwaps(20).map((r) => solanaSwapView(r)) };
+      const row = store.getSolanaSwap(id);
+      if (!row) throw new UserError(`No Solana swap ${id}.`);
+      if (["awaiting_approval", "approving", "swapping"].includes(row.status)) {
+        const solana = (await this.deps.wallet()).solana;
+        if (solana) await this.reconcileSolanaSwap(row, solana).catch((err) => this.deps.log?.(`reconciling Solana swap ${id}: ${errorMessage(err)}`));
+      }
+      return this.solanaSwapResult(store.getSolanaSwap(id)!);
+    });
+  }
+
+  private async reconcileSolanaSwap(row: SolanaSwapRow, solana: SolanaSwaps): Promise<void> {
+    const { store } = this.deps;
+    if (this.activeSolanaSwaps.has(row.id)) return;
+    if (row.status === "awaiting_approval") {
+      if (row.expires_at + APPROVAL_WINDOW_SECS < now()) store.transitionSolanaSwap(row.id, "awaiting_approval", "expired");
+      return;
+    }
+    const onChain = await solana.settle(solanaSwapPlan(row), row.signature, row.last_valid_block_height);
+    if (onChain) store.updateSolanaSwap(row.id, onChain);
+    else if (!row.signature && row.updated_at < now() - SWAP_STALE_SECS) store.updateSolanaSwap(row.id, { status: "failed", error: "It was interrupted before the swap went out, so your tokens didn't move." });
+  }
+
+  /** A Solana swap's view, with its receipt once it has completed. */
+  private solanaSwapResult(r: SolanaSwapRow) {
+    return { ...solanaSwapView(r), ...(r.status === "completed" ? { receipt: solanaSwapReceipt(r).text } : {}) };
   }
 
   // ---- moves between networks ----
@@ -2508,6 +2687,7 @@ export class PaymentService {
   receipt(id: string) {
     const { store } = this.deps;
     if (id.startsWith("sw_")) return this.swapReceipt(completed("swap", id, store.getSwap(id)));
+    if (id.startsWith("ss_")) return solanaSwapReceipt(completed("Solana swap", id, store.getSolanaSwap(id)));
     if (id.startsWith("br_")) return this.bridgeReceipt(completed("move", id, store.getBridge(id)));
     if (id.startsWith("po_")) return this.nairaReceipt(completed("payout", id, store.getNairaPayout(id)));
     // `at_`: bills from when only airtime was sold.

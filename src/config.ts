@@ -58,6 +58,14 @@ export interface AppConfig {
    * receives their keys: every wallet, or those whose EVM address is listed.
    */
   selfCustody?: { wallets: "all" | string[] };
+  /**
+   * Swaps on Solana through Jupiter, checked against CoinGecko's on-chain
+   * data, for every wallet or only those whose EVM address is listed
+   * (BITDRUM_SOLANA). Mainnet only. SOLANA_RPC_URL replaces the public RPC;
+   * COINGECKO_API_KEY uses CoinGecko's paid API (else GeckoTerminal's free
+   * one); JUPITER_API_KEY uses Jupiter's keyed host.
+   */
+  solana?: { wallets: "all" | string[]; rpc?: string; coingeckoKey?: string; jupiterKey?: string };
   /** Hosted mode: whose wallet this runtime is, so a provider's event can find their records. */
   hostedUser?: string;
   /** Cashback on deposits, paid in USDT on Celo from Bitdrum's own cashback wallet. Hosted mode only: set from `cashbackSetting`. */
@@ -129,7 +137,8 @@ export function loadEnvFiles(): void {
 const KNOWN_SETTINGS = [
   "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
-  "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "BRIDGE", "SELF_CUSTODY", "ADMIN_KEY",
+  "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "BRIDGE", "SELF_CUSTODY",
+  "SOLANA", "ADMIN_KEY",
   "CASHBACK_KEY", "CASHBACK_SEED", "CASHBACK_ADDRESS", "CASHBACK_USD", "CASHBACK_MIN_DEPOSIT_USD", "CASHBACK_DAILY_USD", "CASHBACK_EVERY_HOURS",
   "BILLS", "BILLS_KEY",
   // Their names while only airtime was sold.
@@ -179,6 +188,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const nairaOn = network === "mainnet" && !!evmUsdt && !!textileKey && env.BITDRUM_NAIRA_PAYOUTS?.trim() === "on";
   const paycrest = network === "mainnet" ? paycrestConfig(env, nairaOn, evmUsdt?.chains ?? []) : undefined;
   const bridge = network === "mainnet" ? bridgeConfig(env, evmUsdt?.chains ?? []) : undefined;
+  const solana = network === "mainnet" ? solanaConfig(env) : undefined;
   const selfCustody = selfCustodyConfig(env);
   return {
     network,
@@ -200,7 +210,35 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ...(nairaOn ? { nairaPayouts: true, ...(nairaFee ? { nairaFee } : {}), ...(paycrest ? { paycrest } : {}) } : {}),
     ...(bridge ? { bridge } : {}),
     ...(selfCustody ? { selfCustody } : {}),
+    ...(solana ? { solana } : {}),
   };
+}
+
+/** `BITDRUM_SOLANA` is `on` for every wallet, or a comma list of the EVM addresses of the wallets that get Solana. */
+function solanaConfig(env: NodeJS.ProcessEnv): AppConfig["solana"] {
+  const raw = env.BITDRUM_SOLANA?.trim();
+  if (!raw || raw.toLowerCase() === "off") return undefined;
+  let wallets: "all" | string[] = "all";
+  if (raw.toLowerCase() !== "on") {
+    try {
+      wallets = [...new Set(raw.split(",").map((a) => getAddress(a.trim())))];
+    } catch {
+      throw new Error('BITDRUM_SOLANA must be "on" or a comma list of wallet addresses.');
+    }
+  }
+  const rpc = env.SOLANA_RPC_URL?.trim();
+  if (rpc && !/^https:\/\//.test(rpc)) throw new Error("SOLANA_RPC_URL must be an https:// address.");
+  const coingeckoKey = env.COINGECKO_API_KEY?.trim();
+  const jupiterKey = env.JUPITER_API_KEY?.trim();
+  return { wallets, ...(rpc ? { rpc } : {}), ...(coingeckoKey ? { coingeckoKey } : {}), ...(jupiterKey ? { jupiterKey } : {}) };
+}
+
+/** Whether the wallet with this EVM address gets Solana. */
+export function solanaFor(config: Pick<AppConfig, "solana">, evmAddress: string | undefined): boolean {
+  const s = config.solana;
+  if (!s) return false;
+  if (s.wallets === "all") return true;
+  return evmAddress !== undefined && s.wallets.includes(getAddress(evmAddress));
 }
 
 function evmUsdtConfig(env: NodeJS.ProcessEnv): AppConfig["evmUsdt"] {

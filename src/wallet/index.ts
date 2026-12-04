@@ -15,7 +15,49 @@ export async function createWallet(config: AppConfig, seed: WalletSeed | undefin
   if (!seed) return wallet;
   if (config.tronUsdt) wallet = await withTronUsdt(wallet, config, seed, log);
   if (config.evmUsdt) wallet = await withEvmUsdt(wallet, config, { seed }, log);
+  if (config.solana) wallet = await withSolana(wallet, config, seed, log);
   return wallet;
+}
+
+/**
+ * The wallet's Solana address, from the same recovery phrase at Phantom's
+ * path, with swaps through Jupiter checked against CoinGecko. Its key stays
+ * in this process while the wallet is open, like the EVM and Tron keys, and
+ * is wiped when the wallet closes.
+ */
+async function withSolana(base: WalletProvider, config: AppConfig, seed: WalletSeed, log?: (msg: string) => void): Promise<WalletProvider> {
+  const s = config.solana;
+  if (!s) return base;
+  if (seed.type !== "mnemonic" || seed.passphrase) {
+    log?.("Solana isn't available for this wallet: it needs a plain BIP39 mnemonic seed.");
+    return base;
+  }
+  try {
+    const { solanaFor } = await import("../config.js");
+    if (s.wallets !== "all" && !solanaFor(config, (await base.publicAddresses?.())?.evm)) return base;
+    const [{ deriveSolanaKey, wipeSolanaKey }, { signTransaction }, { SolanaSwaps }, { SolanaRpc }, { Jupiter }, { sharedCoinGecko }, { WithSolana }] = await Promise.all([
+      import("../solana/keys.js"),
+      import("../solana/tx.js"),
+      import("../solana/swap.js"),
+      import("../solana/rpc.js"),
+      import("../solana/jupiter.js"),
+      import("../solana/coingecko.js"),
+      import("../solana/with-solana.js"),
+    ]);
+    const key = deriveSolanaKey(seed.mnemonic);
+    const swaps = new SolanaSwaps({
+      signer: { address: key.address, sign: async (tx) => signTransaction(tx, key) },
+      rpc: new SolanaRpc(s.rpc),
+      jupiter: new Jupiter({ ...(s.jupiterKey ? { apiKey: s.jupiterKey } : {}) }),
+      gecko: sharedCoinGecko(s.coingeckoKey, log),
+      log,
+    });
+    return new WithSolana(base, swaps, () => wipeSolanaKey(key));
+  } catch (err) {
+    // The rest of the wallet must still open without it.
+    log?.(`Solana unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    return base;
+  }
 }
 
 /**
