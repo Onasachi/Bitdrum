@@ -1,0 +1,53 @@
+# Bitdrum's hosted mode on a server of your own, behind a proxy there that serves your domain over
+# HTTPS. The proxy reaches it as `bitdrum:8787` on the network PROXY_NETWORK, which nothing else but
+# the proxy is on; Bitdrum reaches the internet by a network of its own.
+#
+#   docker network create --internal --subnet 10.89.0.0/24 neighbours   # once, if it is not there
+#   cp deploy/bitdrum.env.example deploy/bitdrum.env && chmod 600 deploy/bitdrum.env   # fill it in
+#   docker compose -f deploy/docker-compose.yml up -d
+#
+# What is in deploy/.env sets up the container, not Bitdrum (which refuses BITDRUM_* names that it
+# does not know): IMAGE, DATA_VOLUME, PROXY_NETWORK and MEMORY.
+name: bitdrum
+
+services:
+  bitdrum:
+    image: ${IMAGE:-bitdrum:latest}
+    restart: unless-stopped
+    env_file: bitdrum.env
+    environment:
+      BITDRUM_HOME: /var/data
+      PORT: "8787"
+    volumes:
+      - data:/var/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${MEMORY:-512m}
+    pids_limit: 200
+    networks: [default, proxy]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8787/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "5" }
+
+volumes:
+  data:
+    name: ${DATA_VOLUME:-bitdrum-data}
+
+networks:
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:-neighbours}

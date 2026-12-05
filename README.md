@@ -262,7 +262,8 @@ Before `--move-wallet`, stop every process using that wallet. Migration makes a 
 
 ### Hosted (like bitdrum.xyz)
 
-`node dist/cli.js serve --http` runs the multi-user service. On Render, as a *Web Service*:
+`node dist/cli.js serve --http` runs the multi-user service. On a server of your own, it runs in a container behind
+a proxy there: [deploy/README.md](deploy/README.md). On Render, as a *Web Service*:
 
 | Setting | Value |
 |---|---|

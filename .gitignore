@@ -6,6 +6,8 @@ coverage/
 .env
 .env.*
 !.env.example
+# Settings of the container (deploy/docker-compose.yml): keys, never committed.
+deploy/bitdrum.env
 # local wallet data (never commit seeds)
 .bitdrum/
 

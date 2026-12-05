@@ -1,0 +1,11 @@
+# Only what the image is built from: never settings, keys, or a wallet's data.
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.build.json
+!scripts/build-signer.mjs
+!src/**
+**/.env
+**/.env.*
+**/.bitdrum
