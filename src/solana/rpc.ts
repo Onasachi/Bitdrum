@@ -87,14 +87,18 @@ export class SolanaRpc {
 
   async call<T>(method: string, params: unknown[]): Promise<T> {
     for (let attempt = 0; ; attempt++) {
-      let res: Response;
+      let status: number;
+      let body: { result?: T; error?: { code?: number; message?: string } } | undefined;
       try {
-        res = await this.fetchFn(this.url, {
+        const res = await this.fetchFn(this.url, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
           signal: AbortSignal.timeout(this.timeoutMs),
         });
+        status = res.status;
+        // Read inside the timeout's reach: a body that stalls or can't be read is no answer either.
+        body = res.ok ? ((await res.json()) as NonNullable<typeof body>) : undefined;
       } catch (err) {
         if (attempt < 2) {
           await sleep(400 * 2 ** attempt);
@@ -102,13 +106,12 @@ export class SolanaRpc {
         }
         throw new Error(`Solana's network didn't answer ${method}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      // The public endpoint limits requests: back off a little, then give up.
-      if ((res.status === 429 || res.status >= 500) && attempt < 3) {
+      // The public endpoint limits requests: back off a little, then give up. Under load it has also answered 413 (2026-12-06).
+      if ((status === 429 || status === 413 || status >= 500) && attempt < 3) {
         await sleep(500 * 2 ** attempt);
         continue;
       }
-      if (!res.ok) throw new Error(`Solana's network answered ${res.status} to ${method}.`);
-      const body = (await res.json()) as { result?: T; error?: { code?: number; message?: string } };
+      if (!body) throw new Error(`Solana's network answered ${status} to ${method}.`);
       if (body.error) throw new SolanaRpcError(method, body.error.code, body.error.message ?? "unknown error");
       return body.result as T;
     }

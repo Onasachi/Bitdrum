@@ -102,12 +102,14 @@ export class Jupiter {
 
   private async json(url: string, init: RequestInit): Promise<Record<string, unknown>> {
     let res: Response;
+    let text: string;
     try {
       res = await this.fetchFn(url, { ...init, signal: AbortSignal.timeout(15_000) });
+      // Read inside the timeout's reach: a body that stalls is no answer either.
+      text = await res.text();
     } catch (err) {
       throw new JupiterError(`Jupiter didn't answer: ${err instanceof Error ? err.message : String(err)}`);
     }
-    const text = await res.text();
     let body: Record<string, unknown> = {};
     try {
       body = JSON.parse(text) as Record<string, unknown>;
