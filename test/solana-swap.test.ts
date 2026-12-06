@@ -174,11 +174,12 @@ class FakeGecko implements SolanaTokenData {
   async token(mint: string) {
     return this.market.get(mint);
   }
+  found: GeckoCandidate[] = [
+    { mint: BONK, name: "Bonk", symbol: "Bonk", coinId: "bonk", liquidityUsd: 1_320_000 },
+    { mint: "3kEZXGUiFDQf3hpNbAJ3XnqUhB43nL6Js4vCTGn6vQ4N", name: "Bonk copy", symbol: "BONK", liquidityUsd: 2_000 },
+  ];
   async search(): Promise<GeckoCandidate[]> {
-    return [
-      { mint: BONK, name: "Bonk", symbol: "Bonk", coinId: "bonk", liquidityUsd: 1_320_000 },
-      { mint: "3kEZXGUiFDQf3hpNbAJ3XnqUhB43nL6Js4vCTGn6vQ4N", name: "Bonk copy", symbol: "BONK", liquidityUsd: 2_000 },
-    ];
+    return this.found;
   }
 }
 
@@ -324,6 +325,29 @@ describe("swaps on Solana", () => {
     const r = (await s.svc.checkSolanaToken("bonk")) as { matches: Array<{ mint: string; liquidity_usd: number; source: string }> };
     expect(r.matches.map((m) => m.mint)).toEqual([BONK, "3kEZXGUiFDQf3hpNbAJ3XnqUhB43nL6Js4vCTGn6vQ4N"]);
     expect(r.matches[0]!.source).toBe("https://www.coingecko.com/en/coins/bonk");
+  });
+
+  it("ranks names by each token's own liquidity, listed tokens first, and flags lookalikes", async () => {
+    const s = setup();
+    // As CoinGecko's search answered on 2026-12-06: a fake "Bonk" whose search pools claimed $1.74M, while its own pools hold $16.59.
+    const FAKE = "BonkUg9t46HnxF4erZzmnB4Ae6oEcDS4V66zqUoUhwWY";
+    const SAVIOUR = "5Htub56zMdrBk5kB6kpbW6UUoiBgPVJ2EwHHt8NvZ8pd";
+    s.gecko.found = [
+      { mint: FAKE, name: "Bonk", symbol: "Bonk", liquidityUsd: 1_741_410 },
+      { mint: BONK, name: "Bonk", symbol: "Bonk", coinId: "bonk", liquidityUsd: 678_602 },
+      { mint: SAVIOUR, name: "Bonk Level Saviour", symbol: "SAVIOUR", coinId: "bonk-level-saviour-2", liquidityUsd: 155_057 },
+    ];
+    s.gecko.market.set(FAKE, bonkMarket({ mint: FAKE, coinId: undefined, liquidityUsd: 16.59, freezeAuthority: "yes" }));
+    s.gecko.market.set(SAVIOUR, bonkMarket({ mint: SAVIOUR, name: "Bonk Level Saviour", symbol: "SAVIOUR", coinId: "bonk-level-saviour-2", liquidityUsd: 80_542 }));
+    const r = (await s.svc.checkSolanaToken("bonk")) as { matches: Array<{ mint: string; liquidity_usd: number | null; listed_on_coingecko: boolean; warning?: string }> };
+    expect(r.matches.map((m) => [m.mint, m.liquidity_usd, m.listed_on_coingecko])).toEqual([
+      [BONK, 1_320_000, true],
+      [SAVIOUR, 80_542, true],
+      [FAKE, 17, false],
+    ]);
+    expect(r.matches[2]!.warning).toBe(`It shares its name with Bonk (${BONK.slice(0, 4)}…${BONK.slice(-4)}), which CoinGecko lists, but isn't listed itself: likely a lookalike.`);
+    expect(r.matches[0]!.warning).toBeUndefined();
+    expect(r.matches[1]!.warning).toBeUndefined();
   });
 
   it("signs nothing when Jupiter's transaction isn't the approved swap", async () => {

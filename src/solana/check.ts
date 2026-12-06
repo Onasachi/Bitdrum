@@ -16,7 +16,7 @@
  * developer holds over 10%.
  */
 import { UserError } from "../errors.js";
-import { geckoLinks, poolLink, type GeckoToken, type SolanaTokenData } from "./coingecko.js";
+import { geckoLinks, poolLink, type GeckoCandidate, type GeckoToken, type SolanaTokenData } from "./coingecko.js";
 import { isSolanaAddress } from "./keys.js";
 import type { MintAccount, SolanaChain } from "./rpc.js";
 import { TOKEN_2022_PROGRAM, TOKEN_PROGRAM, WSOL_MINT } from "./tx.js";
@@ -109,10 +109,33 @@ export class SolanaTokens {
     };
   }
 
-  /** Tokens whose Solana pools match a name or symbol, most liquid first, from CoinGecko's on-chain search. */
+  /**
+   * Tokens whose Solana pools match a name or symbol, from CoinGecko's on-chain
+   * search. A search's pool figures can be inflated by a scam pool's own price:
+   * on 2026-12-06 a fake "Bonk" with $16.59 of liquidity showed $1.74M there,
+   * ahead of the real one. So each is ranked by the liquidity CoinGecko reports
+   * for the token itself, tokens CoinGecko lists first, and one that shares its
+   * name with a listed token without being listed itself is flagged.
+   */
   async search(query: string) {
     const found = await this.gecko.search(query);
-    return found.map((c) => ({ mint: c.mint, symbol: c.symbol, name: c.name, liquidity_usd: Math.round(c.liquidityUsd), source: geckoLinks(c.mint, c.coinId).coingecko ?? geckoLinks(c.mint).geckoterminal }));
+    const own = await Promise.all(found.map((c) => this.gecko.token(c.mint).then((t) => t?.liquidityUsd, () => undefined)));
+    const rows = found
+      .map((c, i) => ({ c, liquidity: own[i], listed: Boolean(c.coinId) }))
+      .sort((a, b) => Number(b.listed) - Number(a.listed) || (b.liquidity ?? -1) - (a.liquidity ?? -1));
+    const names = (c: GeckoCandidate) => [c.symbol, c.name].map((s) => s.trim().toLowerCase()).filter(Boolean);
+    return rows.map(({ c, liquidity, listed }) => {
+      const twin = listed ? undefined : rows.find((r) => r.listed && names(r.c).some((n) => names(c).includes(n)));
+      return {
+        mint: c.mint,
+        symbol: c.symbol,
+        name: c.name,
+        liquidity_usd: liquidity === undefined ? null : Math.round(liquidity),
+        listed_on_coingecko: listed,
+        ...(twin ? { warning: `It shares its name with ${twin.c.symbol} (${shortMint(twin.c.mint)}), which CoinGecko lists, but isn't listed itself: likely a lookalike.` } : {}),
+        source: geckoLinks(c.mint, c.coinId).coingecko ?? geckoLinks(c.mint).geckoterminal,
+      };
+    });
   }
 
   /** The check for buying `token`. Never throws for a bad token: that's a refused verdict. */

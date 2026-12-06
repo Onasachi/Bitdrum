@@ -904,7 +904,7 @@ export class PaymentService {
         if (matches.length === 0) return { matches: [], note: `CoinGecko has no Solana token matching "${q}".` };
         return {
           matches,
-          next: "Several tokens can share a name. Show the human these, most liquid first, and call check_solana_token again with the mint of the one they mean.",
+          next: "Several tokens can share a name. Show the human these in this order (tokens CoinGecko lists first, then by each token's own liquidity), say any warning, and call check_solana_token again with the mint of the one they mean.",
         };
       }
       const check = await solana.tokens.check(await solana.tokens.resolve(q));
