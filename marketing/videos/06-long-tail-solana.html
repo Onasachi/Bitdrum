@@ -5,249 +5,459 @@
 <title>Bitdrum on Solana: the Long Tail demo</title>
 <link rel="stylesheet" href="lib/stage.css">
 <style>
-  /* The Long Tail demo (CoinGecko × Superteam, AI Agents track): the Solana flow only, and how it uses CoinGecko's
-     API. Unlike the other videos, every figure here is real: the token check and the swap ran on mainnet on
-     6 December 2026. Wallet addresses are left out. Scene times follow the voiceover, which is mixed in after the render. */
+  /* The Long Tail demo (CoinGecko × Superteam, AI Agents track): the Solana flow, and the CoinGecko endpoints behind
+     it. Every figure is real: the token check and the swap ran on mainnet on 6 December 2026. Wallet addresses are
+     left out. Scene times follow the voiceover (ElevenLabs), which is mixed in after the render.
+     The script at the bottom drives three things the engine doesn't: data-hl="a-b" lights an element while the voice
+     is on it, data-dim="a-b" dims it, and a .cam[data-cam] moves the camera ("time:scale:x:y" keys, scene seconds). */
   .float { position: absolute; }
+  .float.far { scale: 0.82; filter: blur(1.6px); opacity: 0.55; }
   #s-title .center { gap: 26px; }
-  .chat.wide { width: 980px; }
+  .top-cap { position: absolute; top: 120px; left: 0; right: 0; display: grid; justify-items: center; gap: 18px; text-align: center; }
+  .cam { position: absolute; inset: 0; transform-origin: 50% 50%; }
+  .split.low { padding-top: 50px; }
+  .src { margin: 0; font: 500 21px/1 var(--mono); letter-spacing: 0.08em; color: var(--pulse); }
+
+  /* Step tracker, from the search to the settle scene */
+  .hud { position: absolute; z-index: 3; left: 140px; right: 130px; top: 34px; height: 56px; display: flex; align-items: center; justify-content: space-between; opacity: 0; }
+  .hud-brand { display: flex; align-items: center; gap: 12px; }
+  .hud-brand img { width: 40px; height: 40px; }
+  .hud-brand b { font: 850 30px/1 var(--sans); font-style: italic; font-stretch: 125%; letter-spacing: -0.05em; color: var(--ink); }
+  .hud-brand span { margin-left: 10px; font: 500 19px/1 var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); }
+  .hud-steps { display: flex; gap: 10px; }
+  .hud-steps span { --on: 0; display: inline-flex; align-items: center; gap: 10px; padding: 11px 20px; border-radius: 999px; font: 600 22px/1 var(--sans); color: color-mix(in srgb, var(--ink) calc(var(--on) * 100%), #7d7466); background: rgba(247, 147, 26, calc(var(--on) * 0.13)); border: 1.5px solid rgba(247, 147, 26, calc(var(--on) * 0.6)); }
+  .hud-steps i { font: 500 18px/1 var(--mono); font-style: normal; color: color-mix(in srgb, var(--gold) calc(var(--on) * 100%), #6b6357); }
+
+  /* How it works: a three-step pipeline */
+  .pipe { position: absolute; left: 140px; right: 140px; top: 450px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 110px; }
+  .node { --hl: 0; min-height: 310px; padding: 38px 40px 40px; border-color: color-mix(in srgb, var(--gold) calc(var(--hl) * 100%), var(--line)); box-shadow: 0 50px 100px -40px rgba(0, 0, 0, 0.85), 0 0 70px -12px rgba(247, 147, 26, calc(var(--hl) * 0.4)); }
+  .node .icon { display: block; width: 62px; height: 62px; color: var(--gold); }
+  .node h3 { margin: 22px 0 12px; font: 800 44px/1.05 var(--sans); font-stretch: 112%; letter-spacing: -0.025em; color: var(--ink); }
+  .node p { margin: 0; font: 400 28px/1.4 var(--sans); color: var(--body); }
+  .node .q { font: 500 26px/1.35 var(--mono); color: var(--ink); }
+  .node .li { --hl: 0; display: flex; gap: 12px; align-items: baseline; margin: 6px -14px 0; padding: 8px 14px; border-radius: 12px; font: 500 26px/1.35 var(--sans); color: var(--body); background: rgba(247, 147, 26, calc(var(--hl) * 0.13)); }
+  .node .li b { color: var(--gold); font-family: var(--mono); }
+  .okpill { display: inline-flex !important; margin-top: 18px !important; padding: 10px 18px; border-radius: 999px; background: rgba(247, 147, 26, 0.14); border: 1.5px solid rgba(247, 147, 26, 0.5); color: var(--gold) !important; font: 600 24px/1 var(--mono) !important; }
+
+  /* Under the hood: Bitdrum calling CoinGecko's on-chain API */
+  .gk-cap { position: absolute; left: 140px; top: 190px; width: 560px; display: grid; gap: 24px; }
+  .gk-client { position: absolute; left: 140px; top: 690px; width: 420px; padding: 30px 34px; display: grid; gap: 12px; }
+  .gk-client p { margin: 0; font: 500 21px/1.3 var(--mono); letter-spacing: 0.04em; color: var(--muted); }
+  .req { stroke-width: 3.5; }
+  .gk-api { position: absolute; left: 800px; top: 150px; width: 980px; height: 810px; padding: 30px 40px; }
+  .gk-head { display: flex; align-items: baseline; justify-content: space-between; padding-bottom: 22px; border-bottom: 1.5px solid var(--line); }
+  .gk-head b { font: 800 30px/1 var(--sans); font-stretch: 112%; letter-spacing: -0.02em; color: var(--ink); white-space: nowrap; }
+  .gk-head span { font: 500 19px/1 var(--mono); color: var(--muted); white-space: nowrap; }
+  .ep { --hl: 0; --dim: 0; position: absolute; left: 24px; right: 24px; height: 160px; padding: 20px 24px; border-radius: 22px; background: rgba(46, 155, 255, calc(var(--hl) * 0.075)); border: 1.5px solid rgba(46, 155, 255, calc(var(--hl) * 0.7)); box-shadow: 0 0 50px -12px rgba(46, 155, 255, calc(var(--hl) * 0.45)); }
+  .ep > .in { display: grid; gap: 10px; opacity: calc(1 - 0.62 * var(--dim)); }
+  .ep .top { display: flex; justify-content: space-between; align-items: baseline; }
+  .ep .top b { font: 800 34px/1 var(--sans); font-stretch: 110%; letter-spacing: -0.02em; color: var(--ink); }
+  .ep .top span { font: 400 25px/1 var(--sans); color: var(--body); }
+  .ep code { font: 500 22px/1.2 var(--mono); color: var(--pulse); }
+  .ep code em { font-style: normal; font-weight: 700; margin-right: 12px; padding: 3px 9px; border-radius: 7px; background: rgba(46, 155, 255, 0.16); color: #9fd0ff; }
+  .fields { display: flex; flex-wrap: wrap; gap: 10px; }
+  .fields span { --hl: 0; padding: 7px 12px; border-radius: 9px; background: #17140f; border: 1.5px solid color-mix(in srgb, var(--gold) calc(var(--hl) * 100%), var(--line)); font: 500 20px/1 var(--mono); color: var(--settled); }
+  .fields .tag { border-color: rgba(247, 147, 26, 0.6); color: var(--gold); }
+
+  /* Search: the ranked list and the two liquidity figures */
+  .chat.wide { width: 1000px; }
   .chat .said { font-size: 40px; }
-  .rank .row dt b { color: var(--ink); font-weight: 600; }
-  .rank .row.fake { margin: 4px -18px 0; padding: 10px 18px; border-radius: 14px; background: rgba(229, 83, 75, 0.14); border: 1.5px solid rgba(229, 83, 75, 0.55); }
-  .rank .row.real { margin: 0 -18px; padding: 10px 18px; border-radius: 14px; background: rgba(47, 163, 107, 0.12); border: 1.5px solid rgba(47, 163, 107, 0.45); }
-  .why { display: grid; gap: 10px; margin-top: 26px; padding: 22px 26px; border-radius: 18px; background: #17140f; border: 1.5px solid var(--line); font: 500 26px/1.35 var(--mono); color: var(--body); }
-  .why b { color: var(--ink); }
-  .why b.c-danger { color: var(--danger); }
-  .src { font: 500 21px/1 var(--mono); letter-spacing: 0.08em; color: var(--pulse); }
-  .pills { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 8px; }
-  .top-cap { position: absolute; top: 120px; left: 0; right: 0; display: grid; justify-items: center; gap: 20px; text-align: center; }
-  .disc-pos { position: absolute; left: 50%; top: 520px; width: 0; height: 0; }
+  .rank-rows { display: grid; gap: 8px; margin-top: 18px; }
+  .rr { --hl: 0; display: grid; grid-template-columns: 1fr auto 170px; align-items: center; gap: 24px; margin: 0 -18px; padding: 10px 18px; border-radius: 14px; font: 400 28px/1.2 var(--mono); }
+  .rr .nm { color: var(--muted); }
+  .rr .nm b { color: var(--ink); font-weight: 600; }
+  .rr .liq { color: var(--ink); text-align: right; }
+  .rr.real { background: rgba(79, 192, 141, calc(var(--hl) * 0.14)); box-shadow: inset 0 0 0 1.5px rgba(79, 192, 141, calc(var(--hl) * 0.6)); }
+  .rr.fake { background: rgba(229, 83, 75, calc(var(--hl) * 0.16)); box-shadow: inset 0 0 0 1.5px rgba(229, 83, 75, calc(var(--hl) * 0.65)); }
+  .bd { --hl: 0; justify-self: end; padding: 7px 13px; border-radius: 9px; font: 500 21px/1 var(--mono); white-space: nowrap; }
+  .bd.ok { color: var(--settled); background: rgba(79, 192, 141, calc(0.1 + var(--hl) * 0.2)); box-shadow: inset 0 0 0 1.5px rgba(79, 192, 141, calc(var(--hl) * 0.7)); }
+  .bd.no { color: var(--muted); background: rgba(245, 242, 236, 0.06); }
+  .bd.bad { color: #ffe1dc; background: rgba(229, 83, 75, 0.6); }
+  .bdstack { display: grid; justify-items: end; }
+  .bdstack > * { grid-area: 1 / 1; }
+  .vs { display: grid; grid-template-columns: 1fr 64px 1fr; align-items: center; }
+  .vt { --hl: 0; position: relative; display: grid; gap: 8px; padding: 20px 26px 22px; border-radius: 20px; background: #17140f; border: 1.5px solid color-mix(in srgb, var(--gold) calc(var(--hl) * 100%), var(--line)); box-shadow: 0 0 50px -14px rgba(247, 147, 26, calc(var(--hl) * 0.45)); }
+  .vt .k { font: 500 21px/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--pulse); }
+  .vt .v { font: 850 62px/1 var(--sans); font-style: italic; font-stretch: 115%; letter-spacing: -0.04em; color: var(--ink); }
+  .vt.bad .v { color: var(--danger); }
+  .vt .s { font: 400 22px/1.2 var(--sans); color: var(--muted); }
+  .strike { position: absolute; left: 22px; top: 80px; width: 236px; height: 5px; border-radius: 3px; background: var(--danger); }
+  .vs .arrow { text-align: center; font: 500 40px/1 var(--mono); color: var(--muted); }
+
+  /* Check: the dashboard */
+  .dash { width: 960px; padding: 36px 46px 40px; }
+  .dsec { --hl: 0; margin: 0 -22px; padding: 18px 22px 22px; border-radius: 22px; background: rgba(247, 147, 26, calc(var(--hl) * 0.06)); box-shadow: inset 0 0 0 1.5px rgba(247, 147, 26, calc(var(--hl) * 0.45)); }
+  .dsec + .dsec { margin-top: 14px; }
+  .auth { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
+  .auth > div { display: flex; justify-content: space-between; align-items: center; padding: 18px 22px; border-radius: 16px; background: #17140f; border: 1.5px solid var(--line); font: 400 26px/1 var(--mono); color: var(--muted); }
+  .auth b { color: var(--settled); font-weight: 600; }
+  .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 16px; }
+  .metric { --hl: 0; position: relative; display: flex; flex-direction: column; gap: 8px; min-height: 236px; padding: 20px 22px 22px; border-radius: 18px; background: #17140f; border: 1.5px solid color-mix(in srgb, var(--gold) calc(var(--hl) * 100%), var(--line)); box-shadow: 0 0 44px -14px rgba(247, 147, 26, calc(var(--hl) * 0.45)); }
+  .metric .lbl { padding-right: 70px; font: 500 21px/1.2 var(--mono); color: var(--muted); }
+  .metric .num { margin-top: auto; font: 850 56px/1 var(--sans); font-style: italic; font-stretch: 112%; letter-spacing: -0.04em; color: var(--ink); }
+  .metric .sub { font: 400 20px/1.25 var(--sans); color: var(--body); }
+  .metric .via { font: 500 17px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--pulse); }
+  .ring { position: absolute; right: 16px; top: 16px; width: 64px; height: 64px; }
+  .ring .trk { fill: none; stroke: #2e2921; stroke-width: 16; }
+  .ring .arc { fill: none; stroke: var(--gold); stroke-width: 16; stroke-linecap: round; }
+  .verdict-pill { display: inline-flex; align-items: center; gap: 12px; margin: 22px 0 0; padding: 14px 24px; border-radius: 999px; background: rgba(79, 192, 141, 0.14); border: 1.5px solid rgba(79, 192, 141, 0.55); color: var(--settled); font: 600 26px/1 var(--mono); letter-spacing: 0.02em; }
+
+  /* Swap: the quote, the 2% gauge, the checks before signing */
+  #s-swap .chat { height: 850px; padding: 34px 44px 36px; }
+  #s-swap .chat > * + * { margin-top: 14px; }
+  #s-swap .said { font-size: 34px; }
+  .qrows { display: grid; gap: 6px; margin: 10px 0 0; }
+  .qrow { display: flex; justify-content: space-between; align-items: baseline; font: 400 27px/1.3 var(--mono); }
+  .qrow dt { color: var(--muted); }
+  .qrow dd { margin: 0; color: var(--ink); }
+  .qrow.em dd { font: 700 34px/1.2 var(--mono); }
+  .gauge { --hl: 0; position: relative; height: 110px; }
+  .g-bar { position: absolute; left: 0; right: 0; top: 44px; height: 16px; border-radius: 8px; background: #2a251e; overflow: hidden; }
+  .g-red { position: absolute; left: 0; top: 0; bottom: 0; width: 28.57%; background: rgba(229, 83, 75, calc(0.42 + var(--hl) * 0.5)); }
+  .g-green { position: absolute; left: 28.57%; top: 0; bottom: 0; width: 57.14%; background: rgba(79, 192, 141, 0.5); }
+  .g-tick { position: absolute; top: 32px; width: 2px; height: 40px; background: var(--ink); }
+  .g-lab { position: absolute; top: 82px; transform: translateX(-50%); font: 500 19px/1 var(--mono); color: var(--muted); white-space: nowrap; }
+  .g-ref { position: absolute; top: 82px; transform: translateX(-50%); font: 600 19px/1 var(--mono); color: var(--danger); opacity: calc(0.55 + var(--hl) * 0.45); white-space: nowrap; }
+  .g-pin { position: absolute; top: 0; width: 0; height: 0; }
+  .g-mark { position: absolute; left: -13px; top: 39px; width: 26px; height: 26px; border-radius: 50%; background: var(--gold); box-shadow: 0 0 0 5px rgba(247, 147, 26, 0.25), 0 0 24px rgba(247, 147, 26, 0.8); }
+  .g-mlab { position: absolute; right: -40px; top: 0; font: 600 20px/1 var(--mono); color: var(--gold); white-space: nowrap; }
+  .ck { display: grid; gap: 8px; }
+  .ck > div { --hl: 0; display: flex; align-items: center; gap: 14px; margin: 0 -12px; padding: 4px 12px; border-radius: 12px; font: 400 26px/1.25 var(--sans); color: var(--body); background: rgba(46, 155, 255, calc(var(--hl) * 0.1)); }
+  .ck > div.sub { padding-left: 58px; }
+  .tk { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: rgba(79, 192, 141, 0.18); color: var(--settled); font: 700 19px/1 var(--mono); }
+  .approve { padding: 22px 32px; }
+
+  /* Settle */
+  .disc-pos { position: absolute; left: 50%; top: 500px; width: 0; height: 0; }
   .disc { position: absolute; left: -125px; top: 0; width: 250px; height: 250px; border-radius: 50%; display: grid; place-items: center; align-content: center; gap: 8px; background: radial-gradient(circle at 35% 30%, #3b342a, #1f1b15 72%); border: 2px solid #5a5040; box-shadow: 0 30px 70px -20px rgba(0, 0, 0, 0.85); }
   .disc .g { font: 850 92px/0.9 var(--sans); font-style: italic; font-stretch: 110%; color: var(--gold); }
   .disc .s { font: 700 30px/1 var(--mono); color: var(--ink); }
   .disc .amt { position: absolute; top: 100%; left: 50%; margin-top: 26px; transform: translateX(-50%); white-space: nowrap; font: 500 30px/1 var(--mono); }
-  .txline { position: absolute; left: 0; right: 0; top: 925px; display: flex; justify-content: center; }
-  .tx { display: inline-flex; align-items: center; gap: 14px; padding: 18px 30px; border-radius: 999px; background: var(--surface); border: 1.5px solid var(--line); font: 500 28px/1 var(--mono); color: var(--settled); }
-  .browsers { position: absolute; left: 0; right: 0; top: 330px; display: flex; justify-content: center; gap: 48px; }
-  .browser { width: 800px; overflow: hidden; padding: 0; }
-  .browser.narrow { width: 494px; }
+  .txline { position: absolute; left: 0; right: 0; top: 880px; display: flex; justify-content: center; gap: 20px; }
+  .tx, .tx2 { display: inline-flex; align-items: center; gap: 14px; padding: 18px 30px; border-radius: 999px; background: var(--surface); border: 1.5px solid var(--line); font: 500 27px/1 var(--mono); }
+  .tx { color: var(--settled); }
+  .tx2 { color: var(--body); }
+
+  /* Try it */
+  .browsers { position: absolute; left: 0; right: 0; top: 300px; display: flex; justify-content: center; align-items: flex-start; gap: 64px; perspective: 2200px; }
+  .tilt.l { transform: rotateY(9deg); transform-origin: 100% 50%; }
+  .tilt.r { transform: rotateY(-9deg); transform-origin: 0 50%; }
+  .browser { --hl: 0; width: 820px; overflow: hidden; padding: 0; border-color: color-mix(in srgb, var(--gold) calc(var(--hl) * 100%), var(--line)); box-shadow: 0 60px 120px -40px rgba(0, 0, 0, 0.9), 0 0 70px -10px rgba(247, 147, 26, calc(var(--hl) * 0.45)); }
+  .browser.narrow { width: 500px; }
   .browser .bar { display: flex; align-items: center; gap: 12px; padding: 16px 22px; border-bottom: 1.5px solid var(--line); font: 500 22px/1 var(--mono); color: var(--muted); }
   .browser .bar i { width: 12px; height: 12px; border-radius: 50%; background: #3a342c; }
   .browser .bar span { margin-left: 10px; color: var(--ink); }
   .browser img { display: block; width: 100%; }
-  /* The CoinGecko endpoints Bitdrum calls (src/solana/coingecko.ts), one row each. */
-  #s-gecko .chat { padding: 40px 48px 42px; }
-  #s-gecko .chat > * + * { margin-top: 18px; }
-  .base { font: 500 23px/1.3 var(--mono); color: var(--muted); }
-  .api { display: grid; gap: 6px; padding-top: 16px; border-top: 1.5px solid var(--line); }
-  .api b { font: 700 34px/1.15 var(--sans); letter-spacing: -0.01em; color: var(--ink); }
-  .api code { font: 500 22px/1.3 var(--mono); color: var(--pulse); }
-  .api span { font: 400 27px/1.35 var(--sans); color: var(--body); }
-  /* Compact check rows and icons, so the swap card (quote, checks, approval) fits the frame. */
-  .check-row { margin-top: 18px; font-size: 26px; gap: 16px; }
-  .check-row .icon { flex: none; width: 46px; height: 46px; }
-  .check-row .icon svg { width: 46px; height: 46px; }
-  #s-swap .chat { padding: 36px 46px 38px; }
-  #s-swap .chat > * + * { margin-top: 16px; }
-  #s-swap .rows { gap: 8px; margin-top: 12px; }
-  #s-swap .said { font-size: 36px; }
+  .conn { position: absolute; left: 50%; top: 905px; translate: -50% 0; display: inline-flex; align-items: center; gap: 22px; padding: 12px 12px 12px 30px; border-radius: 999px; background: var(--surface); border: 1.5px solid var(--line); white-space: nowrap; }
+  .conn span { font: 500 26px/1 var(--sans); color: var(--body); }
+  .conn b { padding: 16px 26px; border-radius: 999px; background: var(--gold); color: var(--on-gold); font: 700 28px/1 var(--mono); }
 </style>
 </head>
 <body>
-<div id="stage" data-duration="117" data-poster="72.6">
+<div id="stage" data-duration="128.3" data-poster="38">
 
-  <!-- 0 · Title (voice: p1a at 0.5 s) -->
-  <section class="scene" id="s-title" data-t="0-6.2">
-    <div class="float" style="left:170px;top:170px"><div data-c="chip" data-sym="SOL" data-glyph="◎" data-in="0.30" data-a="pop"></div></div>
-    <div class="float" style="left:1450px;top:150px"><div data-c="chip" data-sym="USDT" data-glyph="$" data-in="0.42" data-a="pop"></div></div>
-    <div class="float" style="left:120px;top:540px"><div data-c="chip" data-sym="BONK" data-glyph="B" data-in="0.54" data-a="pop"></div></div>
-    <div class="float" style="left:1560px;top:480px"><div data-c="chip" data-sym="USDC" data-glyph="$" data-in="0.66" data-a="pop"></div></div>
-    <div class="float" style="left:260px;top:860px"><div data-c="chip" data-sym="RAY" data-glyph="R" data-in="0.78" data-a="pop"></div></div>
-    <div class="float" style="left:1380px;top:840px"><div data-c="chip" data-sym="JUP" data-glyph="J" data-in="0.90" data-a="pop"></div></div>
+  <div class="hud" id="hud">
+    <div class="hud-brand"><img src="/assets/bitdrum-mark.png" alt=""><b>bitdrum</b><span>on Solana</span></div>
+    <div class="hud-steps"><span><i>01</i>Search</span><span><i>02</i>Check</span><span><i>03</i>Swap</span><span><i>04</i>Settle</span></div>
+  </div>
+
+  <!-- Title (voice: p1a at 0.8 s) -->
+  <section class="scene" id="s-title" data-t="0-6.75" data-x="0.35" data-zoom="0.03">
+    <div class="float far" style="left:240px;top:210px"><div data-c="chip" data-sym="SOL" data-glyph="◎" data-in="0.30" data-a="pop"></div></div>
+    <div class="float" style="left:1420px;top:170px"><div data-c="chip" data-sym="USDT" data-glyph="$" data-in="0.42" data-a="pop"></div></div>
+    <div class="float" style="left:150px;top:560px"><div data-c="chip" data-sym="BONK" data-glyph="B" data-in="0.54" data-a="pop"></div></div>
+    <div class="float far" style="left:1580px;top:530px"><div data-c="chip" data-sym="USDC" data-glyph="$" data-in="0.66" data-a="pop"></div></div>
+    <div class="float far" style="left:310px;top:870px"><div data-c="chip" data-sym="RAY" data-glyph="R" data-in="0.78" data-a="pop"></div></div>
+    <div class="float" style="left:1390px;top:850px"><div data-c="chip" data-sym="JUP" data-glyph="J" data-in="0.90" data-a="pop"></div></div>
     <div class="center">
-      <p class="eyebrow" data-in="0.2" data-a="up">Long Tail · CoinGecko × Superteam · AI Agents</p>
-      <h1 class="display h-lg" data-in="0.35" data-a="words">Bitdrum,<br>now on Solana.</h1>
-      <p class="lede" data-in="1.2" data-a="up">Token checks and swaps for AI agents, grounded in CoinGecko's data.</p>
+      <div data-c="lockup" class="md" data-in="0.15" data-a="scale"></div>
+      <p class="eyebrow" data-in="0.45" data-a="up">Long Tail · CoinGecko × Superteam · AI Agents</p>
+      <h1 class="display h-lg" data-in="0.7" data-a="words">Now on <em>Solana</em>.</h1>
+      <p class="lede" data-in="1.5" data-a="up">Token checks and swaps for AI agents, grounded in CoinGecko's data.</p>
     </div>
   </section>
 
-  <!-- How it works (voice: p1b at 6.4 s) -->
-  <section class="scene" id="s-how" data-t="6.0-16.4" data-zoom="0.015">
-    <div class="split">
-      <div class="caption" data-in="0.15" data-a="up">
-        <p class="eyebrow">How it works</p>
-        <h2 class="display h-md">Checked, then approved.</h2>
-        <p class="lede">Claude asks. Bitdrum checks the data. You approve.</p>
+  <!-- How it works (voice: p1b at 0.5 s in) -->
+  <section class="scene" id="s-how" data-t="6.4-16.75" data-x="0.35" data-zoom="0.012">
+    <div class="top-cap" style="top:150px">
+      <p class="eyebrow" data-in="0.4" data-a="up">How it works</p>
+      <h2 class="display h-md" data-in="0.5" data-a="words">Checked, then approved.</h2>
+    </div>
+    <svg class="pulse-svg" viewBox="0 0 1920 1080">
+      <path class="pulse-path" d="M620 605H716" data-in="1.0" data-a="draw" data-d="0.5" data-head="7"/>
+      <path class="pulse-path" d="M1204 605H1300" data-in="6.3" data-a="draw" data-d="0.5" data-head="7"/>
+    </svg>
+    <div class="pipe">
+      <div class="card node" data-in="0.5" data-a="up" data-hl="0.5-1.4">
+        <span data-c="icon" data-name="chat"></span>
+        <h3>Claude asks</h3>
+        <p class="q">“Swap 2 USDT for BONK.”</p>
       </div>
-      <div class="stack">
-        <div class="card chat" data-in="0.3" data-a="up">
-          <p class="rule" style="padding-top:0;border:0">bitdrum · on solana</p>
-          <div class="check-row" data-in="0.9" data-a="up"><span data-c="icon" data-name="eye"></span>Checks a token with CoinGecko's data and the chain</div>
-          <div class="check-row" data-in="3.0" data-a="up"><span data-c="icon" data-name="gauge"></span>Swaps only within 2% of CoinGecko's price</div>
-          <div class="check-row" data-in="6.6" data-a="up"><span data-c="icon" data-name="key"></span>Moves nothing until you approve with your passkey</div>
+      <div class="card node" data-in="1.1" data-a="up" data-hl="1.2-6.2">
+        <span data-c="icon" data-name="eye"></span>
+        <h3>Bitdrum checks</h3>
+        <div class="li" data-in="1.3" data-a="up" data-hl="1.3-2.9"><b>→</b>The token, with CoinGecko's data and the chain</div>
+        <div class="li" data-in="3.1" data-a="up" data-hl="3.1-6.2"><b>→</b>The price, within 2% of CoinGecko's</div>
+      </div>
+      <div class="card node" data-in="6.5" data-a="up" data-hl="6.6-10.5">
+        <span data-c="icon" data-name="key"></span>
+        <h3>You approve</h3>
+        <p>With your passkey. Nothing moves before that.</p>
+        <p class="okpill" data-in="8.9" data-a="pop">✓ Approved</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Under the hood: the CoinGecko endpoints (voice: pg at 0.5 s in; its sentences start 1.6, 5.5, 8.1, 13.8 and 19.0 s in) -->
+  <section class="scene" id="s-gecko" data-t="16.4-39.45" data-x="0.35" data-zoom="0.01">
+    <div class="gk-cap">
+      <p class="eyebrow" data-in="0.4" data-a="up">Under the hood</p>
+      <h2 class="display h-md" data-in="0.5" data-a="words">CoinGecko at every step.</h2>
+      <p class="lede" data-in="1.0" data-a="up">Four endpoints of its on-chain API, each with one job.</p>
+    </div>
+    <div class="card gk-client" data-in="1.4" data-a="up">
+      <div data-c="lockup" class="sm"></div>
+      <p>calls CoinGecko at each step</p>
+    </div>
+    <svg class="pulse-svg" viewBox="0 0 1920 1080">
+      <path class="pulse-path req" d="M560 765C690 765 694 334 824 334" data-in="5.2" data-a="draw" data-d="0.6" data-head="7"/>
+      <path class="pulse-path req" d="M560 765C690 765 694 504 824 504" data-in="7.9" data-a="draw" data-d="0.6" data-head="7"/>
+      <path class="pulse-path req" d="M560 765C690 765 694 674 824 674" data-in="13.5" data-a="draw" data-d="0.6" data-head="7"/>
+      <path class="pulse-path req" d="M560 765C690 765 694 844 824 844" data-in="18.7" data-a="draw" data-d="0.6" data-head="7"/>
+    </svg>
+    <div class="card gk-api" data-in="1.6" data-a="up">
+      <div class="gk-head"><b>CoinGecko · On-chain API</b><span>pro-api.coingecko.com/api/v3/onchain</span></div>
+      <div class="ep" style="top:104px" data-in="2.4" data-a="up" data-dim="2.4-5.4" data-hl="5.5-8.0"><div class="in">
+        <div class="top"><b>Search Pools</b><span>Finds tokens by name</span></div>
+        <code><em>GET</em>/search/pools</code>
+        <div class="fields"><span data-in="6.0" data-a="up">name</span><span data-in="6.1" data-a="up">coingecko_coin_id</span><span data-in="6.2" data-a="up">reserve_in_usd</span></div>
+      </div></div>
+      <div class="ep" style="top:274px" data-in="2.6" data-a="up" data-dim="2.4-8.0" data-hl="8.1-13.6"><div class="in">
+        <div class="top"><b>Token Data</b><span>Own liquidity, price, listed or not</span></div>
+        <code><em>GET</em>/networks/solana/tokens/{mint}</code>
+        <div class="fields"><span data-in="8.8" data-a="up">total_reserve_in_usd</span><span data-in="8.9" data-a="up">price_usd</span><span data-in="11.8" data-a="up" data-hl="11.8-13.4">coingecko_coin_id</span></div>
+      </div></div>
+      <div class="ep" style="top:444px" data-in="2.8" data-a="up" data-dim="2.4-13.6" data-hl="13.7-18.8"><div class="in">
+        <div class="top"><b>Token Info</b><span>Holders, score, honeypot flag</span></div>
+        <code><em>GET</em>/networks/solana/tokens/{mint}/info</code>
+        <div class="fields"><span data-in="14.0" data-a="up" data-hl="13.9-15.6">holders</span><span data-in="15.9" data-a="up" data-hl="15.9-17.2">gt_score</span><span data-in="17.4" data-a="up" data-hl="17.4-18.7">is_honeypot</span></div>
+      </div></div>
+      <div class="ep" style="top:614px" data-in="3.0" data-a="up" data-dim="2.4-18.8" data-hl="18.9-23.2"><div class="in">
+        <div class="top"><b>Token Price</b><span>The market rate swaps are held to</span></div>
+        <code><em>GET</em>/simple/networks/solana/token_price/{mints}</code>
+        <div class="fields"><span data-in="19.6" data-a="up">token_prices</span><span class="tag" data-in="20.6" data-a="up">swaps refused beyond 2%</span></div>
+      </div></div>
+    </div>
+    <p class="footnote" data-in="0.6" data-a="fade">From Bitdrum's code · src/solana/coingecko.ts</p>
+  </section>
+
+  <!-- 01 · Is BONK safe to buy? (voice: p3 at 0.5 s in) -->
+  <section class="scene" id="s-search" data-t="39.1-59.35" data-x="0.35">
+    <div class="cam" data-cam="0:1:0:0, 6.4:1:0:0, 7.6:1.05:-40:-10, 13.4:1.05:-40:-10, 14.6:1:0:0">
+      <div class="split low">
+        <div class="caption" data-in="0.4" data-a="up">
+          <p class="eyebrow">01 · Search</p>
+          <h2 class="display h-md">Is BONK safe to buy?</h2>
+          <p class="lede">Searching by name is where people get scammed.</p>
         </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- How Bitdrum uses CoinGecko (voice: pg at 16.6 s; its sentences start 4.1, 6.5, 11.5 and 15.9 s in) -->
-  <section class="scene" id="s-gecko" data-t="16.2-36.5" data-zoom="0.012">
-    <div class="split">
-      <div class="caption" data-in="0.15" data-a="up">
-        <p class="eyebrow">Under the hood</p>
-        <h2 class="display h-md">CoinGecko at every step.</h2>
-        <p class="lede">Four endpoints of its on-chain API, each with one job.</p>
-      </div>
-      <div class="stack">
-        <div class="card chat" data-in="0.3" data-a="up">
-          <p class="rule" style="padding-top:0;border:0">coingecko · on-chain api</p>
-          <p class="base" data-in="1.0" data-a="fade">pro-api.coingecko.com/api/v3/onchain</p>
-          <div class="api" data-in="4.4" data-a="up"><b>Search Pools</b><code>/search/pools</code><span>Finds tokens by name</span></div>
-          <div class="api" data-in="6.75" data-a="up"><b>Token Data</b><code>/networks/solana/tokens/{mint}</code><span>Own liquidity, price, and whether CoinGecko lists it</span></div>
-          <div class="api" data-in="11.7" data-a="up"><b>Token Info</b><code>/networks/solana/tokens/{mint}/info</code><span>Holders, GeckoTerminal score, honeypot flag</span></div>
-          <div class="api" data-in="16.2" data-a="up"><b>Token Price</b><code>/simple/networks/solana/token_price/{mints}</code><span>The market rate each swap is held to, within 2%</span></div>
-        </div>
-      </div>
-    </div>
-    <p class="footnote" data-in="0.3" data-a="fade">From Bitdrum's code · src/solana/coingecko.ts</p>
-  </section>
-
-  <!-- 01 · Is BONK safe to buy? (voice: p3 at 36.7 s) -->
-  <section class="scene" id="s-search" data-t="36.3-54.6" data-zoom="0.012">
-    <div class="split">
-      <div class="caption" data-in="0.15" data-a="up">
-        <p class="eyebrow">01 · Check</p>
-        <h2 class="display h-md">Is BONK safe to buy?</h2>
-        <p class="lede">Searching by name is where people get scammed.</p>
-      </div>
-      <div class="stack">
-        <div class="card chat wide rank" data-in="0.3" data-a="up">
-          <p class="turn">you</p>
-          <p class="said" data-in="0.6" data-a="type" data-d="1.1">Is BONK safe to buy?</p>
-          <div data-in="2.2" data-a="reveal">
-            <p class="rule">bitdrum · tokens named bonk, ranked</p>
-            <dl class="rows">
-              <div class="row real" data-in="2.5" data-a="up"><dt><b>Bonk</b> DezX…B263</dt><dd class="c-settled">$1.31M · listed ✓</dd></div>
-              <div class="row" data-in="2.7" data-a="up"><dt><b>SAVIOUR</b> 5Htu…</dt><dd>$80.5K · listed</dd></div>
-              <div class="row" data-in="2.9" data-a="up"><dt><b>LetsBONK</b> CDBd…</dt><dd>$67.9K · listed</dd></div>
-              <div class="row" data-in="3.1" data-a="up"><dt><b>BONKAI</b> hqYt…</dt><dd>$25.4K · listed</dd></div>
-              <div class="row fake" data-in="3.3" data-a="up"><dt><b>Bonk</b> BonkUg9t…</dt><dd class="c-danger">$17 · likely a lookalike</dd></div>
-            </dl>
+        <div class="stack">
+          <div class="card chat wide" data-in="0.5" data-a="up">
+            <p class="turn">you</p>
+            <p class="said" data-in="0.75" data-a="type" data-d="1.1">Is BONK safe to buy?</p>
+            <div data-in="2.0" data-a="reveal">
+              <p class="rule">bitdrum · tokens named bonk, ranked</p>
+              <div class="rank-rows">
+                <div class="rr real" data-in="2.3" data-a="up" data-hl="14.0-20.4"><span class="nm"><b>Bonk</b> DezX…B263</span><span class="liq">$1.31M</span><span class="bd ok" data-hl="14.0-18.2">listed ✓</span></div>
+                <div class="rr" data-in="2.5" data-a="up"><span class="nm"><b>SAVIOUR</b> 5Htu…</span><span class="liq">$80.5K</span><span class="bd ok" data-hl="14.2-18.2">listed</span></div>
+                <div class="rr" data-in="2.7" data-a="up"><span class="nm"><b>LetsBONK</b> CDBd…</span><span class="liq">$67.9K</span><span class="bd ok" data-hl="14.4-18.2">listed</span></div>
+                <div class="rr" data-in="2.9" data-a="up"><span class="nm"><b>BONKAI</b> hqYt…</span><span class="liq">$25.4K</span><span class="bd ok" data-hl="14.6-18.2">listed</span></div>
+                <div class="rr fake" data-in="3.1" data-a="up" data-hl="3.6-13.6,18.3-20.4"><span class="nm"><b>Bonk</b> BonkUg9t…</span><span class="liq c-danger">$17</span><span class="bdstack"><span class="bd no" data-in="3.1" data-a="fade" data-out="18.1">not listed</span><span class="bd bad" data-in="18.4" data-a="pop">lookalike</span></span></div>
+              </div>
+            </div>
+            <div class="vs">
+              <div class="vt" data-in="6.7" data-a="up" data-hl="6.8-9.9"><span class="k">Search Pools</span><b class="v"><span data-in="6.85" data-a="count" data-from="0" data-to="1.74" data-dec="2" data-pre="$" data-post="M" data-d="1.0"></span></b><span class="s">liquidity it credits the fake</span><i class="strike" data-in="12.4" data-a="grow" data-d="0.4"></i></div>
+              <span class="arrow" data-in="9.9" data-a="fade">→</span>
+              <div class="vt bad" data-in="9.9" data-a="up" data-hl="9.9-13.6"><span class="k">Token Data</span><b class="v"><span data-in="10.0" data-a="count" data-from="0" data-to="17" data-dec="0" data-pre="$" data-d="0.8"></span></b><span class="s">its own liquidity</span></div>
+            </div>
+            <p class="verified" data-in="18.4" data-a="up">✓ Ranked by own liquidity · CoinGecko-listed first</p>
           </div>
-          <div class="why" data-in="5.2" data-a="up"><span>Search Pools · liquidity <b>$1.74M</b></span><span data-in="8.6" data-a="fade">Token Data · liquidity <b class="c-danger">$17</b></span></div>
-          <p class="verified" data-in="11.4" data-a="reveal">✓ Ranked by each token's own liquidity · listed first</p>
         </div>
       </div>
     </div>
-    <p class="footnote" data-in="0.3" data-a="fade">Real figures · CoinGecko API · 6 December 2026</p>
+    <p class="footnote" data-in="0.6" data-a="fade">Real figures · CoinGecko API · 6 December 2026</p>
   </section>
 
-  <!-- The real BONK (voice: p4 at 54.8 s) -->
-  <section class="scene" id="s-check" data-t="54.4-65.4" data-zoom="0.015">
-    <div class="split">
-      <div class="caption" data-in="0.15" data-a="up">
-        <p class="eyebrow">Every figure has a source</p>
+  <!-- 02 · The real BONK (voice: p4 at 0.5 s in) -->
+  <section class="scene" id="s-check" data-t="59.0-70.95" data-x="0.35" data-zoom="0.012">
+    <div class="split low">
+      <div class="caption" data-in="0.4" data-a="up">
+        <p class="eyebrow">02 · Check</p>
         <h2 class="display h-md">The real BONK.</h2>
         <p class="lede">Nobody can create more of it, or freeze anyone's.</p>
       </div>
       <div class="stack">
-        <div class="card chat" data-in="0.3" data-a="up">
-          <p class="src" style="margin:0">FROM SOLANA ITSELF</p>
-          <dl class="rows">
-            <div class="row" data-in="1.6" data-a="up"><dt>mint authority</dt><dd>none</dd></div>
-            <div class="row" data-in="2.0" data-a="up"><dt>freeze authority</dt><dd>none</dd></div>
-          </dl>
-          <p class="src" data-in="4.0" data-a="fade" style="padding-top:12px">FROM COINGECKO · TOKEN DATA</p>
-          <dl class="rows">
-            <div class="row" data-in="4.3" data-a="up"><dt>liquidity</dt><dd>≈ $1.31M</dd></div>
-          </dl>
-          <p class="src" data-in="4.7" data-a="fade" style="padding-top:12px">FROM COINGECKO · TOKEN INFO</p>
-          <dl class="rows">
-            <div class="row" data-in="5.0" data-a="up"><dt>holders</dt><dd>≈ 1.02M · top 10 hold 40.8%</dd></div>
-            <div class="row" data-in="5.3" data-a="up"><dt>GeckoTerminal score</dt><dd>76</dd></div>
-          </dl>
-          <p class="verified" data-in="7.0" data-a="reveal">✓ Verdict: ok to buy</p>
+        <div class="card dash" data-in="0.5" data-a="up">
+          <div class="dsec" data-hl="3.5-6.4">
+            <p class="src">FROM SOLANA ITSELF</p>
+            <div class="auth">
+              <div data-in="3.6" data-a="up">mint authority <b>none ✓</b></div>
+              <div data-in="4.6" data-a="up">freeze authority <b>none ✓</b></div>
+            </div>
+          </div>
+          <div class="dsec" data-hl="6.7-11.4">
+            <p class="src" data-in="6.6" data-a="fade">FROM COINGECKO</p>
+            <div class="metrics">
+              <div class="metric" data-in="6.8" data-a="up" data-hl="6.8-7.6">
+                <span class="lbl">Liquidity</span>
+                <b class="num" data-in="6.8" data-a="count" data-to="1.31" data-dec="2" data-pre="$" data-post="M" data-d="0.9"></b>
+                <span class="sub">across its pools</span>
+                <span class="via">Token Data</span>
+              </div>
+              <div class="metric" data-in="7.6" data-a="up" data-hl="7.6-8.6">
+                <svg class="ring" viewBox="0 0 180 180"><circle class="trk" cx="90" cy="90" r="70"/><path class="arc" d="M90 20A70 70 0 0 1 128.25 148.63" data-in="8.0" data-a="draw" data-d="0.9"/></svg>
+                <span class="lbl">Holders</span>
+                <b class="num" data-in="7.6" data-a="count" data-to="1.02" data-dec="2" data-post="M" data-d="0.9"></b>
+                <span class="sub">top 10 hold 40.8%</span>
+                <span class="via">Token Info</span>
+              </div>
+              <div class="metric" data-in="8.6" data-a="up" data-hl="8.6-11.4">
+                <svg class="ring" viewBox="0 0 180 180"><circle class="trk" cx="90" cy="90" r="70"/><path class="arc" d="M90 20A70 70 0 1 1 20.14 85.6" data-in="8.9" data-a="draw" data-d="1.0"/></svg>
+                <span class="lbl">Score</span>
+                <b class="num" data-in="8.9" data-a="count" data-to="76" data-dec="0" data-d="1.0"></b>
+                <span class="sub">GeckoTerminal, of 100</span>
+                <span class="via">Token Info</span>
+              </div>
+            </div>
+          </div>
+          <p class="verified verdict-pill" data-in="10.3" data-a="up">✓ Verdict: OK to buy</p>
         </div>
       </div>
     </div>
-    <p class="footnote" data-in="0.3" data-a="fade">Real figures · 6 December 2026</p>
+    <p class="footnote" data-in="0.6" data-a="fade">Real figures · 6 December 2026</p>
   </section>
 
-  <!-- 02 · Swap (voice: p5 at 65.6 s) -->
-  <section class="scene" id="s-swap" data-t="65.2-90.5" data-zoom="0.01">
-    <div class="split">
-      <div class="caption" data-in="0.15" data-a="up">
-        <p class="eyebrow">02 · Swap</p>
-        <h2 class="display h-md">Held to CoinGecko's price.</h2>
-        <p class="lede">More than 2% worse and Bitdrum refuses. It reads Jupiter's transaction and simulates it on Solana before anything is signed.</p>
-      </div>
-      <div class="stack">
-        <div class="card chat" data-in="0.3" data-a="up">
-          <p class="turn">you</p>
-          <p class="said" data-in="0.6" data-a="type" data-d="1.2">Swap 2 USDT for BONK.</p>
-          <p class="thinking" data-in="2.1" data-a="reveal" data-out="3.5"><span class="dots"><i></i><i></i><i></i></span>Asking Jupiter for a route…</p>
-          <div data-in="3.7" data-a="reveal">
-            <p class="rule">bitdrum · solana swap</p>
-            <dl class="rows">
-              <div class="row"><dt>you sell</dt><dd>2 USDT</dd></div>
-              <div class="row big"><dt>you get about</dt><dd>1,097,112 BONK</dd></div>
-              <div class="row"><dt>CoinGecko's market</dt><dd>1,098,309 BONK</dd></div>
-              <div class="row" data-in="5.6" data-a="up"><dt>price</dt><dd class="c-settled">0.10% under · limit 2%</dd></div>
-            </dl>
-          </div>
-          <div class="check-row" data-in="8.6" data-a="up"><span data-c="icon" data-name="list"></span>Jupiter's transaction read, instruction by instruction</div>
-          <div class="check-row" data-in="11.8" data-a="up"><span data-c="icon" data-name="shield"></span>Simulated on Solana: only the 2 USDT may leave</div>
-          <div class="approve" data-in="15.6" data-a="up" data-press="19.2">
-            <span class="lbl"><span data-in="15.6" data-d="0.01" data-a="fade" data-out="21.9">Approve with Face ID</span><span data-in="22.2" data-a="fade">Approved</span></span>
-            <span class="lbl"><span data-in="15.6" data-d="0.01" data-a="fade" data-out="21.9">→</span><span data-in="22.2" data-a="fade">✓</span></span>
-          </div>
+  <!-- 03 · Swap (voice: p5 at 0.5 s in) -->
+  <section class="scene" id="s-swap" data-t="70.6-99.05" data-x="0.35">
+    <div class="cam" data-cam="0:1:0:0, 3.2:1:0:0, 4.2:1.04:-40:0, 8.3:1.04:-40:0, 9.3:1:0:0, 16.0:1:0:0, 17.0:1.04:-40:-20, 23.4:1.04:-40:-20, 24.4:1:0:0">
+      <div class="split low">
+        <div class="caption" data-in="0.4" data-a="up">
+          <p class="eyebrow">03 · Swap</p>
+          <h2 class="display h-md">Held to CoinGecko's price.</h2>
+          <p class="lede">More than 2% worse and Bitdrum refuses. Nothing is signed until the transaction checks out.</p>
         </div>
-        <div data-c="passkey" data-in="19.45" data-hold="2.5" data-detail="2 USDT for about 1,097,112 BONK"></div>
+        <div class="stack">
+          <div class="card chat" data-in="0.5" data-a="up">
+            <p class="turn">you</p>
+            <p class="said" data-in="0.75" data-a="type" data-d="1.0">Swap 2 USDT for BONK.</p>
+            <p class="thinking" data-in="1.8" data-a="reveal" data-out="2.9"><span class="dots"><i></i><i></i><i></i></span>Asking Jupiter for a route…</p>
+            <div data-in="3.0" data-a="reveal">
+              <p class="rule">bitdrum · solana swap</p>
+              <dl class="qrows">
+                <div class="qrow"><dt>you sell</dt><dd>2 USDT</dd></div>
+                <div class="qrow em"><dt>you get about</dt><dd>1,097,112 BONK</dd></div>
+                <div class="qrow"><dt>CoinGecko's market</dt><dd>1,098,309 BONK</dd></div>
+              </dl>
+            </div>
+            <div class="gauge" data-in="3.3" data-a="up" data-hl="5.8-8.4">
+              <div class="g-bar"><i class="g-red"></i><i class="g-green"></i></div>
+              <i class="g-tick" style="left:85.71%"></i>
+              <span class="g-ref" style="left:14.3%">refused</span>
+              <span class="g-lab" style="left:28.57%">−2% limit</span>
+              <span class="g-lab" style="left:85.71%">CoinGecko market</span>
+              <div class="g-pin" style="left:82.86%" data-in="4.5" data-a="pop"><i class="g-mark"></i><span class="g-mlab">Jupiter · 0.10% under</span></div>
+            </div>
+            <div class="ck">
+              <div data-in="8.9" data-a="up" data-hl="8.9-13.6"><span class="tk" data-in="12.3" data-a="pop">✓</span>Jupiter's transaction read, instruction by instruction</div>
+              <div data-in="14.0" data-a="up" data-hl="14.0-15.7"><span class="tk" data-in="15.0" data-a="pop">✓</span>Simulated on Solana before signing</div>
+              <div class="sub" data-in="16.4" data-a="up" data-hl="16.4-19.1"><span class="tk" data-in="17.6" data-a="pop">✓</span>Only the approved 2 USDT leaves</div>
+              <div class="sub" data-in="19.4" data-a="up" data-hl="19.4-21.4"><span class="tk" data-in="20.4" data-a="pop">✓</span>At least the minimum BONK arrives</div>
+              <div class="sub" data-in="21.7" data-a="up" data-hl="21.7-23.6"><span class="tk" data-in="22.7" data-a="pop">✓</span>Nothing else in the wallet changes</div>
+            </div>
+            <div class="approve" data-in="23.8" data-a="up" data-press="25.6">
+              <span class="lbl"><span data-in="23.8" data-d="0.01" data-a="fade" data-out="27.7">Approve with Face ID</span><span data-in="27.8" data-a="fade">Approved</span></span>
+              <span class="lbl"><span data-in="23.8" data-d="0.01" data-a="fade" data-out="27.7">→</span><span data-in="27.8" data-a="fade">✓</span></span>
+            </div>
+          </div>
+          <div data-c="passkey" data-in="25.8" data-hold="2.3" data-detail="2 USDT for about 1,097,112 BONK"></div>
+        </div>
       </div>
     </div>
-    <p class="footnote" data-in="0.3" data-a="fade">Real figures · market rate from CoinGecko's Token Price · 6 December 2026</p>
+    <p class="footnote" data-in="0.6" data-a="fade">Real figures · market rate from CoinGecko's Token Price · 6 December 2026</p>
   </section>
 
-  <!-- 03 · Settled, read back from Solana (voice: p6 at 90.7 s) -->
-  <section class="scene" id="s-settle" data-t="90.3-101.8">
+  <!-- 04 · Settled, read back from Solana (voice: p6 at 0.5 s in) -->
+  <section class="scene" id="s-settle" data-t="98.7-111.85" data-x="0.35">
     <div class="top-cap">
-      <p class="eyebrow" data-in="0.15" data-a="up">03 · Settled</p>
-      <h2 class="display h-md" data-in="0.3" data-a="words">Read back from Solana.</h2>
-      <p class="lede" data-in="0.7" data-a="up">Exactly the approved 2 USDT left the wallet. Nothing else changed.</p>
+      <p class="eyebrow" data-in="0.4" data-a="up">04 · Settle</p>
+      <h2 class="display h-md" data-in="0.5" data-a="words">Read back from Solana.</h2>
+      <p class="lede" data-in="0.8" data-a="up">Exactly the approved 2 USDT left the wallet. Nothing else changed.</p>
     </div>
     <svg class="pulse-svg" viewBox="0 0 1920 1080">
-      <path class="pulse-path" d="M710 645H905L925 605 950 695 975 585 1000 665 1015 645H1210" data-in="0.9" data-a="draw" data-d="0.7" data-head="8" data-out="1.45"/>
+      <path class="pulse-path" d="M710 625H905L925 585 950 675 975 565 1000 645 1015 625H1210" data-in="0.9" data-a="draw" data-d="0.7" data-head="8" data-out="1.45"/>
     </svg>
-    <div class="disc-pos" id="disc-a" data-sfx="swap@1.4"><div class="disc" data-in="0.45" data-a="pop"><span class="g">$</span><span class="s">USDT</span><span class="amt muted" data-in="3.2" data-a="fade">−2 USDT</span></div></div>
-    <div class="disc-pos" id="disc-b"><div class="disc" data-in="0.6" data-a="pop"><span class="g">B</span><span class="s">BONK</span><span class="amt c-settled" data-in="3.2" data-a="fade">+1,097,111.92 BONK</span></div></div>
-    <div class="txline"><span class="tx" data-in="3.6" data-a="up">● Settled on Solana · 0.10% from CoinGecko's price · selling back works the same way</span></div>
-    <p class="footnote" data-in="0.3" data-a="fade">Real figures · swap ss_lYW3HZvs · 6 December 2026</p>
+    <div class="disc-pos" id="disc-a" data-sfx="swap@1.4"><div class="disc" data-in="0.5" data-a="pop"><span class="g">$</span><span class="s">USDT</span><span class="amt muted" data-in="2.5" data-a="fade">−2 USDT</span></div></div>
+    <div class="disc-pos" id="disc-b"><div class="disc" data-in="0.6" data-a="pop"><span class="g">B</span><span class="s">BONK</span><span class="amt c-settled" data-in="4.1" data-a="fade">+1,097,111.92 BONK</span></div></div>
+    <div class="txline"><span class="tx" data-in="6.6" data-a="up">● Settled on Solana · 0.10% from CoinGecko's price</span><span class="tx2" data-in="9.8" data-a="up">⇄ Selling back to USDT works the same way</span></div>
+    <p class="footnote" data-in="0.6" data-a="fade">Real figures · swap ss_lYW3HZvs · 6 December 2026</p>
   </section>
 
-  <!-- Try it (voice: p7 at 102.0 s) -->
-  <section class="scene" id="s-try" data-t="101.6-111.2">
+  <!-- Try it (voice: p7 at 0.5 s in) -->
+  <section class="scene" id="s-try" data-t="111.5-122.05" data-x="0.35" data-zoom="0.012">
     <div class="top-cap">
-      <p class="eyebrow" data-in="0.15" data-a="up">Open source · live now</p>
-      <h2 class="display h-md" data-in="0.3" data-a="words">Try it in Claude.</h2>
+      <p class="eyebrow" data-in="0.4" data-a="up">Open source · live now</p>
+      <h2 class="display h-md" data-in="0.5" data-a="words">Try it in Claude.</h2>
     </div>
     <div class="browsers">
-      <div class="card browser" data-in="0.7" data-a="up"><div class="bar"><i></i><i></i><i></i><span>github.com/Onasachi/Bitdrum</span></div><img src="media/lt-github.png" alt=""></div>
-      <div class="card browser narrow" data-in="1.6" data-a="up"><div class="bar"><i></i><i></i><i></i><span>bitdrum.xyz</span></div><img src="media/lt-solana.png" alt=""></div>
+      <div class="tilt l"><div class="card browser" data-in="0.6" data-a="up" data-hl="0.5-2.4"><div class="bar"><i></i><i></i><i></i><span>github.com/Onasachi/Bitdrum</span></div><img src="media/lt-github.png" alt=""></div></div>
+      <div class="tilt r"><div class="card browser narrow" data-in="2.4" data-a="up" data-hl="2.6-4.6"><div class="bar"><i></i><i></i><i></i><span>bitdrum.xyz</span></div><img src="media/lt-solana.png" alt=""></div></div>
     </div>
+    <div class="conn" data-in="5.0" data-a="up"><span>In Claude: Settings → Connectors → Add custom connector</span><b>bitdrum.xyz/mcp</b></div>
   </section>
 
-  <section class="scene" id="s-end" data-t="111.0-117" data-x="0" data-c="end" data-tag="Every number it acts on,<br><em>you can check.</em>" data-label="Add the connector" data-url="bitdrum.xyz/mcp" data-note="Built for Long Tail · CoinGecko × Superteam · @usebitdrum"></section>
+  <section class="scene" id="s-end" data-t="122.0-128.3" data-x="0" data-c="end" data-tag="Every number it acts on,<br><em>you can check.</em>" data-label="Add the connector" data-url="bitdrum.xyz/mcp" data-note="Built for Long Tail · CoinGecko × Superteam · @usebitdrum"></section>
 
 </div>
 <script type="module">
-  import { boot, E, clamp } from "./lib/engine.js";
-  const floats = [...document.querySelectorAll("#s-title .float")];
+  import { boot, E, clamp, lerp } from "./lib/engine.js";
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const spans = (v) => v.split(",").map((r) => r.trim().split("-").map(Number));
+  /** 0 → 1 over `up` seconds from each span's start, back to 0 over `down` seconds after its end. */
+  const level = (t, rs, up, down) => rs.reduce((m, [a, b]) => Math.max(m, Math.min(E.outCubic(clamp((t - a) / up)), 1 - E.inOutSine(clamp((t - b) / down)))), 0);
+  /** The camera between "time:scale:x:y" keys, eased. */
+  function camAt(keys, t) {
+    if (t <= keys[0][0]) return keys[0].slice(1);
+    for (let i = 1; i < keys.length; i++) {
+      const [a, b] = [keys[i - 1], keys[i]];
+      if (t <= b[0]) {
+        const k = E.inOutCubic(clamp((t - a[0]) / (b[0] - a[0])));
+        return [lerp(a[1], b[1], k), lerp(a[2], b[2], k), lerp(a[3], b[3], k)];
+      }
+    }
+    return keys[keys.length - 1].slice(1);
+  }
+  const fx = {};
+  for (const sc of $$("#stage .scene")) {
+    const hl = $$("[data-hl]", sc).map((el) => [el, spans(el.dataset.hl)]);
+    const dim = $$("[data-dim]", sc).map((el) => [el, spans(el.dataset.dim)]);
+    const cam = sc.querySelector(".cam[data-cam]");
+    const keys = cam?.dataset.cam.split(",").map((k) => k.trim().split(":").map(Number));
+    fx[sc.id] = (local) => {
+      for (const [el, rs] of hl) el.style.setProperty("--hl", level(local, rs, 0.35, 0.5).toFixed(3));
+      for (const [el, rs] of dim) el.style.setProperty("--dim", level(local, rs, 0.3, 0.45).toFixed(3));
+      if (keys) {
+        const [s, x, y] = camAt(keys, local);
+        cam.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) scale(${s.toFixed(4)})`;
+      }
+    };
+  }
+
+  const floats = $$("#s-title .float");
   const a = document.getElementById("disc-a");
   const b = document.getElementById("disc-b");
-  boot({
+  const custom = {
     "s-title": (local) =>
       floats.forEach((f, i) => {
-        f.style.transform = `translate3d(0, ${Math.sin(local * 1.3 + i * 1.7) * 10}px, 0)`;
+        f.style.transform = `translate3d(0, ${Math.sin(local * 1.1 + i * 1.7) * 12}px, 0)`;
       }),
     "s-settle": (local) => {
       const p = E.inOutCubic(clamp((local - 1.4) / 1.6));
@@ -255,7 +465,25 @@
       a.style.transform = `translate3d(${-380 + 760 * p}px, ${-120 * arc}px, 0) scale(${1 - 0.08 * arc})`;
       b.style.transform = `translate3d(${380 - 760 * p}px, ${120 * arc}px, 0) scale(${1 - 0.08 * arc})`;
     },
-  });
+  };
+
+  // The step tracker: in from the search scene to the end of the settle scene, dimmed under the passkey sheet.
+  const hud = document.getElementById("hud");
+  const steps = $$(".hud-steps > span", hud);
+  const STEP = [39.1, 59.0, 70.6, 98.7, 112.0];
+  const hooks = {
+    frame: (t) => {
+      const shown = Math.min(E.outCubic(clamp((t - 39.3) / 0.6)), 1 - E.inCubic(clamp((t - 111.4) / 0.5)));
+      const sheet = Math.min(E.outCubic(clamp((t - 96.4) / 0.4)), 1 - clamp((t - 98.7) / 0.4));
+      hud.style.opacity = (shown * (1 - 0.7 * sheet)).toFixed(3);
+      steps.forEach((el, i) => el.style.setProperty("--on", Math.min(E.outCubic(clamp((t - STEP[i] - 0.2) / 0.5)), 1 - E.outCubic(clamp((t - STEP[i + 1] - 0.2) / 0.5))).toFixed(3)));
+    },
+  };
+  for (const id of Object.keys(fx)) hooks[id] = (local, s) => {
+    fx[id](local);
+    custom[id]?.(local, s);
+  };
+  boot(hooks);
 </script>
 </body>
 </html>
