@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bitdrum on Solana: the Long Tail demo</title>
+<link rel="stylesheet" href="lib/stage.css">
+<style>
+  /* The Long Tail demo (CoinGecko × Superteam, AI Agents track). Unlike the other videos, every figure here is
+     real: the move, the token check and the swap ran on mainnet on 6 December 2026. Wallet addresses are left out.
+     Scene times follow the voiceover, which is mixed in after the render. */
+  .float { position: absolute; }
+  #s-title .center { gap: 26px; }
+  .chat.wide { width: 980px; }
+  .chat .said { font-size: 40px; }
+  .rank .row dt b { color: var(--ink); font-weight: 600; }
+  .rank .row.fake { margin: 4px -18px 0; padding: 10px 18px; border-radius: 14px; background: rgba(229, 83, 75, 0.14); border: 1.5px solid rgba(229, 83, 75, 0.55); }
+  .rank .row.real { margin: 0 -18px; padding: 10px 18px; border-radius: 14px; background: rgba(47, 163, 107, 0.12); border: 1.5px solid rgba(47, 163, 107, 0.45); }
+  .why { display: grid; gap: 10px; margin-top: 26px; padding: 22px 26px; border-radius: 18px; background: #17140f; border: 1.5px solid var(--line); font: 500 26px/1.35 var(--mono); color: var(--body); }
+  .why b { color: var(--ink); }
+  .src { font: 500 21px/1 var(--mono); letter-spacing: 0.08em; color: var(--pulse); }
+  .pills { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 8px; }
+  .top-cap { position: absolute; top: 120px; left: 0; right: 0; display: grid; justify-items: center; gap: 20px; text-align: center; }
+  .disc-pos { position: absolute; left: 50%; top: 520px; width: 0; height: 0; }
+  .disc { position: absolute; left: -125px; top: 0; width: 250px; height: 250px; border-radius: 50%; display: grid; place-items: center; align-content: center; gap: 8px; background: radial-gradient(circle at 35% 30%, #3b342a, #1f1b15 72%); border: 2px solid #5a5040; box-shadow: 0 30px 70px -20px rgba(0, 0, 0, 0.85); }
+  .disc .g { font: 850 92px/0.9 var(--sans); font-style: italic; font-stretch: 110%; color: var(--gold); }
+  .disc .s { font: 700 30px/1 var(--mono); color: var(--ink); }
+  .disc .amt { position: absolute; top: 100%; left: 50%; margin-top: 26px; transform: translateX(-50%); white-space: nowrap; font: 500 30px/1 var(--mono); }
+  .txline { position: absolute; left: 0; right: 0; top: 925px; display: flex; justify-content: center; }
+  .tx { display: inline-flex; align-items: center; gap: 14px; padding: 18px 30px; border-radius: 999px; background: var(--surface); border: 1.5px solid var(--line); font: 500 28px/1 var(--mono); color: var(--settled); }
+  .browsers { position: absolute; left: 0; right: 0; top: 330px; display: flex; justify-content: center; gap: 48px; }
+  .browser { width: 800px; overflow: hidden; padding: 0; }
+  .browser .bar { display: flex; align-items: center; gap: 12px; padding: 16px 22px; border-bottom: 1.5px solid var(--line); font: 500 22px/1 var(--mono); color: var(--muted); }
+  .browser .bar i { width: 12px; height: 12px; border-radius: 50%; background: #3a342c; }
+  .browser .bar span { margin-left: 10px; color: var(--ink); }
+  .browser img { display: block; width: 100%; }
+  /* Compact check rows and icons, so the swap card (quote, checks, approval) fits the frame. */
+  .check-row { margin-top: 18px; font-size: 26px; gap: 16px; }
+  .check-row .icon { flex: none; width: 46px; height: 46px; }
+  .check-row .icon svg { width: 46px; height: 46px; }
+  #s-swap .chat { padding: 36px 46px 38px; }
+  #s-swap .chat > * + * { margin-top: 16px; }
+  #s-swap .rows { gap: 8px; margin-top: 12px; }
+  #s-swap .said { font-size: 36px; }
+</style>
+</head>
+<body>
+<div id="stage" data-duration="115" data-poster="70.5">
+
+  <!-- 0 · Title (voice: p1a at 0.5 s) -->
+  <section class="scene" id="s-title" data-t="0-6.2">
+    <div class="float" style="left:170px;top:170px"><div data-c="chip" data-sym="SOL" data-glyph="◎" data-in="0.30" data-a="pop"></div></div>
+    <div class="float" style="left:1450px;top:150px"><div data-c="chip" data-sym="USDT" data-glyph="$" data-in="0.42" data-a="pop"></div></div>
+    <div class="float" style="left:120px;top:540px"><div data-c="chip" data-sym="BONK" data-glyph="B" data-in="0.54" data-a="pop"></div></div>
+    <div class="float" style="left:1560px;top:480px"><div data-c="chip" data-sym="USDC" data-glyph="$" data-in="0.66" data-a="pop"></div></div>
+    <div class="float" style="left:260px;top:860px"><div data-c="chip" data-sym="CELO" data-glyph="C" data-in="0.78" data-a="pop"></div></div>
+    <div class="float" style="left:1380px;top:840px"><div data-c="chip" data-sym="JUP" data-glyph="J" data-in="0.90" data-a="pop"></div></div>
+    <div class="center">
+      <p class="eyebrow" data-in="0.2" data-a="up">Long Tail · CoinGecko × Superteam · AI Agents</p>
+      <h1 class="display h-lg" data-in="0.35" data-a="words">Bitdrum,<br>now on Solana.</h1>
+      <p class="lede" data-in="1.2" data-a="up">Token checks and swaps for AI agents, grounded in CoinGecko's data.</p>
+    </div>
+  </section>
+
+  <!-- How it works (voice: p1b at 6.4 s) -->
+  <section class="scene" id="s-how" data-t="6.0-16.4" data-zoom="0.015">
+    <div class="split">
+      <div class="caption" data-in="0.15" data-a="up">
+        <p class="eyebrow">How it works</p>
+        <h2 class="display h-md">Checked, then approved.</h2>
+        <p class="lede">Claude asks. Bitdrum checks the data. You approve.</p>
+      </div>
+      <div class="stack">
+        <div class="card chat" data-in="0.3" data-a="up">
+          <p class="rule" style="padding-top:0;border:0">bitdrum · on solana</p>
+          <div class="check-row" data-in="0.9" data-a="up"><span data-c="icon" data-name="eye"></span>Checks a token with CoinGecko's data and the chain</div>
+          <div class="check-row" data-in="3.0" data-a="up"><span data-c="icon" data-name="gauge"></span>Swaps only within 2% of CoinGecko's price</div>
+          <div class="check-row" data-in="6.6" data-a="up"><span data-c="icon" data-name="key"></span>Moves nothing until you approve with your passkey</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 01 · Fund Solana from Celo (voice: p2 at 16.6 s) -->
+  <section class="scene" id="s-move" data-t="16.2-34.4" data-zoom="0.012">
+    <div class="split">
+      <div class="caption" data-in="0.15" data-a="up">
+        <p class="eyebrow">01 · Fund</p>
+        <h2 class="display h-md">From Celo to Solana, fees included.</h2>
+        <p class="lede">Layerswap moves the USDT. Bitdrum checks its deposit before sending, and reads the delivery from Solana itself.</p>
+      </div>
+      <div class="stack">
+        <div class="card chat" data-in="0.3" data-a="up">
+          <p class="turn">you</p>
+          <p class="said" data-in="0.6" data-a="type" data-d="1.4">Move 5 USDT from Celo to Solana.</p>
+          <p class="thinking" data-in="2.3" data-a="reveal" data-out="3.7"><span class="dots"><i></i><i></i><i></i></span>Pricing it with Layerswap and CoinGecko…</p>
+          <div data-in="3.9" data-a="reveal">
+            <p class="rule">bitdrum · move receipt</p>
+            <dl class="rows">
+              <div class="row"><dt>you sent</dt><dd>5 USDT on Celo</dd></div>
+              <div class="row big"><dt>you got</dt><dd class="c-settled"><span data-in="4.2" data-a="count" data-to="4.197305" data-dec="6" data-d="1.2"></span> USDT</dd></div>
+              <div class="row" data-in="7.6" data-a="up"><dt>SOL for fees</dt><dd>0.00834 SOL · <span class="gold">$0.50 at CoinGecko</span></dd></div>
+              <div class="row"><dt>Layerswap fee</dt><dd>0.301716 USDT</dd></div>
+            </dl>
+          </div>
+          <p class="verified" data-in="12.6" data-a="reveal">✓ Delivery read from Solana · approved with a passkey</p>
+        </div>
+      </div>
+    </div>
+    <p class="footnote" data-in="0.3" data-a="fade">Real figures · 6 December 2026 · addresses hidden</p>
+  </section>
+
+  <!-- 02 · Is BONK safe to buy? (voice: p3 at 34.6 s) -->
+  <section class="scene" id="s-search" data-t="34.2-52.5" data-zoom="0.012">
+    <div class="split">
+      <div class="caption" data-in="0.15" data-a="up">
+        <p class="eyebrow">02 · Check</p>
+        <h2 class="display h-md">Is BONK safe to buy?</h2>
+        <p class="lede">Searching by name is where people get scammed.</p>
+      </div>
+      <div class="stack">
+        <div class="card chat wide rank" data-in="0.3" data-a="up">
+          <p class="turn">you</p>
+          <p class="said" data-in="0.6" data-a="type" data-d="1.1">Is BONK safe to buy?</p>
+          <div data-in="2.2" data-a="reveal">
+            <p class="rule">bitdrum · tokens named bonk, ranked</p>
+            <dl class="rows">
+              <div class="row real" data-in="2.5" data-a="up"><dt><b>Bonk</b> DezX…B263</dt><dd class="c-settled">$1.31M · listed ✓</dd></div>
+              <div class="row" data-in="2.7" data-a="up"><dt><b>SAVIOUR</b> 5Htu…</dt><dd>$80.5K · listed</dd></div>
+              <div class="row" data-in="2.9" data-a="up"><dt><b>LetsBONK</b> CDBd…</dt><dd>$67.9K · listed</dd></div>
+              <div class="row" data-in="3.1" data-a="up"><dt><b>BONKAI</b> hqYt…</dt><dd>$25.4K · listed</dd></div>
+              <div class="row fake" data-in="3.3" data-a="up"><dt><b>Bonk</b> BonkUg9t…</dt><dd class="c-danger">$17 · likely a lookalike</dd></div>
+            </dl>
+          </div>
+          <div class="why" data-in="5.2" data-a="up"><span>CoinGecko's pool search: <b>$1.74M</b></span><span data-in="8.6" data-a="fade">Its own data for that token: <b class="c-danger">$17</b></span></div>
+          <p class="verified" data-in="11.4" data-a="reveal">✓ Ranked by each token's own liquidity · listed first</p>
+        </div>
+      </div>
+    </div>
+    <p class="footnote" data-in="0.3" data-a="fade">Real figures · CoinGecko API · 6 December 2026</p>
+  </section>
+
+  <!-- The real BONK (voice: p4 at 52.7 s) -->
+  <section class="scene" id="s-check" data-t="52.3-63.3" data-zoom="0.015">
+    <div class="split">
+      <div class="caption" data-in="0.15" data-a="up">
+        <p class="eyebrow">Every figure has a source</p>
+        <h2 class="display h-md">The real BONK.</h2>
+        <p class="lede">Nobody can create more of it, or freeze anyone's.</p>
+      </div>
+      <div class="stack">
+        <div class="card chat" data-in="0.3" data-a="up">
+          <p class="src" style="margin:0">FROM SOLANA ITSELF</p>
+          <dl class="rows">
+            <div class="row" data-in="1.6" data-a="up"><dt>mint authority</dt><dd>none</dd></div>
+            <div class="row" data-in="2.0" data-a="up"><dt>freeze authority</dt><dd>none</dd></div>
+          </dl>
+          <p class="src" data-in="4.0" data-a="fade" style="padding-top:12px">FROM COINGECKO</p>
+          <dl class="rows">
+            <div class="row" data-in="4.6" data-a="up"><dt>liquidity</dt><dd>≈ $1.31M</dd></div>
+            <div class="row" data-in="4.9" data-a="up"><dt>holders</dt><dd>≈ 1.02M · top 10 hold 40.8%</dd></div>
+            <div class="row" data-in="5.2" data-a="up"><dt>GeckoTerminal score</dt><dd>76</dd></div>
+          </dl>
+          <p class="verified" data-in="7.0" data-a="reveal">✓ Verdict: ok to buy</p>
+        </div>
+      </div>
+    </div>
+    <p class="footnote" data-in="0.3" data-a="fade">Real figures · 6 December 2026</p>
+  </section>
+
+  <!-- 03 · Swap (voice: p5 at 63.5 s) -->
+  <section class="scene" id="s-swap" data-t="63.1-88.4" data-zoom="0.01">
+    <div class="split">
+      <div class="caption" data-in="0.15" data-a="up">
+        <p class="eyebrow">03 · Swap</p>
+        <h2 class="display h-md">Held to CoinGecko's price.</h2>
+        <p class="lede">More than 2% worse and Bitdrum refuses. It reads Jupiter's transaction and simulates it on Solana before anything is signed.</p>
+      </div>
+      <div class="stack">
+        <div class="card chat" data-in="0.3" data-a="up">
+          <p class="turn">you</p>
+          <p class="said" data-in="0.6" data-a="type" data-d="1.2">Swap 2 USDT for BONK.</p>
+          <p class="thinking" data-in="2.1" data-a="reveal" data-out="3.5"><span class="dots"><i></i><i></i><i></i></span>Asking Jupiter for a route…</p>
+          <div data-in="3.7" data-a="reveal">
+            <p class="rule">bitdrum · solana swap</p>
+            <dl class="rows">
+              <div class="row"><dt>you sell</dt><dd>2 USDT</dd></div>
+              <div class="row big"><dt>you get about</dt><dd>1,097,112 BONK</dd></div>
+              <div class="row"><dt>CoinGecko's market</dt><dd>1,098,309 BONK</dd></div>
+              <div class="row" data-in="5.6" data-a="up"><dt>price</dt><dd class="c-settled">0.10% under · limit 2%</dd></div>
+            </dl>
+          </div>
+          <div class="check-row" data-in="8.6" data-a="up"><span data-c="icon" data-name="list"></span>Jupiter's transaction read, instruction by instruction</div>
+          <div class="check-row" data-in="11.8" data-a="up"><span data-c="icon" data-name="shield"></span>Simulated on Solana: only the 2 USDT may leave</div>
+          <div class="approve" data-in="15.6" data-a="up" data-press="19.2">
+            <span class="lbl"><span data-in="15.6" data-d="0.01" data-a="fade" data-out="21.9">Approve with Face ID</span><span data-in="22.2" data-a="fade">Approved</span></span>
+            <span class="lbl"><span data-in="15.6" data-d="0.01" data-a="fade" data-out="21.9">→</span><span data-in="22.2" data-a="fade">✓</span></span>
+          </div>
+        </div>
+        <div data-c="passkey" data-in="19.45" data-hold="2.5" data-detail="2 USDT for about 1,097,112 BONK"></div>
+      </div>
+    </div>
+    <p class="footnote" data-in="0.3" data-a="fade">Real figures · 6 December 2026</p>
+  </section>
+
+  <!-- 04 · Settled, read back from Solana (voice: p6 at 88.6 s) -->
+  <section class="scene" id="s-settle" data-t="88.2-99.7">
+    <div class="top-cap">
+      <p class="eyebrow" data-in="0.15" data-a="up">04 · Settled</p>
+      <h2 class="display h-md" data-in="0.3" data-a="words">Read back from Solana.</h2>
+      <p class="lede" data-in="0.7" data-a="up">Exactly the approved 2 USDT left the wallet. Nothing else changed.</p>
+    </div>
+    <svg class="pulse-svg" viewBox="0 0 1920 1080">
+      <path class="pulse-path" d="M710 645H905L925 605 950 695 975 585 1000 665 1015 645H1210" data-in="0.9" data-a="draw" data-d="0.7" data-head="8" data-out="1.45"/>
+    </svg>
+    <div class="disc-pos" id="disc-a" data-sfx="swap@1.4"><div class="disc" data-in="0.45" data-a="pop"><span class="g">$</span><span class="s">USDT</span><span class="amt muted" data-in="3.2" data-a="fade">−2 USDT</span></div></div>
+    <div class="disc-pos" id="disc-b"><div class="disc" data-in="0.6" data-a="pop"><span class="g">B</span><span class="s">BONK</span><span class="amt c-settled" data-in="3.2" data-a="fade">+1,097,111.92 BONK</span></div></div>
+    <div class="txline"><span class="tx" data-in="3.6" data-a="up">● Settled on Solana · 0.10% from CoinGecko's price · selling back works the same way</span></div>
+    <p class="footnote" data-in="0.3" data-a="fade">Real figures · swap ss_lYW3HZvs · 6 December 2026</p>
+  </section>
+
+  <!-- Try it (voice: p7 at 99.9 s) -->
+  <section class="scene" id="s-try" data-t="99.5-109.1">
+    <div class="top-cap">
+      <p class="eyebrow" data-in="0.15" data-a="up">Open source · live now</p>
+      <h2 class="display h-md" data-in="0.3" data-a="words">Try it in Claude.</h2>
+    </div>
+    <div class="browsers">
+      <div class="card browser" data-in="0.7" data-a="up"><div class="bar"><i></i><i></i><i></i><span>github.com/Onasachi/Bitdrum</span></div><img src="media/lt-github.png" alt=""></div>
+      <div class="card browser" data-in="1.6" data-a="up"><div class="bar"><i></i><i></i><i></i><span>bitdrum.xyz</span></div><img src="media/lt-home.png" alt=""></div>
+    </div>
+  </section>
+
+  <section class="scene" id="s-end" data-t="108.9-115" data-x="0" data-c="end" data-tag="Every number it acts on,<br><em>you can check.</em>" data-label="Add the connector" data-url="bitdrum.xyz/mcp" data-note="Built for Long Tail · CoinGecko × Superteam · @usebitdrum"></section>
+
+</div>
+<script type="module">
+  import { boot, E, clamp } from "./lib/engine.js";
+  const floats = [...document.querySelectorAll("#s-title .float")];
+  const a = document.getElementById("disc-a");
+  const b = document.getElementById("disc-b");
+  boot({
+    "s-title": (local) =>
+      floats.forEach((f, i) => {
+        f.style.transform = `translate3d(0, ${Math.sin(local * 1.3 + i * 1.7) * 10}px, 0)`;
+      }),
+    "s-settle": (local) => {
+      const p = E.inOutCubic(clamp((local - 1.4) / 1.6));
+      const arc = Math.sin(Math.PI * p);
+      a.style.transform = `translate3d(${-380 + 760 * p}px, ${-120 * arc}px, 0) scale(${1 - 0.08 * arc})`;
+      b.style.transform = `translate3d(${380 - 760 * p}px, ${120 * arc}px, 0) scale(${1 - 0.08 * arc})`;
+    },
+  });
+</script>
+</body>
+</html>

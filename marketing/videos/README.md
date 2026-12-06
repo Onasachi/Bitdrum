@@ -10,6 +10,7 @@ approvals, Pulse blue for live activity, green only once money has moved).
 | `03-swaps.html` | Swaps with Textile FX, with the 2% market check | 43.5 s |
 | `04-naira-payouts.html` | Cash out to Naira through Busha or Paycrest | 44.5 s |
 | `05-safety.html` | You hold the brake: passkeys, limits, recovery | 44 s |
+| `06-long-tail-solana.html` | Bitdrum on Solana, the Long Tail demo: move from Celo, the BONK check, the swap | 115 s |
 
 ## Render
 
@@ -58,6 +59,12 @@ node marketing/videos/render.mjs --no-audio      # picture only
 Scenes are plain HTML. `data-t="4-9.5"` shows a scene from 4 s to 9.5 s, and
 `data-in` / `data-out` on anything inside it say when it enters and leaves,
 counted from the scene's start. `lib/engine.js` lists the animation presets.
+
+## The Long Tail demo (06)
+
+`06-long-tail-solana.html` is the demo for Long Tail (CoinGecko × Superteam, AI Agents track). Unlike the others, its figures are real: the move from Celo, the BONK check and the 2 USDT swap all ran on mainnet on 6 December 2026, and the scenes say "Real figures". Wallet addresses are left out. `media/` holds its two screenshots: the GitHub repo and bitdrum.xyz.
+
+It has a voiceover, mixed in after the render: macOS `say -v Samantha -r 172`, one clip per scene, each placed where its scene starts (the times are in the page's comments). The rendered soundtrack goes down 12 dB from 0.3 s to 108.7 s and back up for the end card, then the mix is levelled to −14 LUFS. Ducking by fixed times was used because ffmpeg's `sidechaincompress` gave the same music level whatever went in.
 
 ## Keep the claims true
 
