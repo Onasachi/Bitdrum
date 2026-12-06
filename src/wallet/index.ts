@@ -35,7 +35,7 @@ async function withSolana(base: WalletProvider, config: AppConfig, seed: WalletS
   try {
     const { solanaFor } = await import("../config.js");
     if (s.wallets !== "all" && !solanaFor(config, (await base.publicAddresses?.())?.evm)) return base;
-    const [{ deriveSolanaKey, wipeSolanaKey }, { signTransaction }, { SolanaSwaps }, { SolanaRpc }, { Jupiter }, { sharedCoinGecko }, { WithSolana }] = await Promise.all([
+    const [{ deriveSolanaKey, wipeSolanaKey }, { signTransaction }, { SolanaSwaps }, { SolanaRpc }, { Jupiter }, { sharedCoinGecko }, { WithSolana }, { WalletOnSolana }] = await Promise.all([
       import("../solana/keys.js"),
       import("../solana/tx.js"),
       import("../solana/swap.js"),
@@ -43,16 +43,20 @@ async function withSolana(base: WalletProvider, config: AppConfig, seed: WalletS
       import("../solana/jupiter.js"),
       import("../solana/coingecko.js"),
       import("../solana/with-solana.js"),
+      import("../solana/arrival.js"),
     ]);
     const key = deriveSolanaKey(seed.mnemonic);
+    const rpc = new SolanaRpc(s.rpc);
+    const gecko = sharedCoinGecko(s.coingeckoKey, log);
     const swaps = new SolanaSwaps({
       signer: { address: key.address, sign: async (tx) => signTransaction(tx, key) },
-      rpc: new SolanaRpc(s.rpc),
+      rpc,
       jupiter: new Jupiter({ ...(s.jupiterKey ? { apiKey: s.jupiterKey } : {}) }),
-      gecko: sharedCoinGecko(s.coingeckoKey, log),
+      gecko,
       log,
     });
-    return new WithSolana(base, swaps, () => wipeSolanaKey(key));
+    // Moves from Celo or BNB Smart Chain can arrive at this address too.
+    return new WithSolana(base, swaps, () => wipeSolanaKey(key), new WalletOnSolana(key.address, rpc, gecko));
   } catch (err) {
     // The rest of the wallet must still open without it.
     log?.(`Solana unavailable: ${err instanceof Error ? err.message : String(err)}`);

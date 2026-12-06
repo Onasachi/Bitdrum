@@ -1,6 +1,7 @@
 import type { SolanaSwaps } from "./swap.js";
 import type {
   Balance,
+  BridgeApi,
   FundingMethod,
   FundingRequest,
   IncomingPayment,
@@ -11,6 +12,7 @@ import type {
   PreparedSend,
   SentPayment,
   WalletPaymentUpdate,
+  SolanaArrival,
   WalletProvider,
 } from "../wallet/types.js";
 
@@ -20,13 +22,17 @@ import type {
  */
 export class WithSolana implements WalletProvider {
   readonly name: string;
+  /** The base wallet's moves between networks, which can also arrive at this Solana address. */
+  private readonly moves: BridgeApi | undefined;
 
   constructor(
     private readonly base: WalletProvider,
     readonly solana: SolanaSwaps,
     private readonly forget: () => void,
+    arrival?: SolanaArrival,
   ) {
     this.name = `${base.name}+solana`;
+    this.moves = arrival && base.bridges?.toSolana ? base.bridges.toSolana(arrival) : base.bridges;
   }
 
   get swaps() {
@@ -39,7 +45,7 @@ export class WithSolana implements WalletProvider {
     return this.base.usdtNairaPayouts;
   }
   get bridges() {
-    return this.base.bridges;
+    return this.moves;
   }
   get evm() {
     return this.base.evm;

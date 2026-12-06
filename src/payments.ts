@@ -565,6 +565,7 @@ export class PaymentService {
           payment_request: solana.address,
           instructions:
             "Send SOL, USDC or USDT on Solana to this address, or any Solana token you want to swap. Also send a little SOL (0.01 SOL is plenty): Solana's network fees are paid in SOL, even to swap other tokens. " +
+            (wallet.bridges ? "Or move USDT here from Celo or BNB Smart Chain with quote_bridge (to: solana): it arrives as Solana USDT, with a little SOL for fees when the wallet holds less than 0.005 SOL. " : "") +
             "Only send on Solana: this is the wallet's own Solana address, from the same recovery phrase, so the human can also open it in Phantom or Solflare by restoring that phrase.",
         };
       }
@@ -1032,8 +1033,9 @@ export class PaymentService {
   // ---- moves between networks ----
 
   /**
-   * Prices a move of this wallet's own USDT between Celo and BNB Smart Chain.
-   * Moves nothing. The USDT arrives at this same wallet's address.
+   * Prices a move of this wallet's own USDT between Celo and BNB Smart Chain,
+   * or from either to its own Solana address. Moves nothing. The USDT arrives
+   * at this same wallet's address, or its Solana address.
    */
   async quoteBridge(input: BridgeQuoteInput) {
     return this.operation(async () => {
@@ -1052,6 +1054,8 @@ export class PaymentService {
         refuel: q.refuel ? 1 : 0,
         refuel_units: q.refuelUnits?.toString() ?? null,
         refuel_cost_units: q.refuelCostUnits?.toString() ?? null,
+        refuel_worth_usd: q.refuelWorthUsd ?? null,
+        to_address: q.toAddress ?? null,
         max_fee: q.maxFee.toString(),
         fee_in: q.feeIn,
         status: "quoted",
@@ -1148,7 +1152,7 @@ export class PaymentService {
 
   private bridgeView(r: BridgeRow) {
     const from = EVM_CHAINS[r.from_chain];
-    const to = EVM_CHAINS[r.to_chain];
+    const to = bridgeEnd(r.to_chain);
     const sent = (units: string) => `${fmtToken(BigInt(units), from?.decimals ?? 6)} USDT`;
     const got = (units: string) => `${fmtToken(BigInt(units), to?.decimals ?? 6)} USDT`;
     return {
@@ -1161,7 +1165,7 @@ export class PaymentService {
       layerswap_fee_included: sent(r.layerswap_fee_units),
       ...(r.refuel ? { gas_for_fees_there: bridgeRefuelText(r) } : {}),
       network_fee_at_most: `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}`,
-      arrives_at: `this same wallet's address on ${chainName(r.to_chain)}`,
+      arrives_at: r.to_address ? `this wallet's own ${chainName(r.to_chain)} address, ${r.to_address}` : `this same wallet's address on ${chainName(r.to_chain)}`,
       ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
       ...(r.received_units !== null ? { received: got(r.received_units) } : {}),
       ...(r.refunded_units !== null ? { refunded: sent(r.refunded_units) } : {}),
@@ -2818,7 +2822,7 @@ export class PaymentService {
   /** A completed move: what left one network, what arrived on the other, the fees and the transactions. */
   private bridgeReceipt(r: BridgeRow) {
     const sentDecimals = EVM_CHAINS[r.from_chain]?.decimals ?? 6;
-    const gotDecimals = EVM_CHAINS[r.to_chain]?.decimals ?? 6;
+    const gotDecimals = bridgeEnd(r.to_chain).decimals;
     const sent = `${fmtToken(BigInt(r.send_units), sentDecimals)} USDT`;
     const got = r.received_units !== null ? `${fmtToken(BigInt(r.received_units), gotDecimals)} USDT` : `about ${fmtToken(BigInt(r.quoted_receive_units), gotDecimals)} USDT`;
     const fee = `${r.fee_paid !== null ? "" : "at most "}${fmtGas(Number(BigInt(r.fee_paid ?? r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}`;
@@ -2826,7 +2830,7 @@ export class PaymentService {
       ["Move ID", r.id],
       ["Through", "Layerswap"],
       ["You sent", `${sent} on ${chainName(r.from_chain)}`],
-      ["You got", `${got} on ${chainName(r.to_chain)}, at this same wallet's address`],
+      ["You got", `${got} on ${chainName(r.to_chain)}, at ${r.to_address ? `this wallet's own ${chainName(r.to_chain)} address, ${r.to_address}` : "this same wallet's address"}`],
       ["Move fee", `${fmtToken(BigInt(r.layerswap_fee_units), sentDecimals)} USDT to Layerswap, included`],
       r.refuel === 1 && ["Gas bought", bridgeRefuelText(r)],
       ["Network fee", fee],
@@ -3733,16 +3737,22 @@ function bridgePlan(r: BridgeRow): BridgePlan {
     refuel: r.refuel === 1,
     maxFee: BigInt(r.max_fee),
     feeIn: r.fee_in === "usdt" ? "usdt" : "native",
+    ...(r.to_address ? { toAddress: r.to_address } : {}),
   };
 }
+
+/** Where a move arrives: another EVM chain, or Solana, where USDT has 6 decimals and SOL pays the fees. */
+const bridgeEnd = (id: string): { name: string; decimals: number; gas: string } =>
+  id === "solana" ? { name: "Solana", decimals: 6, gas: "SOL" } : (EVM_CHAINS[id] ?? { name: id, decimals: 6, gas: "gas coin" });
 
 /** What pays a move's network fee: from the choice it runs with, never a stored label. */
 const bridgeFeeAsset = (r: BridgeRow) => (r.fee_in === "usdt" ? "USDT" : (EVM_CHAINS[r.from_chain]?.gas ?? "gas coin"));
 
 /** The gas coin a move buys for the other network, and what it costs. */
 function bridgeRefuelText(r: BridgeRow): string {
-  const gas = EVM_CHAINS[r.to_chain]?.gas ?? "gas coin";
-  const coin = r.refuel_units ? `about ${fmtGas(Number(BigInt(r.refuel_units)) / 1e18)} ${gas}` : `some ${gas}`;
+  const gas = bridgeEnd(r.to_chain).gas;
+  const worth = r.refuel_worth_usd != null ? `, worth about $${r.refuel_worth_usd.toFixed(2)} at CoinGecko's price` : "";
+  const coin = r.refuel_units ? `about ${fmtGas(Number(BigInt(r.refuel_units)) / 1e18)} ${gas}${worth}` : `some ${gas}`;
   const cost = r.refuel_cost_units ? `, bought with ${fmtToken(BigInt(r.refuel_cost_units), EVM_CHAINS[r.from_chain]?.decimals ?? 6)} USDT of the amount` : ", bought with part of the amount";
   return `${coin}${cost}, to pay network fees on ${chainName(r.to_chain)}`;
 }
@@ -3750,7 +3760,7 @@ function bridgeRefuelText(r: BridgeRow): string {
 /** Every value here is computed by Bitdrum. */
 function bridgePrompt(r: BridgeRow): Prompt {
   const from = EVM_CHAINS[r.from_chain]!;
-  const to = EVM_CHAINS[r.to_chain]!;
+  const to = bridgeEnd(r.to_chain);
   return {
     title: `Move USDT to ${to.name}?`,
     rows: [
@@ -3758,11 +3768,16 @@ function bridgePrompt(r: BridgeRow): Prompt {
       { label: "You get", value: `at least ${fmtToken(BigInt(r.min_receive_units), to.decimals)} USDT on ${to.name}` },
       { label: "Expected", value: `about ${fmtToken(BigInt(r.quoted_receive_units), to.decimals)} USDT` },
       ...(r.refuel ? [{ label: `${to.gas} for fees`, value: bridgeRefuelText(r) }] : []),
+      ...(r.to_address ? [{ label: "Arrives at", value: r.to_address }] : []),
       { label: "Layerswap fee", value: `${fmtToken(BigInt(r.layerswap_fee_units), from.decimals)} USDT, included` },
       { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}, paid from this wallet on ${from.name}` },
       { label: "Through", value: "Layerswap, which holds the USDT for the seconds it takes to move" },
     ],
-    detail: [`It arrives at this same wallet on ${to.name}. If Layerswap can't deliver it, it returns the USDT to this wallet on ${from.name}, minus a network fee.`],
+    detail: [
+      r.to_address
+        ? `It arrives at this wallet's own ${to.name} address, made from the same recovery phrase. If Layerswap can't deliver it, it returns the USDT to this wallet on ${from.name}, minus a network fee.`
+        : `It arrives at this same wallet on ${to.name}. If Layerswap can't deliver it, it returns the USDT to this wallet on ${from.name}, minus a network fee.`,
+    ],
     action: "Approve with passkey",
     tone: "pay",
   };
@@ -4176,7 +4191,7 @@ function identityPrompt(method: "passkey" | "passphrase", state: NairaIdentitySt
   };
 }
 
-const chainName = (id: string | null) => (id ? (EVM_CHAINS[id]?.name ?? id) : "the chain");
+const chainName = (id: string | null) => (id ? (id === "solana" ? "Solana" : (EVM_CHAINS[id]?.name ?? id)) : "the chain");
 
 /** A gas-coin amount in plain decimals (no exponent), to 3 significant digits. */
 const fmtGas = (n: number | null) =>

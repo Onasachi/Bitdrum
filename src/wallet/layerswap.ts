@@ -3,13 +3,14 @@ import { UserError } from "../errors.js";
 import type { EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson } from "./market.js";
-import type { BridgeApi, BridgePlan, BridgePreview, BridgeProgress, BridgeQuoteInput, BridgeQuoteResult, FeeChoice } from "./types.js";
+import type { BridgeApi, BridgePlan, BridgePreview, BridgeProgress, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, SolanaArrival } from "./types.js";
 import { LAYERSWAP_DEPOSIT_ADDRESSES } from "./pins.js";
 
 /**
  * Moves this wallet's own USDT between Celo and BNB Smart Chain through
  * Layerswap, so a wallet on Celo can reach the Busha payout route, which runs
- * from BNB Smart Chain.
+ * from BNB Smart Chain. With Solana on, it also moves USDT from either to the
+ * wallet's own Solana address, as Solana USDT, with SOL for fees there.
  *
  * It isn't atomic: the wallet sends USDT to Layerswap's deposit address on one
  * chain, and Layerswap pays this same address on the other from its own funds.
@@ -27,6 +28,8 @@ const TIMEOUT_MS = 20_000;
 const MAX_BODY = 512 * 1024;
 /** Bitdrum's chain ids, against Layerswap's network names. */
 const NETWORKS: Readonly<Record<string, string>> = { celo: "CELO_MAINNET", bsc: "BSC_MAINNET" };
+/** Layerswap's name for Solana, where moves can also arrive: at the wallet's own Solana address. */
+const SOLANA_NETWORK = "SOLANA_MAINNET";
 /**
  * Where Layerswap takes deposits, the same on Celo and BNB Smart Chain, as its
  * live answers gave it on 2026-11-26: a plain wallet with tens of thousands of
@@ -42,14 +45,26 @@ const MIN_RECEIVE_BPS = 9_950n;
 /** A quote costing more than 2% of the amount plus 0.05 USDT is refused. Layerswap's own was 0.2% plus about 0.03 USDT in November 2026. */
 const MAX_COST_BPS = 200n;
 const MAX_COST_FLAT_MICRO = 50_000n;
+/**
+ * Moves to Solana cost more: Layerswap's own fee was about 0.18 USDT plus 0.2%
+ * from Celo, and 0.16 USDT plus 0.5% from BNB Smart Chain, in December 2026,
+ * and 0.11 USDT more when it adds SOL for fees.
+ */
+const MAX_COST_FLAT_SOLANA_MICRO = 400_000n;
 /** Gas for the other side may cost at most 1 USDT. Layerswap's was about 0.50 USDT in November 2026. */
 const MAX_REFUEL_MICRO = 1_000_000n;
+/** Under 0.005 SOL, a move to Solana also buys SOL for its fees: about what two Jupiter swaps take when each opens a token account. */
+const SOLANA_GAS_FLOOR = 5_000_000n;
+/** The SOL a move buys must be worth at least 90% of the USDT it costs, at CoinGecko's price. Layerswap's was worth all of it in December 2026. */
+const MIN_REFUEL_WORTH = 0.9;
 /** Layerswap adds 32 bytes after the transfer call: a tag that ends in the swap's sequence number. */
 const TAG_BYTES = 32;
 const DEPOSIT_WAIT_MS = 45_000;
 
 const SWAP_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
+/** A Solana transaction's signature: 64 bytes in base58. */
+const SOLANA_SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 const HEX = /^0x(?:[0-9a-fA-F]{2})*$/;
 const ERC20 = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
@@ -113,6 +128,28 @@ const same = (a: unknown, b: string): boolean => {
     return false;
   }
 };
+
+/** Where a move arrives: this same address on the other EVM chain, or the wallet's own Solana address. */
+export interface Arrival {
+  id: string;
+  name: string;
+  /** Layerswap's name for the network. */
+  network: string;
+  /** The USDT there: a contract, or Solana's mint. */
+  usdt: string;
+  decimals: number;
+  /** The coin that pays network fees there. */
+  gas: string;
+  address: string;
+  /** Set when it's an EVM chain. */
+  evm?: EvmChain;
+}
+
+export const evmArrival = (c: EvmChain, address: string): Arrival => ({ id: c.id, name: c.name, network: NETWORKS[c.id]!, usdt: c.usdt, decimals: c.decimals, gas: c.gas, address, evm: c });
+const solanaArrival = (s: SolanaArrival): Arrival => ({ id: "solana", name: "Solana", network: SOLANA_NETWORK, usdt: s.usdt, decimals: 6, gas: "SOL", address: s.address });
+
+/** EVM contracts and addresses compare without case; Solana's base58 only exactly. */
+const sameThere = (dst: Arrival, a: unknown, b: string): boolean => (dst.evm ? same(a, b) : a === b);
 
 interface LayerswapToken {
   contract: string | null;
@@ -225,7 +262,7 @@ export function parseSwap(raw: unknown): LayerswapSwap {
     transactions: (Array.isArray(s.transactions) ? s.transactions : []).map((t) => {
       const x = obj(t);
       const hash = str(x.transaction_hash);
-      return { type: str(x.type) ?? "", status: str(x.status) ?? "", hash: hash && TX_HASH.test(hash) ? hash : null };
+      return { type: str(x.type) ?? "", status: str(x.status) ?? "", hash: hash && (TX_HASH.test(hash) || SOLANA_SIGNATURE.test(hash)) ? hash : null };
     }),
   };
 }
@@ -283,12 +320,12 @@ export class LayerswapClient {
     return obj(obj(json).data);
   }
 
-  /** What `units` of `src`'s USDT would deliver on `dst` now, with gas for `dst` when `refuel`. Creates nothing. */
-  async quote(src: EvmChain, dst: EvmChain, units: bigint, refuel: boolean): Promise<{ quote: LayerswapQuote; refuel?: LayerswapRefuel }> {
+  /** What `units` of `src`'s USDT would deliver at `dst` now, with gas there when `refuel`. Creates nothing. */
+  async quote(src: EvmChain, dst: Arrival, units: bigint, refuel: boolean): Promise<{ quote: LayerswapQuote; refuel?: LayerswapRefuel }> {
     const q = new URLSearchParams({
       source_network: NETWORKS[src.id]!,
       source_token: src.usdt,
-      destination_network: NETWORKS[dst.id]!,
+      destination_network: dst.network,
       destination_token: dst.usdt,
       amount: decimalText(units, src.decimals),
       use_deposit_address: "false",
@@ -332,7 +369,7 @@ export function sharedLayerswap(apiKey: string): LayerswapClient {
 
 export interface QuoteCheck {
   src: EvmChain;
-  dst: EvmChain;
+  dst: Arrival;
   units: bigint;
   refuel: boolean;
 }
@@ -344,8 +381,8 @@ export interface QuoteCheck {
  */
 export function checkQuote(q: LayerswapQuote, refuel: LayerswapRefuel | undefined, c: QuoteCheck): { receiveUnits: bigint; costUnits: bigint; refuelUnits?: bigint; refuelCostUnits?: bigint } {
   const refuse = (why: string) => new UserError(`Layerswap's quote failed Bitdrum's check (${why}). Nothing was sent.`);
-  if (q.sourceNetwork !== NETWORKS[c.src.id] || q.destinationNetwork !== NETWORKS[c.dst.id]) throw refuse("it's for other networks");
-  if (!same(q.sourceToken.contract, c.src.usdt) || !same(q.destinationToken.contract, c.dst.usdt)) throw refuse("it's for another token");
+  if (q.sourceNetwork !== NETWORKS[c.src.id] || q.destinationNetwork !== c.dst.network) throw refuse("it's for other networks");
+  if (!same(q.sourceToken.contract, c.src.usdt) || !sameThere(c.dst, q.destinationToken.contract, c.dst.usdt)) throw refuse("it's for another token");
   if (q.sourceToken.decimals !== c.src.decimals || q.destinationToken.decimals !== c.dst.decimals) throw refuse("its token details don't match");
   const asked = toMicro(c.units, c.src.decimals);
   if (q.requestedMicro !== asked) throw refuse("it's for a different amount");
@@ -354,7 +391,7 @@ export function checkQuote(q: LayerswapQuote, refuel: LayerswapRefuel | undefine
   let refuelCostUnits: bigint | undefined;
   if (c.refuel) {
     const native = refuel !== undefined && (refuel.token.contract === null || same(refuel.token.contract, ZeroAddress));
-    if (!refuel || !native || refuel.network !== NETWORKS[c.dst.id] || refuel.units === 0n) throw refuse("it leaves out the gas for the other network");
+    if (!refuel || !native || refuel.network !== c.dst.network || refuel.units === 0n) throw refuse("it leaves out the gas for the other network");
     if (q.refuelInSourceMicro === 0n || q.refuelInSourceMicro > MAX_REFUEL_MICRO) throw refuse("its gas for the other network costs too much");
     refuelUnits = refuel.units;
     refuelCostUnits = toUnits(q.refuelInSourceMicro, c.src.decimals);
@@ -364,7 +401,7 @@ export function checkQuote(q: LayerswapQuote, refuel: LayerswapRefuel | undefine
   const spent = q.receiveMicro + q.refuelInSourceMicro;
   if (spent > asked) throw refuse("its amounts don't add up");
   const cost = asked - spent;
-  if (cost > (asked * MAX_COST_BPS) / 10_000n + MAX_COST_FLAT_MICRO) throw refuse("it costs more than Bitdrum allows");
+  if (cost > (asked * MAX_COST_BPS) / 10_000n + (c.dst.evm ? MAX_COST_FLAT_MICRO : MAX_COST_FLAT_SOLANA_MICRO)) throw refuse("it costs more than Bitdrum allows");
   return { receiveUnits: toUnits(q.receiveMicro, c.dst.decimals), costUnits: toUnits(cost, c.src.decimals), ...(refuelUnits ? { refuelUnits, refuelCostUnits } : {}) };
 }
 
@@ -383,10 +420,10 @@ export function checkCreated(created: LayerswapCreated, c: CreatedCheck): string
   const refuse = (why: string) => new UserError(`Layerswap's answer failed Bitdrum's check (${why}). Nothing was sent.`);
   const s = created.swap;
   if (s.status !== "user_transfer_pending") throw refuse("it isn't waiting for the deposit");
-  if (s.sourceNetwork !== NETWORKS[c.src.id] || s.destinationNetwork !== NETWORKS[c.dst.id]) throw refuse("it's for other networks");
-  if (!same(s.sourceToken.contract, c.src.usdt) || !same(s.destinationToken.contract, c.dst.usdt)) throw refuse("it's for another token");
+  if (s.sourceNetwork !== NETWORKS[c.src.id] || s.destinationNetwork !== c.dst.network) throw refuse("it's for other networks");
+  if (!same(s.sourceToken.contract, c.src.usdt) || !sameThere(c.dst, s.destinationToken.contract, c.dst.usdt)) throw refuse("it's for another token");
   if (s.requestedMicro !== toMicro(c.units, c.src.decimals)) throw refuse("it's for a different amount");
-  if (!same(s.destinationAddress, c.wallet)) throw refuse("it pays a different address");
+  if (!sameThere(c.dst, s.destinationAddress, c.dst.address)) throw refuse("it pays a different address");
   if (s.sourceAddress !== null && !same(s.sourceAddress, c.wallet)) throw refuse("it expects the deposit from a different address");
   const { receiveUnits } = checkQuote(created.quote, created.refuel, c);
   if (receiveUnits < c.minReceiveUnits) throw refuse("it delivers less than you approved");
@@ -422,41 +459,62 @@ export class LayerswapBridge implements BridgeApi {
   private readonly depositWaitMs: number;
   private readonly log?: (msg: string) => void;
   private readonly wallets: "all" | readonly string[];
+  private readonly solana?: SolanaArrival;
 
   constructor(
     private readonly evm: EvmUsdt,
     private readonly client: LayerswapClient,
-    opts: { wallets: "all" | readonly string[]; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void },
+    opts: { wallets: "all" | readonly string[]; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; solana?: SolanaArrival },
   ) {
     this.wallets = opts.wallets;
     this.pollMs = opts.pollMs ?? 1_500;
     this.depositWaitMs = opts.depositWaitMs ?? DEPOSIT_WAIT_MS;
     this.log = opts.log;
+    this.solana = opts.solana;
+  }
+
+  /** The same moves, plus moves to this wallet's own Solana address. */
+  toSolana(arrival: SolanaArrival): LayerswapBridge {
+    return new LayerswapBridge(this.evm, this.client, { wallets: this.wallets, pollMs: this.pollMs, depositWaitMs: this.depositWaitMs, ...(this.log ? { log: this.log } : {}), solana: arrival });
   }
 
   private allowed(): void {
     if (this.wallets !== "all" && !this.wallets.includes(this.evm.address)) throw new UserError("Moving USDT between networks isn't available on this wallet yet.");
   }
 
-  private route(from: string, to: string): { src: EvmChain; dst: EvmChain } {
+  private route(from: string, to: string): { src: EvmChain; dst: Arrival } {
     const f = from.trim().toLowerCase();
     const t = to.trim().toLowerCase();
-    if (!NETWORKS[f] || !NETWORKS[t]) throw new UserError("USDT moves between Celo (celo) and BNB Smart Chain (bsc).");
+    if (t === "solana" || f === "solana") {
+      if (!this.solana) throw new UserError("Moving USDT to Solana isn't available on this wallet.");
+      if (!NETWORKS[f]) throw new UserError("Moves to Solana start from Celo (celo) or BNB Smart Chain (bsc). Bitdrum doesn't move USDT away from Solana.");
+      const src = this.evm.chains.find((c) => c.id === f);
+      if (!src) throw new UserError("Moving USDT to Solana from there needs that network, and this server doesn't have it on.");
+      return { src, dst: solanaArrival(this.solana) };
+    }
+    if (!NETWORKS[f] || !NETWORKS[t]) throw new UserError(this.solana ? "USDT moves between Celo (celo) and BNB Smart Chain (bsc), and from either to Solana (solana)." : "USDT moves between Celo (celo) and BNB Smart Chain (bsc).");
     if (f === t) throw new UserError("Moving USDT needs two different networks: celo and bsc.");
     const src = this.evm.chains.find((c) => c.id === f);
     const dst = this.evm.chains.find((c) => c.id === t);
     if (!src || !dst) throw new UserError("Moving USDT needs Celo and BNB Smart Chain, and this server doesn't have both on.");
-    return { src, dst };
+    return { src, dst: evmArrival(dst, this.evm.address) };
   }
 
   /**
-   * Whether the wallet would be stuck on `dst` without a little of its gas
+   * Whether the wallet would be stuck at `dst` without a little of its gas
    * coin. Celo takes USDT for its fees; BNB Smart Chain takes only BNB, and the
-   * Busha route spends it on the swap and the payout.
+   * Busha route spends it on the swap and the payout. Solana takes only SOL,
+   * which its swaps spend on fees and on opening token accounts.
    */
-  private async needsGas(dst: EvmChain): Promise<boolean> {
-    if (dst.feeCurrency) return false;
-    const [native, budget] = await Promise.all([this.evm.rpcFor(dst).balance(this.evm.address), this.evm.gasBudget(dst.id, ARRIVAL_GAS, "native")]);
+  private async needsGas(dst: Arrival): Promise<boolean> {
+    if (!dst.evm) {
+      const held = await this.solana!.lamports().catch(() => {
+        throw new UserError("Couldn't read this wallet's SOL on Solana. Nothing was sent. Try again in a minute.");
+      });
+      return held < SOLANA_GAS_FLOOR;
+    }
+    if (dst.evm.feeCurrency) return false;
+    const [native, budget] = await Promise.all([this.evm.rpcFor(dst.evm).balance(this.evm.address), this.evm.gasBudget(dst.evm.id, ARRIVAL_GAS, "native")]);
     return native < budget.maxFee;
   }
 
@@ -466,7 +524,25 @@ export class LayerswapBridge implements BridgeApi {
     const units = moveUnits(input.amount, src.decimals);
     const refuel = await this.needsGas(dst);
     const { quote, refuel: gas } = await this.client.quote(src, dst, units, refuel);
-    return { src, dst, units, refuel, ...checkQuote(quote, gas, { src, dst, units, refuel }) };
+    const checked = checkQuote(quote, gas, { src, dst, units, refuel });
+    const refuelWorthUsd = !dst.evm && checked.refuelUnits !== undefined ? await this.refuelWorth(checked.refuelUnits, checked.refuelCostUnits!, src) : undefined;
+    return { src, dst, units, refuel, ...checked, refuelWorthUsd };
+  }
+
+  /**
+   * What the SOL a move buys is worth at CoinGecko's price, refusing SOL worth
+   * well under the USDT it costs. Undefined when CoinGecko doesn't answer: the
+   * 1 USDT cap on that cost still holds.
+   */
+  private async refuelWorth(units: bigint, costUnits: bigint, src: EvmChain): Promise<number | undefined> {
+    const price = await this.solana!.solPrice().catch(() => undefined);
+    if (price === undefined || !Number.isFinite(price) || price <= 0) return undefined;
+    const worth = (Number(units) / 1e18) * price;
+    const cost = Number(costUnits) / 10 ** src.decimals;
+    if (worth < cost * MIN_REFUEL_WORTH) {
+      throw new UserError(`Layerswap's quote failed Bitdrum's check (the SOL it adds for fees is worth about $${worth.toFixed(2)} at CoinGecko's price, but costs ${cost.toFixed(2)} USDT). Nothing was sent.`);
+    }
+    return Math.round(worth * 100) / 100;
   }
 
   async preview(input: BridgeQuoteInput): Promise<BridgePreview> {
@@ -516,12 +592,14 @@ export class LayerswapBridge implements BridgeApi {
     return {
       from: p.src.id,
       to: p.dst.id,
+      ...(p.dst.evm ? {} : { toAddress: p.dst.address }),
       sendUnits: p.units,
       receiveUnits: p.receiveUnits,
       minReceiveUnits: floorMicro((p.receiveUnits * MIN_RECEIVE_BPS) / 10_000n, p.dst.decimals),
       refuel: p.refuel,
       layerswapFeeUnits: p.costUnits,
       ...(p.refuelUnits ? { refuelUnits: p.refuelUnits, refuelCostUnits: p.refuelCostUnits } : {}),
+      ...(p.refuelWorthUsd !== undefined ? { refuelWorthUsd: p.refuelWorthUsd } : {}),
       maxFee: fee.maxFee,
       feeIn: fee.feeIn,
       feeAsset: fee.feeAsset,
@@ -536,17 +614,19 @@ export class LayerswapBridge implements BridgeApi {
   async execute(id: string, plan: BridgePlan, note: (p: BridgeProgress) => void): Promise<BridgeProgress> {
     this.allowed();
     const { src, dst } = this.route(plan.from, plan.to);
+    // A move to Solana runs only to the address the human saw.
+    if (!dst.evm && plan.toAddress !== dst.address) throw new UserError("This move was approved for a different Solana address. Nothing was sent. Quote again.");
     const me = this.evm.address;
     // Checked before anything is created: a wallet that can't fund the deposit as approved gets no swap at Layerswap.
     await this.fundable(src, plan);
     const created = await this.client.createSwap({
       source_network: NETWORKS[src.id],
       source_token: src.usdt,
-      destination_network: NETWORKS[dst.id],
+      destination_network: dst.network,
       destination_token: dst.usdt,
       amount: Number(decimalText(plan.sendUnits, src.decimals)),
       source_address: me,
-      destination_address: me,
+      destination_address: dst.address,
       refund_address: me,
       reference_id: id,
       refuel: plan.refuel,
@@ -590,6 +670,13 @@ export class LayerswapBridge implements BridgeApi {
       .reduce((sum, l) => sum + BigInt(l.data), 0n);
   }
 
+  /** How much USDT a delivery paid this wallet at `dst`, read from that chain. Undefined: no record of it yet. Zero: it failed or paid elsewhere. */
+  private async arrived(dst: Arrival, tx: string): Promise<bigint | undefined> {
+    if (dst.evm) return TX_HASH.test(tx) ? this.paidHere(dst.evm, tx) : undefined;
+    if (!SOLANA_SIGNATURE.test(tx)) return undefined;
+    return (await this.solana!.received(tx).catch(() => undefined))?.usdt;
+  }
+
   /** Where a move stands. Undefined: its deposit never had a transaction, so no USDT left. */
   async settle(id: string, plan: BridgePlan, layerswapId: string | null, waitMs = 0): Promise<BridgeProgress | undefined> {
     const key = `${id}-deposit`;
@@ -618,7 +705,7 @@ export class LayerswapBridge implements BridgeApi {
     if (ls.status === "completed") {
       const out = hashOf("output");
       if (!out) return { status: "bridging" };
-      const got = await this.paidHere(dst, out);
+      const got = await this.arrived(dst, out);
       if (got === undefined) return { status: "bridging", output_tx: out };
       if (got === 0n) {
         return { status: "stuck", output_tx: out, error: `Layerswap says it delivered, but its transaction paid this wallet nothing on ${dst.name}. Ask Layerswap's support about it, with the Layerswap id and the deposit transaction.` };
@@ -634,7 +721,7 @@ export class LayerswapBridge implements BridgeApi {
     }
     if (ls.status === "refunded") {
       const back = hashOf("refund");
-      const got = back ? await this.paidHere(src, back) : undefined;
+      const got = back && TX_HASH.test(back) ? await this.paidHere(src, back) : undefined;
       if (!back || got === undefined) return { status: "refund_pending", ...(back ? { refund_tx: back } : {}), error: `Layerswap couldn't deliver this and is returning the USDT to this wallet on ${src.name}.` };
       return { status: "refunded", refund_tx: back, refunded_units: got.toString(), error: `Layerswap couldn't deliver this and returned the USDT to this wallet on ${src.name}, minus its network fee.` };
     }

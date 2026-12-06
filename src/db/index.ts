@@ -294,6 +294,10 @@ export interface BridgeRow {
   refuel_units: string | null;
   /** What that costs, in base units of `from_chain`'s USDT. */
   refuel_cost_units: string | null;
+  /** SOL bought for fees on Solana: its dollar value at CoinGecko's price when quoted. */
+  refuel_worth_usd?: number | null;
+  /** Where it arrives when that isn't this same address: the wallet's own Solana address. */
+  to_address?: string | null;
   /** 18-decimal units of the fee asset. */
   max_fee: string;
   fee_in: string;
@@ -496,6 +500,8 @@ CREATE TABLE IF NOT EXISTS bridges (
   refuel               INTEGER NOT NULL,
   refuel_units         TEXT,
   refuel_cost_units    TEXT,
+  refuel_worth_usd     REAL,
+  to_address           TEXT,
   max_fee              TEXT NOT NULL,
   fee_in               TEXT NOT NULL,
   status               TEXT NOT NULL,
@@ -674,6 +680,9 @@ export class Store {
     const swapColumns = this.db.prepare("PRAGMA table_info(swaps)").all() as Array<{ name: string }>;
     if (!swapColumns.some((c) => c.name === "venue")) this.db.exec("ALTER TABLE swaps ADD COLUMN venue TEXT NOT NULL DEFAULT 'textile'");
     if (!swapColumns.some((c) => c.name === "route")) this.db.exec("ALTER TABLE swaps ADD COLUMN route TEXT");
+    const bridgeColumns = this.db.prepare("PRAGMA table_info(bridges)").all() as Array<{ name: string }>;
+    if (!bridgeColumns.some((c) => c.name === "refuel_worth_usd")) this.db.exec("ALTER TABLE bridges ADD COLUMN refuel_worth_usd REAL");
+    if (!bridgeColumns.some((c) => c.name === "to_address")) this.db.exec("ALTER TABLE bridges ADD COLUMN to_address TEXT");
     // A receipt's finish time, set when a row first completes. Rows that completed before it existed take their last update.
     for (const table of ["swaps", "bridges", "naira_payouts"] as const) {
       const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;

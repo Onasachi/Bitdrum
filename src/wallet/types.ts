@@ -216,7 +216,7 @@ export interface SwapApi {
 }
 
 export interface BridgeQuoteInput {
-  /** Bitdrum chain ids: celo or bsc. */
+  /** Bitdrum chain ids: celo or bsc. `to` may also be solana, this wallet's own Solana address, when it has one. */
   from: string;
   to: string;
   /** USDT leaving `from`. */
@@ -240,6 +240,8 @@ export interface BridgePlan {
   /** 18-decimal units of the fee asset. */
   maxFee: bigint;
   feeIn: FeeChoice;
+  /** Where it arrives when that isn't this same address: the wallet's own Solana address. */
+  toAddress?: string;
 }
 
 export interface BridgeQuoteResult extends BridgePlan {
@@ -249,6 +251,8 @@ export interface BridgeQuoteResult extends BridgePlan {
   /** With refuel: the gas coin that arrives on `to` (18-decimal units), and the USDT it costs. */
   refuelUnits?: bigint;
   refuelCostUnits?: bigint;
+  /** With SOL bought for fees: what it's worth in dollars at CoinGecko's price, when CoinGecko answered. */
+  refuelWorthUsd?: number;
   feeAsset: string;
 }
 
@@ -286,6 +290,24 @@ export interface BridgeApi {
   settle(id: string, plan: BridgePlan, layerswapId: string | null): Promise<BridgeProgress | undefined>;
   /** This wallet's gas coin on a network moves reach, in 18-decimal units: the gas a move buys can land after its USDT. */
   gasOn(chain: string): Promise<bigint>;
+  /** The same moves, plus moves to this wallet's own Solana address. */
+  toSolana?(arrival: SolanaArrival): BridgeApi;
+}
+
+/**
+ * This wallet's own Solana address, as the far end of a move from Celo or BNB
+ * Smart Chain: Layerswap delivers Solana USDT there, and SOL for its fees.
+ */
+export interface SolanaArrival {
+  readonly address: string;
+  /** Solana USDT's mint. */
+  readonly usdt: string;
+  /** SOL this wallet holds, in lamports. */
+  lamports(): Promise<bigint>;
+  /** What a transaction paid this wallet: USDT base units and lamports. Undefined: no record of it yet. Zeros: it failed or paid elsewhere. */
+  received(signature: string): Promise<{ usdt: bigint; lamports: bigint } | undefined>;
+  /** SOL's price in dollars at CoinGecko. Undefined when it can't be had. */
+  solPrice(): Promise<number | undefined>;
 }
 
 /** A Nigerian bank Busha can pay out to. */

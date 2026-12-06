@@ -80,7 +80,11 @@ Bitdrum refuses to buy a token whose issuer can freeze it, one CoinGecko flags a
 
 `quote_solana_swap` prices a swap through [Jupiter](https://jup.ag) and holds it to CoinGecko's market price: Bitdrum refuses a route that pays more than 2% under what CoinGecko's prices say the same amount is worth. You approve with Face ID the amount, a minimum 1% under the quote, the market rate and the token check. Bitdrum then takes a fresh route held to that minimum, and checks the transaction Jupiter builds instruction by instruction before signing it. The transaction may only spend the approved amount from your account, pay your own account at least the minimum, open your own token accounts, wrap exactly the SOL being sold, and take no platform fee. Bitdrum then simulates it on Solana and checks what it would do to your balances. Only then does it sign and send it, and the receipt links the transaction on Solscan.
 
-Solana's network fees are paid in SOL, so a wallet needs a little SOL first, even to swap other tokens. With `COINGECKO_API_KEY`, Bitdrum uses CoinGecko's paid API. Without one, or once the key stops working, it uses GeckoTerminal's free API, which serves the same on-chain data. Solana is off until you set `BITDRUM_SOLANA`. Wallets that sign only in your browser (`BITDRUM_SELF_CUSTODY`) don't get Solana yet.
+Solana's network fees are paid in SOL, so a wallet needs a little SOL first, even to swap other tokens.
+
+With moves between networks on (`BITDRUM_BRIDGE`), `quote_bridge` with `to: solana` funds the Solana address from USDT on Celo or BNB Smart Chain, through [Layerswap](https://layerswap.io). The USDT arrives there as Solana USDT. When the wallet holds less than 0.005 SOL, about 0.50 USDT of the amount arrives as SOL for fees, and Bitdrum refuses that SOL if CoinGecko's price values it at under 90% of what it costs. You approve the amount, the least that arrives, the SOL and your Solana address with Face ID. Bitdrum checks the swap Layerswap creates and its deposit before sending any USDT, and reads what arrived from Solana itself. Layerswap's fee to Solana was about 0.18 USDT plus 0.2% from Celo in December 2026, and 0.11 USDT more with SOL for fees. Bitdrum doesn't move USDT away from Solana.
+
+With `COINGECKO_API_KEY`, Bitdrum uses CoinGecko's paid API. Without one, or once the key stops working, it uses GeckoTerminal's free API, which serves the same on-chain data. Solana is off until you set `BITDRUM_SOLANA`. Wallets that sign only in your browser (`BITDRUM_SELF_CUSTODY`) don't get Solana yet.
 
 ### Naira payouts, through Textile and Busha
 
@@ -346,8 +350,10 @@ Bitdrum existed before this hackathon: its first commit is from 29 October 2026.
   - `check.ts` is the token check;
   - `swap.ts` is the swap engine;
   - `service.ts` holds the views, approval screen and receipts;
-  - `with-solana.ts` adds Solana to the wallet.
+  - `with-solana.ts` adds Solana to the wallet;
+  - `arrival.ts` is the Solana end of a move from Celo or BNB Smart Chain.
 - The tools `check_solana_token`, `quote_solana_swap`, `solana_swap` and `solana_swap_status`; `fund_wallet` method `solana`; the Solana part of `get_balance`; and receipts for Solana swaps (`ss_…`).
+- Moves from Celo or BNB Smart Chain to the Solana address (`quote_bridge` with `to: solana`), with SOL for fees: the Solana destination in `src/wallet/layerswap.ts`, added on 6 December 2026.
 - The `solana_swaps` table, the `BITDRUM_SOLANA` setting, and the wiring in `src/wallet/index.ts`, `src/payments.ts`, `src/server.ts`, `src/guide.ts`, the home page and the privacy page.
 - Tests: `test/solana.test.ts`, `test/solana-swap.test.ts`, and real Jupiter transactions in `test/fixtures/solana/`.
 - Every commit for it starts with "Solana" (`git log --grep '^Solana'`).
@@ -362,17 +368,19 @@ Bitdrum existed before this hackathon: its first commit is from 29 October 2026.
 - Every token bought gets CoinGecko's token data: liquidity, top pools, holders, GeckoTerminal score and honeypot flag.
 - Search by name finds the token's mint.
 - Balances are priced with it.
+- The SOL a move to Solana buys for fees is valued at CoinGecko's price, and refused when it's worth under 90% of what it costs.
 
 **How it uses Solana:**
 - Each wallet has its own Solana address.
 - A swap is a Jupiter transaction that this wallet signs and sends on Solana mainnet, after Bitdrum has checked and simulated it.
 - Mint and freeze authorities are read from Solana itself.
+- USDT moved from Celo or BNB Smart Chain arrives at the wallet's Solana address, and Bitdrum reads the delivery from Solana before calling it done.
 
 **To try it:**
 1. Add the connector `https://bitdrum.xyz/mcp` in Claude.
 2. Create a wallet with your passkey.
 3. Ask "Is BONK safe to buy?". The check needs no funds.
-4. To swap, ask for your Solana address, send it a little SOL and a few USDC, then ask "Swap 2 USDC for BONK" and approve with Face ID.
+4. To swap, ask for your Solana address, send it a little SOL and a few USDC, then ask "Swap 2 USDC for BONK" and approve with Face ID. If your USDT is on Celo, ask "Move 5 USDT from Celo to Solana" first: it arrives with SOL for fees.
 
 ## Back up your wallet
 

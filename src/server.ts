@@ -344,10 +344,13 @@ export function createServer(rt: Runtime): McpServer {
       "quote_bridge",
       "Price moving this wallet's own USDT between Celo (celo) and BNB Smart Chain (bsc), through Layerswap. Moves nothing. The USDT arrives at this same wallet's address on the other network, usually within a minute. " +
         "For a Naira payout, don't move it first: quote_naira_payout with amount_usdt and chain celo moves it as part of the payout, under one approval. When the wallet holds too little BNB for network fees there, part of the amount (about 0.50 USDT) arrives as BNB. " +
+        (solana
+          ? "It also moves USDT from either network to this wallet's own Solana address (to: solana), as Solana USDT. When the wallet holds less than 0.005 SOL, about 0.50 USDT of the amount arrives as SOL for Solana's fees, valued at CoinGecko's price. Layerswap's fee to Solana is about 0.18 USDT plus 0.2% from Celo. "
+          : "") +
         "Returns a bridge_id to start with `bridge`.",
       {
         from: z.enum(["celo", "bsc"]).describe("The network holding the USDT now"),
-        to: z.enum(["celo", "bsc"]).describe("The network to move it to"),
+        to: (solana ? z.enum(["celo", "bsc", "solana"]) : z.enum(["celo", "bsc"])).describe(solana ? "The network to move it to: celo, bsc, or solana (this wallet's own Solana address)" : "The network to move it to"),
         amount: z.number().positive().describe("USDT to move, up to six decimals. Layerswap's fee comes out of this"),
       },
       (a) => s.quoteBridge(a),
