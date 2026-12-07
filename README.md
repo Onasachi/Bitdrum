@@ -12,7 +12,7 @@ It runs on two stacks: [Breez SDK – Spark](https://sdk-doc-spark.breez.technol
 https://bitdrum.xyz/mcp
 ```
 
-Built for the Bitcoin Build-a-thon 2026, Track 1 (Greenfield). Its Solana token checks and swaps were added for [Long Tail](https://superteam.fun/earn/hackathon/long-tail), CoinGecko and Superteam's Solana hackathon: see [what's new for Long Tail](#long-tail-hackathon-coingecko--superteam-115-december-2026).
+Built for the Bitcoin Build-a-thon 2026, Track 1 (Greenfield). Its Solana token checks and swaps were added for [Long Tail](https://superteam.fun/earn/hackathon/long-tail), CoinGecko and Superteam's Solana hackathon: see [what's new for Long Tail](#long-tail-hackathon-coingecko--superteam-115-december-2026) and the [2-minute demo](https://youtu.be/_gh0NQbx4-Y).
 
 ## Three balances: sats, Bitcoin USD and USD₮
 
@@ -235,7 +235,7 @@ That 0.5% is charged by Breez under the partner program, not by this code. To se
 ### Local (stdio, full self-custody)
 
 ```sh
-git clone git@bitbucket.org:crackedstudios/bitdrum.git && cd bitdrum
+git clone https://github.com/Onasachi/Bitdrum.git && cd Bitdrum
 npm install && npm run build
 cp .env.example .env          # add BREEZ_API_KEY for mainnet
 node dist/cli.js setup        # creates your passkey wallet (regtest by default)
@@ -338,6 +338,8 @@ A misspelled `BITDRUM_*` variable (e.g. `BITDRUM__HOME`) stops the server with a
 
 ## Long Tail hackathon (CoinGecko × Superteam, 1–15 December 2026)
 
+**[Watch the 2-minute demo](https://youtu.be/_gh0NQbx4-Y)** · try it at [bitdrum.xyz](https://bitdrum.xyz) · connector `https://bitdrum.xyz/mcp`
+
 Bitdrum existed before this hackathon: its first commit is from 29 October 2026. For Long Tail we built one new, separate feature from 4 December 2026, for the **AI Agents** track: **Solana token checks and swaps, grounded in CoinGecko's data.** Claude is the agent. Bitdrum gives it tools whose every figure is traceable to CoinGecko or to Solana itself, and it refuses to trade where the data says the human could be trapped or overcharged.
 
 **What's new:**
@@ -363,20 +365,46 @@ Bitdrum existed before this hackathon: its first commit is from 29 October 2026.
 - passkey approvals and receipts;
 - the market check on Bitdrum's Celo and BNB Chain swaps, which already compared prices with CoinGecko's free public API.
 
-**How it uses CoinGecko:**
+### How CoinGecko API is used
+
+Bitdrum calls four endpoints of [CoinGecko's on-chain API](https://docs.coingecko.com/docs/querying-onchain-data), all from `src/solana/coingecko.ts`:
+
+| Endpoint | What Bitdrum reads | What it decides |
+|---|---|---|
+| Search Pools: `/onchain/search/pools?query=…&network=solana&include=base_token` | the matching pools' base tokens, and whether CoinGecko lists each (`coingecko_coin_id`) | which tokens a name could mean, listed ones first |
+| Token Data: `/onchain/networks/solana/tokens/{mint}?include=top_pools` | `price_usd`, `total_reserve_in_usd` (the token's own liquidity) and the top pools | the order of name matches, and a refusal under $10,000 of liquidity |
+| Token Info: `/onchain/networks/solana/tokens/{mint}/info` | holders and the 10 largest's share, `gt_score`, `is_honeypot`, mint and freeze authority, developer holdings | refusals and warnings before a buy |
+| Token Price: `/onchain/simple/networks/solana/token_price/{mints}` | `token_prices` | the market rate every swap is held to, within 2%, plus balances and the value of the SOL a move buys for fees |
+
 - Every Solana swap is held to CoinGecko's on-chain prices.
 - Every token bought gets CoinGecko's token data: liquidity, top pools, holders, GeckoTerminal score and honeypot flag.
 - Search by name finds the token's mint.
 - Balances are priced with it.
 - The SOL a move to Solana buys for fees is valued at CoinGecko's price, and refused when it's worth under 90% of what it costs.
 
-**How it uses Solana:**
+With `COINGECKO_API_KEY`, the requests go to CoinGecko's paid API, `https://pro-api.coingecko.com/api/v3/onchain`. Without one, or once the key stops working, they go to GeckoTerminal's free API, which serves the same data.
+
+![The four CoinGecko endpoints Bitdrum calls, and the fields it reads from each](docs/long-tail/1-coingecko-endpoints.jpg)
+
+![Asked "Is BONK safe to buy?", Bitdrum ranks the real BONK first and flags a lookalike that CoinGecko's pool search credits with $1.74M](docs/long-tail/2-search-lookalike.jpg)
+
+![The real BONK's check: mint and freeze authority from Solana; liquidity, holders and score from CoinGecko](docs/long-tail/3-token-check.jpg)
+
+<sub>Stills from the demo video, with real figures from 6 December 2026. Data provided by [CoinGecko](https://www.coingecko.com/en/api).</sub>
+
+### How Solana is used
+
 - Each wallet has its own Solana address.
 - A swap is a Jupiter transaction that this wallet signs and sends on Solana mainnet, after Bitdrum has checked and simulated it.
 - Mint and freeze authorities are read from Solana itself.
 - USDT moved from Celo or BNB Smart Chain arrives at the wallet's Solana address, and Bitdrum reads the delivery from Solana before calling it done.
 
-**To try it:**
+![Swapping 2 USDT for BONK: Jupiter's quote is 0.10% under CoinGecko's price, and five checks pass before the passkey approval](docs/long-tail/4-swap-checks.jpg)
+
+<sub>From the demo video: the real swap of 6 December 2026. Price data by [CoinGecko](https://www.coingecko.com/en/api).</sub>
+
+### To try it
+
 1. Add the connector `https://bitdrum.xyz/mcp` in Claude.
 2. Create a wallet with your passkey.
 3. Ask "Is BONK safe to buy?". The check needs no funds.
