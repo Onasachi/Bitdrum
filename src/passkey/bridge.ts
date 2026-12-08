@@ -68,7 +68,7 @@ export interface Prompt {
  * `approve` runs an assertion over a challenge from Node and returns it signed, with the PRF output.
  * `passphrase` asks the human to type their wallet passphrase (mnemonic mode) and returns it.
  * `senderDetails` shows the form for a Naira payout's sender. What the human types is never part of a job.
- * `identityCheck` leads to Busha's ID check. Its link is never part of a job: only a checked answer gets it.
+ * `identityCheck` leads to Busha's or Self's ID check. Its link is never part of a job: only a checked answer gets it.
  * `sign` (self-custodial wallets) asks the page that approved a payment to sign one step of it with keys only that page holds.
  */
 export type BridgeMethod = "deriveSeeds" | "createPasskey" | "createNative" | "approve" | "passphrase" | "isSupported" | "show" | "redirect" | "senderDetails" | "identityCheck" | "sign";
@@ -78,6 +78,8 @@ export interface PageReply {
   open: string;
   /** Plain text for the human, such as why a provider said no. */
   notes: string[];
+  /** Whose check the link opens: Busha's (the default) or Self's. */
+  via?: "Busha" | "Self";
 }
 
 /**

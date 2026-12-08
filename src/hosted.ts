@@ -10,6 +10,7 @@ import { PasskeyKeys, approvalKeyHash, checkApproval, identifyPasskey, olderReco
 import type { RecoverySource } from "./passkey/recovery.js";
 import type { BillDesk } from "./bills.js";
 import type { CashbackProgram } from "./cashback.js";
+import type { SelfChecks } from "./identity/checks.js";
 import { createRuntime, log, type Runtime } from "./runtime.js";
 import type { WalletSource } from "./totals.js";
 import { passkeyDerivation } from "./wallet/index.js";
@@ -131,6 +132,8 @@ export interface HubOptions {
   cashback?: CashbackProgram;
   /** Bills that Cracked Studios pays for USDT, for every wallet it allows. */
   bills?: BillDesk;
+  /** Self's ID check, which every Paycrest payout needs. */
+  selfChecks?: SelfChecks;
 }
 
 interface Active {
@@ -207,8 +210,8 @@ export class Hub {
     this.slots++;
     try {
       const cashback = id === OWNER_ID ? undefined : this.opts.cashback;
-      const bills = this.opts.bills;
-      const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id), hostedUser: id }, { origin: this.opts.origin, signup, ...(cashback ? { cashback } : {}), ...(bills ? { bills } : {}) });
+      const { bills, selfChecks } = this.opts;
+      const rt = await createRuntime({ ...this.config, dataDir: this.userDir(id), hostedUser: id }, { origin: this.opts.origin, signup, ...(cashback ? { cashback } : {}), ...(bills ? { bills } : {}), ...(selfChecks ? { selfChecks } : {}) });
       if (rt.passkeys) this.bridges.set(rt.passkeys.bridge.sessionToken, rt.passkeys.bridge);
       this.active.set(id, { rt, lastUsed: Date.now(), onEvict: new Set() });
       return rt;

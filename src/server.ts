@@ -35,7 +35,7 @@ const SAFETY = "Only the human can approve payments; never invent, guess or rela
 /** Tools that reach the network, create invoices or prompt the human: limited per wallet (audit M9). */
 const COSTLY = new Set(["quote_payment", "pay", "fund_wallet", "set_limits", "add_payee", "list_payout_routes", "claim_deposit", "set_bitcoin_usd", "wallet_status", "get_started",
   "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits", "quote_swap", "swap", "swap_status",
-  "find_naira_bank", "naira_sender_details", "naira_verify_identity", "find_usdt_naira_bank", "compare_naira_routes", "quote_usdt_naira_payout", "quote_naira_payout", "naira_payout", "naira_payout_status",
+  "find_naira_bank", "naira_sender_details", "naira_verify_identity", "paycrest_verify_identity", "find_usdt_naira_bank", "compare_naira_routes", "quote_usdt_naira_payout", "quote_naira_payout", "naira_payout", "naira_payout_status",
   "quote_bridge", "bridge", "bridge_status", "bill_options", "quote_bill", "pay_bill", "bill_status",
   "check_solana_token", "quote_solana_swap", "solana_swap", "solana_swap_status"]);
 const CALLS_PER_MINUTE = 120;
@@ -391,6 +391,12 @@ export function createServer(rt: Runtime): McpServer {
       "Busha must verify the sender's identity before it pays a bank. Returns where that check stands. If it's needed, this opens a prompt on the human's Bitdrum page that leads to Busha's verification page for their ID and a selfie. Never ask for ID details or photos in chat: they go from the human's browser to Busha, and you never see them or the link.",
       {},
       () => s.nairaVerifyIdentity(ctx()),
+    );
+    tool(
+      "paycrest_verify_identity",
+      "Paycrest payouts (quote_usdt_naira_payout) need the sender to pass a one-time ID check with Self first. Returns where that check stands. If it's needed, this opens a prompt on the human's Bitdrum page that leads to Self: they scan the chip in their passport or national ID card with the Self app. Never ask for ID details or photos in chat: you never see them or the link, only whether the check passed.",
+      {},
+      () => s.paycrestVerifyIdentity(ctx()),
     );
     tool(
       "quote_naira_payout",

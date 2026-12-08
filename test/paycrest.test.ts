@@ -1,3 +1,4 @@
+import type { SelfCheckHooks } from "../src/identity/checks.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -191,12 +192,27 @@ async function setup(o: SetupOptions = {}) {
   const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000 }), evm, async () => ({}), o.swaps as never, o.busha as never, payouts);
   const store = new Store(path.join(dir, "payout.db"));
   const prompts: Prompt[] = [];
+  const paidOut: string[] = [];
+  const opened: unknown[] = [];
   const svc = new PaymentService({
     store, wallet: async () => wallet, approvalMode: "passkey", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [], autoApprove: true,
-    passkey: { approve: async (p: Prompt) => { prompts.push(p); if (o.decline) throw new UserError("The human declined."); } },
-    ...(o.selfCheck === "unavailable" ? {} : { paycrestIdentity: typeof o.selfCheck === "function" ? o.selfCheck : async () => true }),
+    passkey: {
+      approve: async (p: Prompt) => { prompts.push(p); if (o.decline) throw new UserError("The human declined."); },
+      openIdentityCheck: async (p: Prompt, page: () => Promise<unknown>) => { prompts.push(p); opened.push(await page()); },
+    },
+    ...(o.selfCheck === "unavailable" ? {} : { paycrestIdentity: selfHooks(typeof o.selfCheck === "function" ? o.selfCheck : async () => true, paidOut) }),
   });
-  return { chain, c, evm, api, payouts, wallet, store, prompts, svc, dir, id };
+  return { chain, c, evm, api, payouts, wallet, store, prompts, svc, dir, id, paidOut, opened };
+}
+
+/** Self's check, as the payment service sees it. */
+function selfHooks(passed: () => Promise<boolean>, paidOut: string[]): SelfCheckHooks {
+  return {
+    passed,
+    state: async () => ((await passed()) ? { state: "verified" } : { state: "none" }),
+    link: async () => "https://self.xyz/verify/test",
+    paidOut: (id) => void paidOut.push(id),
+  };
 }
 
 type S = Awaited<ReturnType<typeof setup>>;
@@ -236,13 +252,29 @@ describe("Self's ID check, which every Paycrest payout needs", () => {
     expect(everything(s)).not.toContain("po_");
   });
 
+  it("records each Paycrest payout against the verified sender when it starts", async () => {
+    const s = await setup({});
+    const { q } = await start(s);
+    expect(s.paidOut).toEqual([q.payout_id]);
+  });
+
+  it("asks for Self's check through the passkey page when it's needed", async () => {
+    const s = await setup({ selfCheck: async () => false });
+    const out = (await s.svc.paycrestVerifyIdentity()) as View;
+    expect(out).toMatchObject({ verified: false, status: "opened" });
+    // The link goes to the page that answered with the passkey, never to the agent.
+    expect(JSON.stringify(out)).not.toContain("self.xyz");
+    expect(s.opened).toEqual([{ open: "https://self.xyz/verify/test", notes: [], via: "Self" }]);
+    expect(s.prompts.at(-1)?.title).toBe("Verify your identity with Self");
+  });
+
   it("checks again when the approved payout starts, and sends nothing without it", async () => {
     let passed = true;
     const s = await setup({ selfCheck: async () => passed });
     const q = (await s.svc.quoteUsdtNairaPayout(req(s))) as View;
     passed = false;
     const out = (await s.svc.nairaPayout(q.payout_id)) as unknown as View;
-    expect(out).toMatchObject({ status: "failed", error: expect.stringMatching(/hasn't passed it yet\. Nothing was sent\./) });
+    expect(out).toMatchObject({ status: "failed", error: expect.stringMatching(/hasn't passed it .*Nothing was sent\./) });
     expect(s.api.created()).toHaveLength(0);
     expect(s.chain.sent).toHaveLength(0);
   });

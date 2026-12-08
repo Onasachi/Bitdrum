@@ -49,8 +49,11 @@ export interface AppConfig {
   nairaPayouts?: boolean;
   /** Bitdrum's fee on Naira payouts. Off until BITDRUM_NAIRA_FEE_ADDRESS names the wallet that collects it. */
   nairaFee?: NairaFeePolicy;
-  /** USDT to Nigerian banks through Paycrest, for every wallet or only those listed. `apiSecret` turns on its webhook. */
-  paycrest?: { apiKey: string; apiSecret?: string; wallets: "all" | string[] };
+  /**
+   * USDT to Nigerian banks through Paycrest, for every wallet or only those listed. `apiSecret` turns on its webhook.
+   * `self` is the sender's ID check with Self (SELF_API_KEY, SELF_FLOW_ID, SELF_WEBHOOK_SECRET), which every Paycrest payout needs.
+   */
+  paycrest?: { apiKey: string; apiSecret?: string; wallets: "all" | string[]; self?: { apiKey: string; flowId: string; webhookSecret: string } };
   /** Moves USDT between Celo and BNB Smart Chain through Layerswap, for every wallet or only those listed. Mainnet only. */
   bridge?: { apiKey: string; wallets: "all" | string[] };
   /**
@@ -364,7 +367,20 @@ function paycrestConfig(env: NodeJS.ProcessEnv, nairaOn: boolean, chains: readon
     }
   }
   const apiSecret = env.PAYCREST_API_SECRET?.trim();
-  return { apiKey, ...(apiSecret ? { apiSecret } : {}), wallets };
+  const self = selfCheckConfig(env);
+  return { apiKey, ...(apiSecret ? { apiSecret } : {}), wallets, ...(self ? { self } : {}) };
+}
+
+/** Self's ID check for the Paycrest route: all three settings, or none. The webhook alone carries the document's code. */
+function selfCheckConfig(env: NodeJS.ProcessEnv): NonNullable<AppConfig["paycrest"]>["self"] {
+  const apiKey = env.SELF_API_KEY?.trim();
+  const flowId = env.SELF_FLOW_ID?.trim();
+  const webhookSecret = env.SELF_WEBHOOK_SECRET?.trim();
+  if (!apiKey && !flowId && !webhookSecret) return undefined;
+  if (!apiKey || !flowId || !webhookSecret) throw new Error("Set all of SELF_API_KEY, SELF_FLOW_ID and SELF_WEBHOOK_SECRET for Self's ID check, or none.");
+  if (!/^sk_(test|live)_/.test(apiKey)) throw new Error("SELF_API_KEY must start with sk_live_ or sk_test_.");
+  if (!webhookSecret.startsWith("whsec_")) throw new Error("SELF_WEBHOOK_SECRET must start with whsec_.");
+  return { apiKey, flowId, webhookSecret };
 }
 
 function tronUsdtConfig(env: NodeJS.ProcessEnv, network: Network): AppConfig["tronUsdt"] {

@@ -76,13 +76,14 @@
 <main class="wrap">
   <p class="eyebrow">Legal</p>
   <h1 class="display">Privacy policy</h1>
-  <p class="updated">Last updated 6 December 2026</p>
+  <p class="updated">Last updated 8 December 2026</p>
 
   <section class="short">
     <h2>The short version</h2>
     <ul>
       <li>Your wallet key comes from your passkey and is never saved. While your wallet is unlocked, our server holds it in memory to sign payments.</li>
       <li>We ask for your name, email, phone, date of birth and home address only if you send Naira to a bank. We pass them to Textile and Busha and keep none of them.</li>
+      <li>If you send Naira through Paycrest, you pass a one-time ID check with Self first. We keep the name, date of birth, nationality and document details it reads from your passport or ID card's chip for five years, as Nigerian law requires. We never see an image of your document.</li>
       <li>If you pay a bill, we keep the phone, smartcard or meter number only until the bill is paid. After that we keep just its last four digits, and a prepaid meter's token for your receipt.</li>
       <li>We don't sell your data, and we don't use ads or outside analytics or tracking tools. We add up payment records into business totals that list no individual wallet.</li>
       <li>To see, correct or delete your data, email <a href="mailto:supports@crackedstudios.xyz">supports@crackedstudios.xyz</a>.</li>
@@ -176,9 +177,18 @@
         <h3>Your ID check for Naira payouts</h3>
         <p>Busha must verify you before it pays a bank. You give a government ID and a selfie on Busha's verification page, which its documentation shows is run by its identity provider, Sumsub.</p>
         <dl>
-          <dt>Why</dt><dd>Busha has to confirm who is sending. You only do this if you choose the Busha route. The Paycrest route will need a different ID check, with Self, and stays closed until we offer it. This page will say what that check shares with us before it opens. We only open the way to Busha's page and read whether the check has passed.</dd>
+          <dt>Why</dt><dd>Busha has to confirm who is sending. You only do this if you choose the Busha route. The Paycrest route has its own ID check, with Self (below). We only open the way to Busha's page and read whether the check has passed.</dd>
           <dt>Legal basis</dt><dd>The contract to carry out the payout you asked for. Busha handles your ID under its own privacy policy.</dd>
           <dt>Kept</dt><dd><strong>We never receive your ID or selfie.</strong> They go from your browser to Busha's page. We don't store the result of the check.</dd>
+        </dl>
+      </article>
+      <article class="card key">
+        <h3>Your ID check with Self, for Paycrest payouts</h3>
+        <p>Before your first payout through Paycrest, Cracked Studios checks who you are with <a href="https://self.xyz" rel="noopener">Self</a>. From a link on your Bitdrum page, you scan the chip in your passport or national ID card with the Self app on your phone. Self checks that the government that issued the document signed it, that you're 18 or over, and that you aren't on the US OFAC sanctions list. It then sends us: your full name, date of birth and nationality; the document's number, issuing country and expiry date; whether the check passed and when; and a code for the document that is the same each time it's used, so one document can verify only one wallet. We record it against your wallet, and record each Paycrest payout against it.</p>
+        <dl>
+          <dt>Why</dt><dd>Paycrest requires the businesses that use it to know their customers, and Nigerian anti-money-laundering law requires us to identify you before these payouts. We also check that the document wasn't issued by a country under comprehensive sanctions. If Paycrest asks about one of your payouts, we give it these details.</dd>
+          <dt>Legal basis</dt><dd>Legal obligation: the Money Laundering (Prevention and Prohibition) Act 2022. And the contract to carry out the payout you asked for.</dd>
+          <dt>Kept</dt><dd><strong>Five years from your wallet's last Paycrest payout</strong> (or from the check, if you never make one), as the Act requires, <strong>even if you ask us to delete your account</strong>. It's kept apart from your wallet's other records. We never receive an image of your document or a selfie. Your AI app learns only whether the check passed. When your document expires, you'll need to check again. Self handles the scan under its own privacy policy.</dd>
         </dl>
       </article>
       <article class="card key">
@@ -226,7 +236,7 @@
       <li>Your Face ID, fingerprint or device PIN. They stay on your device.</li>
       <li>Your passkey's private key.</li>
       <li>Your recovery phrase. It is worked out and shown only in your browser.</li>
-      <li>ID documents or selfies. You give those to Busha on its own page.</li>
+      <li>Images of ID documents, or selfies. You give those to Busha on its own page. For the Self check, we receive only the details listed above, read from your document's chip.</li>
       <li>Advertising data, or data from outside analytics or tracking tools.</li>
     </ul>
     <p>Your wallet key is never saved to disk. On our hosted service, our server holds it in memory while your wallet is unlocked so it can sign payments. Idle wallets close after 20 minutes.</p>
@@ -243,7 +253,8 @@
     <ul>
       <li><strong><a href="https://textilecredit.com" rel="noopener">Textile</a></strong> provides swaps and Naira payouts. It receives your wallet address, amounts, your payout details and the recipient's bank details.</li>
       <li><strong>Busha Digital Limited</strong>, in Nigeria, pays the bank. It receives your payout details, the recipient's bank details, and the ID and selfie you give on its verification page. Its identity provider, Sumsub, runs that page. Read <a href="https://busha.io/privacy-policy" rel="noopener">Busha's privacy policy</a>.</li>
-      <li><strong>Paycrest</strong>, if you send USDT to a Nigerian bank through it, receives the amount, your wallet address and the recipient's bank details, and passes them to the payout provider that pays the bank.</li>
+      <li><strong>Paycrest</strong>, if you send USDT to a Nigerian bank through it, receives the amount, your wallet address and the recipient's bank details, and passes them to the payout provider that pays the bank. If it asks about one of your payouts, it also receives the details from your Self check.</li>
+      <li><strong><a href="https://self.xyz" rel="noopener">Self</a></strong>, if you take the ID check for Paycrest payouts, reads your document's chip in its app on your phone and sends us the details listed in section 2.</li>
       <li><strong>FalconPay</strong>, if you pay a bill, receives the phone, smartcard or meter number, the provider, the plan or amount and, for TV and electricity, your mobile number. It passes them to the provider that delivers: the mobile network, the TV provider or the electricity distribution company. Cracked Studios pays from its own FalconPay account, after your USDT has reached Cracked Studios' bills wallet.</li>
       <li><strong><a href="https://layerswap.io" rel="noopener">Layerswap</a></strong>, if you move USDT between Celo and BNB Smart Chain, or from either to Solana, receives your wallet address, your Solana address for a move there, and the amount. It holds the USDT for the seconds it takes to move it.</li>
       <li><strong><a href="https://jup.ag" rel="noopener">Jupiter</a></strong>, if you swap on Solana, receives your Solana address, the tokens and the amount, and builds the swap's transaction. Bitdrum checks that transaction before signing it.</li>
@@ -259,7 +270,7 @@
 
   <section>
     <h2 id="abroad">6. Transfers outside Nigeria</h2>
-    <p>Render, Cloudflare, Sumsub and some of the other companies and networks above operate outside Nigeria, so your data may be processed in countries that may not protect it to the same standard. We do this only where it is necessary to provide the service you asked for, as section 43(1)(b) of the Act allows.</p>
+    <p>Render, Cloudflare, Sumsub, Self and some of the other companies and networks above operate outside Nigeria, so your data may be processed in countries that may not protect it to the same standard. We do this only where it is necessary to provide the service you asked for, as section 43(1)(b) of the Act allows.</p>
   </section>
 
   <section>
@@ -316,7 +327,7 @@
       <li>ask for a person to review a decision made automatically.</li>
     </ul>
     <p>Email <a href="mailto:supports@crackedstudios.xyz">supports@crackedstudios.xyz</a> to use any of these. Because we don't keep your email address, we may ask you to prove the wallet is yours, for example by signing in with your passkey. We'll reply as soon as we can, and within 30 days.</p>
-    <p><strong>Before you delete your account, save your recovery phrase.</strong> Deleting your data from our server doesn't move your funds, but it removes your payment history and saved payees, and we can't restore them. Textile and Busha keep their own records, so contact them as well.</p>
+    <p><strong>Before you delete your account, save your recovery phrase.</strong> Deleting your data from our server doesn't move your funds, but it removes your payment history and saved payees, and we can't restore them. Textile and Busha keep their own records, so contact them as well. The law makes us keep your Self ID check record for five years from your last Paycrest payout, so it isn't deleted with your account; we delete it when that time ends.</p>
   </section>
 
   <section>

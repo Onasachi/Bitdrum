@@ -495,17 +495,25 @@
       addEventListener("pagehide", leaving);
       const finish = (screen) => { removeEventListener("pagehide", leaving); render(screen); resolve(); };
 
-      const showLink = (open, notes) => {
+      const showLink = (open, notes, via) => {
         holdScreen = true;
-        const link = el("a", { className: "btn btn-block btn-primary", href: open, target: "_blank", rel: "noopener noreferrer" }, "Open Busha's ID check");
+        const self = via === "Self";
+        const link = el("a", { className: "btn btn-block btn-primary", href: open, target: "_blank", rel: "noopener noreferrer" }, self ? "Open Self's ID check" : "Open Busha's ID check");
         finish({
           title: "Your ID check is ready",
-          detail: [
-            ...notes.map((n) => `Busha's last answer: ${n}`),
-            `This opens ${new URL(open).hostname}, the service Busha uses for ID checks.`,
-            "Have your ID ready. It will also ask for a selfie.",
-            "When you've finished, go back to your agent and ask it to check your verification.",
-          ],
+          detail: self
+            ? [
+                ...notes.map((n) => `Last time: ${n}`),
+                `This opens ${new URL(open).hostname}. On a computer, scan its QR code with the Self app on your phone; on your phone, it opens the Self app.`,
+                "In the Self app, scan the chip in your passport or national ID card. No photos or selfie.",
+                "When you've finished, go back to your agent and ask it to check your verification.",
+              ]
+            : [
+                ...notes.map((n) => `Busha's last answer: ${n}`),
+                `This opens ${new URL(open).hostname}, the service Busha uses for ID checks.`,
+                "Have your ID ready. It will also ask for a selfie.",
+                "When you've finished, go back to your agent and ask it to check your verification.",
+              ],
           button: link,
         });
       };
@@ -526,7 +534,7 @@
           } catch (e) {
             return show(e && e.name === "PasskeyUserCancelledError" ? "The passkey prompt was cancelled. Try again when you're ready." : `${e.name}: ${e.message}`);
           }
-          go.textContent = "Opening Busha…";
+          go.textContent = "Opening…";
           let res, out;
           try {
             res = await post(job, { ok: true, value: enc(value) });
@@ -534,7 +542,7 @@
           } catch {
             return show("Couldn't reach Bitdrum. Try again.");
           }
-          if (out && out.ok && typeof out.open === "string") return showLink(out.open, Array.isArray(out.notes) ? out.notes.map(String) : []);
+          if (out && out.ok && typeof out.open === "string") return showLink(out.open, Array.isArray(out.notes) ? out.notes.map(String) : [], out.via);
           if (out && out.retry) return show(String(out.message));
           finish({ title: "Not opened", status: res.status === 404 ? "This prompt has expired. Ask your agent to open it again." : String((out && out.error) || "Something went wrong."), tone: "err" });
         };

@@ -7,6 +7,7 @@ import { LIMIT_CAPS, microUsdt, now, type BillRow, type BridgeRow, type Currency
 import { UserError, errorMessage } from "./errors.js";
 import type { NairaSender } from "./naira-sender.js";
 import type { PageReply, Prompt, PromptRow } from "./passkey/bridge.js";
+import type { SelfCheckHooks, SelfCheckState } from "./identity/checks.js";
 import { BILLS_DAILY_KOBO, BILL_MAX_NAIRA, BILL_MIN_NAIRA, PAYCREST_DAILY_CAP, evaluatePayment, loosensLimits } from "./policy.js";
 import type { EvmSendStatus } from "./wallet/evm.js";
 import { BILL_PRODUCTS, accountEnding, billAccount, mobileNetwork, nigerianMobile, usualNetwork, type BillCustomer, type BillProduct } from "./wallet/falconpay.js";
@@ -123,12 +124,11 @@ export interface ServiceDeps {
   /** A Naira payout from USDT: how often it checks its move and swap, and how long it waits for each. */
   routeTiming?: { pollMs?: number; moveWaitMs?: number; swapWaitMs?: number; gasWaitMs?: number };
   /**
-   * Whether this wallet's owner has passed Self's ID check, which every
-   * Paycrest payout needs (KYC policy 7.5): Paycrest leaves checks on senders
-   * to the businesses that use it. Nothing provides this until Bitdrum runs
-   * Self's check, so until then the route gives no quotes.
+   * Self's ID check, which every Paycrest payout needs (KYC policy 7.5):
+   * Paycrest leaves checks on senders to the businesses that use it. Without
+   * it the route gives no quotes.
    */
-  paycrestIdentity?: () => Promise<boolean>;
+  paycrestIdentity?: SelfCheckHooks;
   /** Hosted: bills that Cracked Studios pays for USDT through FalconPay (airtime, data, TV, electricity). */
   bills?: BillHooks;
   log?: (msg: string) => void;
@@ -204,6 +204,7 @@ export class PaymentService {
   private readonly activeNairaFees = new Set<string>();
   /** The way to Busha's ID check is open on the human's page. */
   private identityPromptOpen = false;
+  private selfPromptOpen = false;
   /** Bills this process is paying for right now. */
   private readonly activeBills = new Set<string>();
   /** Who a provider says a quoted TV or electricity account belongs to. Only ever in memory, for the approval screen. */
@@ -1420,9 +1421,57 @@ export class PaymentService {
 
   /** Why this wallet's owner can't use Paycrest yet, or undefined once they have passed Self's ID check. */
   private async paycrestUnchecked(): Promise<string | undefined> {
-    const passed = this.deps.paycrestIdentity;
-    if (!passed) return "Paycrest payouts need a one-time ID check with Self, and Bitdrum can't run that check yet, so this route is closed for now. The Busha route works: it has its own one-time ID check.";
-    return (await passed()) ? undefined : "Paycrest payouts need a one-time ID check with Self, and this wallet's owner hasn't passed it yet.";
+    const self = this.deps.paycrestIdentity;
+    if (!self) return "Paycrest payouts need a one-time ID check with Self, and Bitdrum can't run that check yet, so this route is closed for now. The Busha route works: it has its own one-time ID check.";
+    return (await self.passed()) ? undefined : "Paycrest payouts need a one-time ID check with Self, and this wallet's owner hasn't passed it (or their document has expired). Call paycrest_verify_identity.";
+  }
+
+  /**
+   * Where Self's ID check for the Paycrest route stands, and the way to it
+   * when it's needed. The human scans their passport or ID card's chip in the
+   * Self app, from a link their Bitdrum page gives only after their passkey.
+   * The agent learns only the state: never a name, a number or the link.
+   */
+  async paycrestVerifyIdentity(ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const self = this.deps.paycrestIdentity;
+      if (!self) throw new UserError("Self's ID check isn't available on this Bitdrum server, so the Paycrest route is closed. The Busha route works: call naira_verify_identity.");
+      const url = this.deps.passkey?.url;
+      const waiting = {
+        verified: false,
+        status: "awaiting_human",
+        message: `The human continues on their Bitdrum page, which leads them to Self: they scan the chip in their passport or national ID card with the Self app on their phone. ${url ? `Give them this link: ${url}` : "It's in the Bitdrum tab in their browser, which opens by itself."} Never ask for ID details or photos in chat: you don't need them and won't see them. When they've finished, call paycrest_verify_identity again.`,
+      };
+      const state = await self.state();
+      if (state.state === "verified") return { verified: true, next: "The sender has passed Self's ID check. Call quote_usdt_naira_payout or compare_naira_routes." };
+      if (state.state === "pending" && !this.selfPromptOpen) {
+        return { verified: false, status: "in_progress", message: "A Self check is open or finishing. If the human has scanned their document, wait a minute and call paycrest_verify_identity again. If they lost the link, call it again in 10 minutes for a new one." };
+      }
+      if (this.selfPromptOpen) return waiting;
+      this.selfPromptOpen = true;
+      let handedOver = false;
+      try {
+        const method = await this.pickMethod(ctx);
+        const open = this.deps.passkey?.openIdentityCheck?.bind(this.deps.passkey);
+        if ((method !== "passkey" && method !== "passphrase") || !open) throw new UserError("Self's ID check needs a passkey or passphrase on the Bitdrum page. Nothing was sent.");
+        const wallet = await this.deps.wallet();
+        const evm = (await wallet.publicAddresses?.().catch(() => undefined))?.evm;
+        const notes = state.state === "refused" ? [state.reason] : state.state === "expired" ? ["Your document on file has expired. Scan one that's still valid."] : [];
+        const page = async (): Promise<PageReply> => ({ open: await self.link(evm), notes, via: "Self" });
+        const prompt = this.operation(() => open(selfPrompt(method, state.state), page)).finally(() => {
+          this.selfPromptOpen = false;
+        });
+        handedOver = true;
+        const inline = await raceTimeout(prompt, this.deps.passkeyInlineWaitMs ?? PASSKEY_INLINE_WAIT_MS);
+        if (inline.done) {
+          return { verified: false, status: "opened", message: "The human has the link to Self's check. When they've scanned their document, call paycrest_verify_identity to see the result." };
+        }
+        prompt.catch((err) => this.deps.log?.(`Self check prompt not completed: ${errorMessage(err)}`));
+        return waiting;
+      } finally {
+        if (!handedOver) this.selfPromptOpen = false;
+      }
+    });
   }
 
   /** The same from USDT through Paycrest. Creates no order and moves nothing. */
@@ -1688,6 +1737,8 @@ export class PaymentService {
         return this.nairaPayoutView(store.getNairaPayout(row.id)!);
       }
       if (started !== "started") throw new UserError("This payout was already started.");
+      // Each Paycrest payout is recorded against its verified sender, which also restarts the record's five years.
+      if (row.provider === "paycrest") this.deps.paycrestIdentity?.paidOut(row.id);
       store.updateNairaPayout(row.id, { approval: approvedBy });
       await this.sendNaira(payouts, row, plan, to);
       await this.collectNairaFee(row.id, payouts);
@@ -4178,6 +4229,19 @@ function senderPrompt(method: "passkey" | "passphrase"): Prompt {
 }
 
 /** Bitdrum's own words too: Busha's reasons and the link reach the page only after the passkey. */
+function selfPrompt(method: "passkey" | "passphrase", state: SelfCheckState["state"]): Prompt {
+  return {
+    title: state === "refused" ? "Self couldn't verify your ID" : state === "expired" ? "Your ID check needs renewing" : "Verify your identity with Self",
+    detail: [
+      "Paycrest payouts need a one-time ID check, which Cracked Studios runs with Self.",
+      "You'll need your passport or national ID card with a chip, and the Self app on your phone.",
+      "Bitdrum keeps your name, date of birth, nationality and the document's details for five years, as Nigerian law requires. Your AI agent only learns whether the check passed.",
+    ],
+    action: method === "passkey" ? "Continue with passkey" : "Continue",
+    tone: "pay",
+  };
+}
+
 function identityPrompt(method: "passkey" | "passphrase", state: NairaIdentityState): Prompt {
   return {
     title: state === "rejected" ? "Busha couldn't verify your ID" : state === "expired" ? "Busha needs a fresh ID check" : "Verify your identity with Busha",

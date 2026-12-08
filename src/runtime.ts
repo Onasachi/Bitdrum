@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { ApprovalCodes, MacNotificationChannel, NtfyChannel, StderrChannel, type CodeChannel } from "./approvals.js";
 import type { BillDesk } from "./bills.js";
 import type { CashbackProgram } from "./cashback.js";
+import type { SelfChecks } from "./identity/checks.js";
 import type { AppConfig } from "./config.js";
 import { Store } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
@@ -167,6 +168,8 @@ export interface RuntimeOptions {
   cashback?: CashbackProgram;
   /** Hosted: the server's bills desk, for this user's wallet. */
   bills?: BillDesk;
+  /** Hosted: Self's ID check for the Paycrest route, kept outside this wallet's folder. */
+  selfChecks?: SelfChecks;
 }
 
 export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}): Promise<Runtime> {
@@ -340,6 +343,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     runOperation: (work) => activity.run(work),
     ...(opts.cashback && config.hostedUser ? { cashback: opts.cashback.forUser(config.hostedUser) } : {}),
     ...(opts.bills && config.hostedUser ? { bills: opts.bills.forUser(config.hostedUser) } : {}),
+    ...(opts.selfChecks && config.hostedUser ? { paycrestIdentity: opts.selfChecks.forUser(config.hostedUser) } : {}),
   });
 
   let closing: Promise<void> | undefined;

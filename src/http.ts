@@ -136,8 +136,19 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
         return undefined;
       })
     : undefined;
+  // Self's ID check for the Paycrest route. Its records sit outside every wallet's folder: they outlive account deletion.
+  const selfChecks = config.paycrest?.self
+    ? await (async () => {
+        const { SelfChecks } = await import("./identity/checks.js");
+        const { SelfClient } = await import("./identity/self.js");
+        const self = config.paycrest!.self!;
+        const checks = new SelfChecks({ client: new SelfClient({ apiKey: self.apiKey, flowId: self.flowId }), webhookSecret: self.webhookSecret, dataDir: config.dataDir, log });
+        log(`Self ID check on for the Paycrest route (${checks.environment} key); webhook at ${opts.origin}/webhooks/self`);
+        return checks;
+      })()
+    : undefined;
   // Runtimes only need the desk, not the bills wallet's key.
-  const hub = new Hub({ ...config, bills: undefined }, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs, ...(cashback ? { cashback } : {}), ...(bills ? { bills } : {}) });
+  const hub = new Hub({ ...config, bills: undefined }, { origin: opts.origin, maxActive: opts.maxActive, idleMs: opts.idleMs, ...(cashback ? { cashback } : {}), ...(bills ? { bills } : {}), ...(selfChecks ? { selfChecks } : {}) });
   const sessions = new Map<string, McpSession>();
   // Reserve before opening a runtime or connecting a transport. Opening and
   // closing transports both consume capacity until their cleanup completes.
@@ -191,6 +202,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     : undefined;
 
   const billEvents = bills?.webhook();
+  const selfEvents = selfChecks?.webhook();
 
   // Paycrest's webhook needs its API secret. Open payouts are checked every minute either way.
   const paycrestWatch = config.paycrest
@@ -297,6 +309,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     }
     if (p === "/webhooks/paycrest" && paycrestEvents) return paycrestEvents(req, res);
     if (p === "/webhooks/falconpay" && billEvents) return billEvents(req, res);
+    if (p === "/webhooks/self" && selfEvents) return selfEvents(req, res);
     if (admin && p === "/admin") {
       // A browser reuses a password for everything at or below the folder that asked for it.
       // Asking from /admin/ keeps the key off every other Bitdrum request.
@@ -382,6 +395,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     paycrestWatch?.stop();
     cashback?.stop();
     bills?.stop();
+    selfChecks?.close();
   });
   await new Promise<void>((resolve) => server.listen(opts.port, opts.host ?? "0.0.0.0", resolve));
   log(`HTTP server on :${opts.port}, home page ${opts.origin}`);
