@@ -21,6 +21,14 @@ const KEEP_MS = 5 * 365 * DAY_MS;
 /** A session's link stays usable this long; one with less left is replaced. */
 const SESSION_SECS = 3600;
 const REUSE_MIN_LEFT_MS = 10 * 60_000;
+/**
+ * A link older than this that Self still calls pending is given up on: a new
+ * one is offered. On 2026-12-09 a sender's scan showed as approved in the Self
+ * app, but Self's session stayed pending and its retries failed, so Bitdrum
+ * said "in progress" for the link's whole hour. A late result for the old
+ * session still counts.
+ */
+const STALL_MS = 10 * 60_000;
 const MAX_BODY = 256 * 1024;
 
 /**
@@ -91,6 +99,8 @@ export type SelfCheckState =
   | { state: "verified" }
   | { state: "expired" }
   | { state: "pending" }
+  /** The last link has sat unfinished at Self for over 10 minutes: offer a new one. */
+  | { state: "stalled" }
   | { state: "refused"; reason: string }
   | { state: "none" };
 
@@ -119,6 +129,7 @@ interface SessionRow {
   wallet: string | null;
   self_id: string;
   url: string;
+  created_at: number;
   expires_at: number;
   status: string;
   reason: string | null;
@@ -220,7 +231,8 @@ export class SelfChecks {
     try {
       const s = await this.o.client.getSession(last.self_id);
       // A valid session waits for Self's webhook, which alone carries the document's code.
-      if (s.status === "pending" || s.status === "valid") return { state: "pending" };
+      if (s.status === "valid") return { state: "pending" };
+      if (s.status === "pending") return last.created_at < this.now() - STALL_MS ? { state: "stalled" } : { state: "pending" };
       if (s.status === "expired") return { state: "none" };
       return { state: "refused", reason: last.reason ?? "Self couldn't verify the document." };
     } catch (err) {
@@ -232,8 +244,8 @@ export class SelfChecks {
   /** The open link for this wallet, or a new one. */
   async link(userId: string, wallet?: string): Promise<string> {
     const open = this.db
-      .prepare("SELECT * FROM sessions WHERE user_id = ? AND status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 1")
-      .get(userId, this.now() + REUSE_MIN_LEFT_MS) as SessionRow | undefined;
+      .prepare("SELECT * FROM sessions WHERE user_id = ? AND status = 'pending' AND expires_at > ? AND created_at > ? ORDER BY created_at DESC LIMIT 1")
+      .get(userId, this.now() + REUSE_MIN_LEFT_MS, this.now() - STALL_MS) as SessionRow | undefined;
     if (open) return open.url;
     const id = crypto.randomUUID();
     const s = await this.o.client.createSession(id, SESSION_SECS);
@@ -397,16 +409,23 @@ export class SelfChecks {
       }
       const raw = Buffer.concat(chunks);
       // A bad signature won't pass on a retry, so it gets a 4xx.
-      if (!verifySelfWebhook(raw, req.headers, this.o.webhookSecret, Math.floor(this.now() / 1000))) return reply(res, 400, "invalid signature");
+      // Every delivery is logged, without its contents, so a check that never finished can be told apart from one Bitdrum turned away.
+      if (!verifySelfWebhook(raw, req.headers, this.o.webhookSecret, Math.floor(this.now() / 1000))) {
+        const stamp = Number(req.headers["webhook-timestamp"] ?? req.headers["svix-timestamp"]);
+        const skew = Number.isFinite(stamp) ? Math.round(this.now() / 1000 - stamp) : undefined;
+        this.log(`self webhook: refused a delivery with a bad signature (${skew === undefined ? "no timestamp" : `sent ${skew} s ago`}): check SELF_WEBHOOK_SECRET against Self's dashboard`);
+        return reply(res, 400, "invalid signature");
+      }
       let event: VerificationCompleted;
       try {
         event = JSON.parse(raw.toString("utf8")) as VerificationCompleted;
       } catch {
+        this.log("self webhook: refused a signed delivery whose body isn't JSON");
         return reply(res, 400, "invalid body");
       }
       try {
         const outcome = this.apply(event);
-        if (outcome === "verified" || outcome === "refused") this.log(`self: a check finished: ${outcome}`);
+        this.log(`self webhook: ${String(event?.type ?? "no type").slice(0, 40)}, ${outcome === "ignored" ? "ignored (not a session Bitdrum opened, or not a result)" : outcome}`);
         return reply(res, 200, outcome);
       } catch (err) {
         this.log(`self webhook: ${errorMessage(err)}`);

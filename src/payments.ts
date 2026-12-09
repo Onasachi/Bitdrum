@@ -1574,7 +1574,7 @@ export class PaymentService {
       const state = await self.state();
       if (state.state === "verified") return { verified: true, next: "The sender has passed Self's ID check. Call quote_usdt_naira_payout or compare_naira_routes." };
       if (state.state === "pending" && !this.selfPromptOpen) {
-        return { verified: false, status: "in_progress", message: "A Self check is open or finishing. If the human has scanned their document, wait a minute and call paycrest_verify_identity again. If they lost the link, call it again in 10 minutes for a new one." };
+        return { verified: false, status: "in_progress", message: "A Self check is open or finishing. If the human has scanned their document, wait a minute and call paycrest_verify_identity again. If it hasn't finished 10 minutes after the link was made, call it again: the human gets a new link." };
       }
       if (this.selfPromptOpen) return waiting;
       this.selfPromptOpen = true;
@@ -1585,7 +1585,14 @@ export class PaymentService {
         if ((method !== "passkey" && method !== "passphrase") || !open) throw new UserError("Self's ID check needs a passkey or passphrase on the Bitdrum page. Nothing was sent.");
         const wallet = await this.deps.wallet();
         const evm = (await wallet.publicAddresses?.().catch(() => undefined))?.evm;
-        const notes = state.state === "refused" ? [state.reason] : state.state === "expired" ? ["Your document on file has expired. Scan one that's still valid."] : [];
+        const notes =
+          state.state === "refused"
+            ? [state.reason]
+            : state.state === "expired"
+              ? ["Your document on file has expired. Scan one that's still valid."]
+              : state.state === "stalled"
+                ? ["Your last check didn't finish at Self. Here's a new link: scan your document once and wait for Self to finish."]
+                : [];
         const page = async (): Promise<PageReply> => ({ open: await self.link(evm), notes, via: "Self" });
         const prompt = this.operation(() => open(selfPrompt(method, state.state), page)).finally(() => {
           this.selfPromptOpen = false;
@@ -4402,7 +4409,7 @@ function senderPrompt(method: "passkey" | "passphrase"): Prompt {
 /** Bitdrum's own words too: Busha's reasons and the link reach the page only after the passkey. */
 function selfPrompt(method: "passkey" | "passphrase", state: SelfCheckState["state"]): Prompt {
   return {
-    title: state === "refused" ? "Self couldn't verify your ID" : state === "expired" ? "Your ID check needs renewing" : "Verify your identity with Self",
+    title: state === "refused" ? "Self couldn't verify your ID" : state === "expired" ? "Your ID check needs renewing" : state === "stalled" ? "Try your ID check again" : "Verify your identity with Self",
     detail: [
       "Paycrest payouts need a one-time ID check, which Cracked Studios runs with Self.",
       "You'll need your passport or national ID card with a chip, and the Self app on your phone.",

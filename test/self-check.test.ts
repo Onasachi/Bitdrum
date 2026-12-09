@@ -126,6 +126,31 @@ describe("Self's ID check for the Paycrest route", () => {
     expect(s.self.created).toHaveLength(1);
   });
 
+  it("offers a new link once a check has sat unfinished at Self for 10 minutes, and still takes the old one's result", async () => {
+    let now = NOW;
+    const s = setup({ now: () => now });
+    const first = await opened(s, "u1");
+    now += 9 * 60_000;
+    expect(await s.checks.state("u1")).toEqual({ state: "pending" });
+    expect(await s.checks.link("u1")).toBe("https://verify.self.xyz/s/1");
+    now += 2 * 60_000;
+    expect(await s.checks.state("u1")).toEqual({ state: "stalled" });
+    expect(await s.checks.link("u1")).toBe("https://verify.self.xyz/s/2");
+    expect(await s.checks.state("u1")).toEqual({ state: "pending" });
+    // Self finishing the first one late still passes the wallet.
+    expect(s.checks.apply(event(first))).toBe("verified");
+    expect(s.checks.passed("u1")).toBe(true);
+  });
+
+  it("keeps waiting when Self has verified the scan and its result is on the way", async () => {
+    let now = NOW;
+    const s = setup({ now: () => now });
+    await opened(s, "u1");
+    s.self.setStatus("valid");
+    now += 20 * 60_000;
+    expect(await s.checks.state("u1")).toEqual({ state: "pending" });
+  });
+
   it("ignores events for sessions Bitdrum didn't open, and repeats of one it has applied", async () => {
     const s = setup();
     expect(s.checks.apply(event("not-ours"))).toBe("ignored");
@@ -212,10 +237,13 @@ describe("Self's ID check for the Paycrest route", () => {
       const bad = await fetch(url, { method: "POST", body, headers: { "webhook-id": "m1", "webhook-timestamp": String(at), "webhook-signature": "v1,AAAA" } });
       expect(bad.status).toBe(400);
       expect(s.checks.passed("u1")).toBe(false);
+      expect(s.logs).toContain("self webhook: refused a delivery with a bad signature (sent 0 s ago): check SELF_WEBHOOK_SECRET against Self's dashboard");
       const good = await fetch(url, { method: "POST", body, headers: { "webhook-id": "m1", "webhook-timestamp": String(at), "webhook-signature": signSelfWebhook(SECRET, "m1", at, body) } });
       expect(good.status).toBe(200);
       expect(await good.text()).toBe("verified");
       expect(s.checks.passed("u1")).toBe(true);
+      expect(s.logs).toContain("self webhook: verification.completed, verified");
+      expect(s.logs.join("\n")).not.toContain("ADA OBI");
     } finally {
       server.close();
     }

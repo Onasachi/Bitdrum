@@ -1,4 +1,4 @@
-import type { SelfCheckHooks } from "../src/identity/checks.js";
+import type { SelfCheckHooks, SelfCheckState } from "../src/identity/checks.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -170,6 +170,7 @@ interface SetupOptions extends ApiOptions {
   swaps?: Record<string, unknown>;
   /** Self's ID check: passed (the default), a check of the test's own, or not available at all. */
   selfCheck?: "passed" | "unavailable" | (() => Promise<boolean>);
+  selfState?: SelfCheckState;
 }
 
 async function setup(o: SetupOptions = {}) {
@@ -200,16 +201,16 @@ async function setup(o: SetupOptions = {}) {
       approve: async (p: Prompt) => { prompts.push(p); if (o.decline) throw new UserError("The human declined."); },
       openIdentityCheck: async (p: Prompt, page: () => Promise<unknown>) => { prompts.push(p); opened.push(await page()); },
     },
-    ...(o.selfCheck === "unavailable" ? {} : { paycrestIdentity: selfHooks(typeof o.selfCheck === "function" ? o.selfCheck : async () => true, paidOut) }),
+    ...(o.selfCheck === "unavailable" ? {} : { paycrestIdentity: selfHooks(typeof o.selfCheck === "function" ? o.selfCheck : async () => true, paidOut, o.selfState) }),
   });
   return { chain, c, evm, api, payouts, wallet, store, prompts, svc, dir, id, paidOut, opened };
 }
 
 /** Self's check, as the payment service sees it. */
-function selfHooks(passed: () => Promise<boolean>, paidOut: string[]): SelfCheckHooks {
+function selfHooks(passed: () => Promise<boolean>, paidOut: string[], state?: SelfCheckState): SelfCheckHooks {
   return {
     passed,
-    state: async () => ((await passed()) ? { state: "verified" } : { state: "none" }),
+    state: async () => state ?? ((await passed()) ? { state: "verified" } : { state: "none" }),
     link: async () => "https://self.xyz/verify/test",
     paidOut: (id) => void paidOut.push(id),
   };
@@ -266,6 +267,13 @@ describe("Self's ID check, which every Paycrest payout needs", () => {
     expect(JSON.stringify(out)).not.toContain("self.xyz");
     expect(s.opened).toEqual([{ open: "https://self.xyz/verify/test", notes: [], via: "Self" }]);
     expect(s.prompts.at(-1)?.title).toBe("Verify your identity with Self");
+  });
+
+  it("offers a new link with a note when the last check stalled at Self", async () => {
+    const s = await setup({ selfCheck: async () => false, selfState: { state: "stalled" } });
+    expect(await s.svc.paycrestVerifyIdentity()).toMatchObject({ verified: false, status: "opened" });
+    expect(s.prompts.at(-1)?.title).toBe("Try your ID check again");
+    expect(s.opened).toEqual([{ open: "https://self.xyz/verify/test", notes: ["Your last check didn't finish at Self. Here's a new link: scan your document once and wait for Self to finish."], via: "Self" }]);
   });
 
   it("checks again when the approved payout starts, and sends nothing without it", async () => {
