@@ -583,7 +583,9 @@ export class PaymentService {
             "Only send USDC (Circle's, the usual one) on the Stellar network: other assets aren't shown in Bitdrum. " +
             "No XLM is needed either: Bitdrum opened the address and pays its network fees, and the first move from it pays back the XLM that opening locked (1.5 XLM, about $0.20 in USDC at Stellar's price) along with each move's network fees, out of the amount moved. " +
             (wallet.bridges
-              ? "Once it arrives (get_balance shows it under stellar), move it to Celo with quote_bridge (from: stellar, to: celo): it arrives as USDT, usually within a minute, ready for a Naira payout (quote_naira_payout or quote_usdt_naira_payout on Celo). "
+              ? "Once it arrives (get_balance shows it under stellar), move it with quote_bridge: it arrives as USDT, usually within a minute. " +
+                "For a Naira payout, ask first whether the human has a passport. Without one, move it to BNB Smart Chain (from: stellar, to: bsc) for the Busha route, whose ID check takes a government ID such as a NIN: Bitdrum sends the BNB its fees need there and charges it in the move. " +
+                "With a passport, Celo (to: celo) also works, for the Paycrest route, whose ID check with Self needs a passport for now. Then compare_naira_routes on that chain. "
               : "") +
             "The address comes from the same recovery phrase, so the human can also open it in LOBSTR, Freighter or xBull by restoring that phrase.",
         };
@@ -1182,6 +1184,7 @@ export class PaymentService {
         to_address: q.toAddress ?? null,
         ...(q.serviceFeeUnits ? { service_fee_units: q.serviceFeeUnits.toString(), service_fee_opening: q.serviceFeeOpening ? 1 : 0 } : {}),
         ...(q.bitdrumFeeUnits ? { bitdrum_fee_units: q.bitdrumFeeUnits.toString() } : {}),
+        ...(q.gasTopUpWei ? { gas_topup_wei: q.gasTopUpWei.toString(), gas_topup_units: (q.gasTopUpUnits ?? 0n).toString() } : {}),
         max_fee: q.maxFee.toString(),
         fee_in: q.feeIn,
         status: "quoted",
@@ -1293,6 +1296,8 @@ export class PaymentService {
       ...(bridgeSponsorText(r) ? { stellar_fees_paid_back: bridgeSponsorText(r) } : {}),
       ...(r.bitdrum_fee_units ? { bitdrum_fee: bridgeBitdrumFeeText(r) } : {}),
       ...(r.service_fee_tx ? { pay_back_tx: r.service_fee_tx } : {}),
+      ...(r.gas_topup_wei ? { bnb_for_fees: bridgeGasText(r) } : {}),
+      ...(r.gas_topup_tx ? { bnb_tx: r.gas_topup_tx } : {}),
       ...(r.refuel ? { gas_for_fees_there: bridgeRefuelText(r) } : {}),
       network_fee_at_most: r.from_chain === "stellar" ? bridgeFeeText(r) : `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}`,
       arrives_at: r.to_address ? `this wallet's own ${chainName(r.to_chain)} address, ${r.to_address}` : `this same wallet's address on ${chainName(r.to_chain)}`,
@@ -1569,7 +1574,7 @@ export class PaymentService {
       const waiting = {
         verified: false,
         status: "awaiting_human",
-        message: `The human continues on their Bitdrum page, which leads them to Self: they scan the chip in their passport or national ID card with the Self app on their phone. ${url ? `Give them this link: ${url}` : "It's in the Bitdrum tab in their browser, which opens by itself."} Never ask for ID details or photos in chat: you don't need them and won't see them. When they've finished, call paycrest_verify_identity again.`,
+        message: `The human continues on their Bitdrum page, which leads them to Self: they scan the chip in their passport with the Self app on their phone (Self hasn't accepted national ID cards so far: without a passport, the Busha route is the way, through naira_verify_identity). ${url ? `Give them this link: ${url}` : "It's in the Bitdrum tab in their browser, which opens by itself."} Never ask for ID details or photos in chat: you don't need them and won't see them. When they've finished, call paycrest_verify_identity again.`,
       };
       const state = await self.state();
       if (state.state === "verified") return { verified: true, next: "The sender has passed Self's ID check. Call quote_usdt_naira_payout or compare_naira_routes." };
@@ -1629,7 +1634,19 @@ export class PaymentService {
   async compareNairaRoutes(input: NairaCompareInput) {
     return this.operation(async () => {
       const wallet = await this.deps.wallet();
-      const options = await Promise.all([this.bushaOption(wallet, input), this.paycrestOption(wallet, input)]);
+      const [busha, paycrest, selfDone] = await Promise.all([
+        this.bushaOption(wallet, input),
+        this.paycrestOption(wallet, input),
+        this.deps.paycrestIdentity ? this.deps.paycrestIdentity.passed().catch(() => false) : Promise.resolve(false),
+      ]);
+      // Without a passport, Self's check for Paycrest fails, so Busha comes first, and says why.
+      const bushaFirst = !selfDone && input.hasPassport !== true && busha.available;
+      const options = bushaFirst
+        ? [
+            { ...busha, recommended: true, why: "No passport needed: Busha's one-time ID check takes a government ID such as a NIN, with a selfie." },
+            { ...paycrest, note: PASSPORT_NOTE },
+          ]
+        : [busha, paycrest];
       const priced = options.filter((o) => o.bankKobo !== undefined);
       const top = priced.reduce<bigint>((most, o) => (o.bankKobo! > most ? o.bankKobo! : most), 0n);
       const view = options.map(({ bankKobo, ...o }) => ({
@@ -1646,7 +1663,12 @@ export class PaymentService {
         you_spend: `${input.amount} USDT on ${chainName(input.chain)}`,
         account_ending: input.accountNumber.slice(-4),
         options: view,
-        next: "Show the human every option with its rate and fees, and let them choose. Don't choose for them. For a ready option, call naira_payout with its payout_id. Otherwise follow its `how`, or tell them what it `needs`. Amounts are estimates until the human approves one.",
+        next:
+          (bushaFirst
+            ? (input.hasPassport === undefined ? "If the human hasn't said whether they have a passport, ask. " : "") +
+              "Without a passport, Busha is the route to use: present it first, as recommended, with its `why`, and Paycrest with its `note`. "
+            : "Show the human every option with its rate and fees, and let them choose. Don't choose for them. ") +
+          "For a ready option, call naira_payout with its payout_id. Otherwise follow its `how`, or tell them what it `needs`. Amounts are estimates until the human approves one.",
       };
     });
   }
@@ -3024,6 +3046,8 @@ export class PaymentService {
       r.service_fee_units && bridgeSponsorText(r) && ["Stellar fees", bridgeSponsorText(r)!],
       r.bitdrum_fee_units && ["Bitdrum fee", bridgeBitdrumFeeText(r)!],
       r.service_fee_tx && ["Pay-back tx", `${r.service_fee_tx} on Stellar`],
+      r.gas_topup_wei && ["BNB for fees", bridgeGasText(r)],
+      r.gas_topup_tx && ["BNB tx", `${r.gas_topup_tx} on BNB Smart Chain`],
       r.refuel === 1 && ["Gas bought", bridgeRefuelText(r)],
       ["Network fee", fee],
       r.layerswap_id && ["Reference", `Layerswap ${r.layerswap_id}`],
@@ -3932,6 +3956,7 @@ function bridgePlan(r: BridgeRow): BridgePlan {
     ...(r.to_address ? { toAddress: r.to_address } : {}),
     ...(r.service_fee_units ? { serviceFeeUnits: BigInt(r.service_fee_units) } : {}),
     ...(r.bitdrum_fee_units ? { bitdrumFeeUnits: BigInt(r.bitdrum_fee_units) } : {}),
+    ...(r.gas_topup_wei ? { gasTopUpWei: BigInt(r.gas_topup_wei), gasTopUpUnits: BigInt(r.gas_topup_units ?? "0") } : {}),
   };
 }
 
@@ -3941,10 +3966,16 @@ const bridgeTotal = (r: BridgeRow): bigint => BigInt(r.send_units) + BigInt(r.se
 /** What a move from Stellar pays back to Bitdrum's sponsor account, and for what. */
 function bridgeSponsorText(r: BridgeRow): string | undefined {
   if (!r.service_fee_units) return undefined;
-  const units = BigInt(r.service_fee_units) - BigInt(r.bitdrum_fee_units ?? "0");
+  const units = BigInt(r.service_fee_units) - BigInt(r.bitdrum_fee_units ?? "0") - BigInt(r.gas_topup_units ?? "0");
   if (units <= 0n) return undefined;
   const what = r.service_fee_opening ? "the XLM Bitdrum locked to open your Stellar address and Stellar's network fees" : "Stellar's network fees, which Bitdrum paid";
   return `${fmtToken(units, 7)} USDC, included: pays back ${what}`;
+}
+
+/** The BNB Bitdrum sends after a move from Stellar to BNB Smart Chain, and what the wallet pays for it. */
+function bridgeGasText(r: BridgeRow): string {
+  const bnb = fmtGas(Number(BigInt(r.gas_topup_wei ?? "0")) / 1e18);
+  return `${bnb} BNB, sent by Bitdrum to this wallet on BNB Smart Chain for the Busha payout's network fees, once the pay-back is in: ${fmtToken(BigInt(r.gas_topup_units ?? "0"), 7)} USDC, included`;
 }
 
 /** Bitdrum's own fee on a move from Stellar, as a share of what Layerswap moves. */
@@ -3997,12 +4028,13 @@ function bridgePrompt(r: BridgeRow): Prompt {
       { label: "Layerswap fee", value: `${fmtToken(BigInt(r.layerswap_fee_units), from.decimals)} ${from.coin}, included` },
       ...(bridgeSponsorText(r) ? [{ label: "Stellar fees", value: bridgeSponsorText(r)! }] : []),
       ...(r.bitdrum_fee_units ? [{ label: "Bitdrum fee", value: bridgeBitdrumFeeText(r)! }] : []),
+      ...(r.gas_topup_wei ? [{ label: "BNB for fees", value: bridgeGasText(r) }] : []),
       { label: "Network fee", value: stellar ? (r.service_fee_units ? "Paid by Bitdrum, and paid back in the Stellar fees above" : "None for you: Bitdrum pays Stellar's network fee") : `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}, paid from this wallet on ${from.name}` },
       { label: "Through", value: `Layerswap, which holds the ${from.coin} for the seconds it takes to move` },
     ],
     detail: [
       stellar
-        ? `It arrives as USDT at this same wallet's address on ${to.name}, where Naira payouts start. If Layerswap can't deliver it, it returns the USDC to this wallet's Stellar address, minus a network fee.`
+        ? `It arrives as USDT at this same wallet's address on ${to.name}, where the ${r.to_chain === "bsc" ? "Busha" : "Paycrest"} payout starts. If Layerswap can't deliver it, it returns the USDC to this wallet's Stellar address, minus a network fee.`
         : r.to_address
         ? `It arrives at this wallet's own ${to.name} address, made from the same recovery phrase. If Layerswap can't deliver it, it returns the USDT to this wallet on ${from.name}, minus a network fee.`
         : `It arrives at this same wallet on ${to.name}. If Layerswap can't deliver it, it returns the USDT to this wallet on ${from.name}, minus a network fee.`,
@@ -4227,7 +4259,12 @@ export interface NairaCompareInput {
   chain: string;
   bank: string;
   accountNumber: string;
+  /** Whether the human has a passport: Self's check for Paycrest needs one for now. Unknown when they haven't said. */
+  hasPassport?: boolean;
 }
+
+/** Self's check has refused national ID cards (a Nigerian one on 2026-12-09); a passport has passed. */
+const PASSPORT_NOTE = "Its ID check with Self needs a passport for now: national ID cards have failed there.";
 
 interface NairaRouteOption {
   route: string;
@@ -4245,6 +4282,9 @@ interface NairaRouteOption {
   payout_id?: string;
   bank?: string;
   needs?: string;
+  recommended?: boolean;
+  why?: string;
+  note?: string;
 }
 
 const paycrestLeft = (sent: bigint) => (sent < PAYCREST_DAILY_CAP ? PAYCREST_DAILY_CAP - sent : 0n);
@@ -4412,7 +4452,7 @@ function selfPrompt(method: "passkey" | "passphrase", state: SelfCheckState["sta
     title: state === "refused" ? "Self couldn't verify your ID" : state === "expired" ? "Your ID check needs renewing" : state === "stalled" ? "Try your ID check again" : "Verify your identity with Self",
     detail: [
       "Paycrest payouts need a one-time ID check, which Cracked Studios runs with Self.",
-      "You'll need your passport or national ID card with a chip, and the Self app on your phone.",
+      "You'll need your passport and the Self app on your phone. Self hasn't accepted national ID cards so far: without a passport, use the Busha route instead.",
       "Bitdrum keeps your name, date of birth, nationality and the document's details for five years, as Nigerian law requires. Your AI agent only learns whether the check passed.",
     ],
     action: method === "passkey" ? "Continue with passkey" : "Continue",

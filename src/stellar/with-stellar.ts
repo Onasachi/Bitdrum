@@ -2,6 +2,7 @@ import type {
   Balance,
   BridgeApi,
   FundingMethod,
+  GasSponsor,
   FundingRequest,
   IncomingPayment,
   ParsedDestination,
@@ -17,7 +18,7 @@ import type {
 
 /**
  * The wallet plus its own Stellar address: USDC there, and moves from it to
- * Celo through Layerswap. Everything else is the base wallet's.
+ * Celo or BNB Smart Chain through Layerswap. Everything else is the base wallet's.
  */
 export class WithStellar implements WalletProvider {
   readonly name: string;
@@ -27,9 +28,10 @@ export class WithStellar implements WalletProvider {
     private readonly base: WalletProvider,
     readonly stellar: StellarWallet,
     private readonly forget: () => void,
+    gas?: GasSponsor,
   ) {
     this.name = `${base.name}+stellar`;
-    this.moves = base.bridges?.fromStellar ? base.bridges.fromStellar(stellar) : base.bridges;
+    this.moves = base.bridges?.fromStellar ? base.bridges.fromStellar(stellar, gas) : base.bridges;
   }
 
   get swaps() {

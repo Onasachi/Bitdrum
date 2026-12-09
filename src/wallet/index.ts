@@ -21,10 +21,11 @@ export async function createWallet(config: AppConfig, seed: WalletSeed | undefin
 }
 
 let sponsor: { secret: string; value: import("../stellar/account.js").StellarSponsor } | undefined;
+let bnbSponsor: { key: string; value: import("./gas-sponsor.js").BnbGasSponsor } | undefined;
 
 /**
  * The wallet's Stellar address, from the same recovery phrase at SEP-0005's
- * path, for USDC moved to Celo through Layerswap. Cracked Studios' sponsor
+ * path, for USDC moved to Celo or BNB Smart Chain through Layerswap. Cracked Studios' sponsor
  * account opens it and pays its fees; its key never signs for the wallet.
  */
 async function withStellar(base: WalletProvider, config: AppConfig, seed: WalletSeed, log?: (msg: string) => void): Promise<WalletProvider> {
@@ -48,8 +49,14 @@ async function withStellar(base: WalletProvider, config: AppConfig, seed: Wallet
       const net = new StellarNet({ ...(s.horizon ? { horizon: s.horizon } : {}), ...(s.rpc ? { rpc: s.rpc } : {}) });
       sponsor = { secret: s.sponsorSecret, value: new StellarSponsor(s.sponsorSecret, net, s.dailyOpens, log) };
     }
+    // One BNB account per process too: its sends take turns for its nonce.
+    if (s.bscGas && bnbSponsor?.key !== s.bscGas.privateKey) {
+      const [{ BnbGasSponsor }, { coingeckoPrices }] = await Promise.all([import("./gas-sponsor.js"), import("./evm.js")]);
+      const rpc = config.evmUsdt?.rpc?.bsc;
+      bnbSponsor = { key: s.bscGas.privateKey, value: BnbGasSponsor.fromKey(s.bscGas.privateKey, coingeckoPrices(), { dailySends: s.bscGas.dailySends, ...(rpc ? { rpc } : {}), ...(log ? { log } : {}) }) };
+    }
     const key = deriveStellarKey(seed.mnemonic);
-    return new WithStellar(base, new StellarAccount(key, sponsor.value), () => wipeStellarKey(key));
+    return new WithStellar(base, new StellarAccount(key, sponsor.value), () => wipeStellarKey(key), s.bscGas ? bnbSponsor?.value : undefined);
   } catch (err) {
     // The rest of the wallet must still open without it.
     log?.(`Stellar unavailable: ${err instanceof Error ? err.message : String(err)}`);

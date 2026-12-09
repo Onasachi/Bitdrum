@@ -3,7 +3,8 @@ import { UserError } from "../errors.js";
 import type { EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson } from "./market.js";
-import type { BridgeApi, BridgePlan, BridgePreview, BridgeProgress, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, SolanaArrival, StellarDepositCall, StellarSource } from "./types.js";
+import type { BridgeApi, BridgePlan, BridgePreview, BridgeProgress, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, GasSponsor, SolanaArrival, StellarDepositCall, StellarSource } from "./types.js";
+import { MAX_TOPUP_WEI } from "./gas-sponsor.js";
 import { LAYERSWAP_DEPOSIT_ADDRESSES, LAYERSWAP_STELLAR_DEPOSITORY, LAYERSWAP_STELLAR_RECEIVER } from "./pins.js";
 import { STELLAR_PASSPHRASE, USDC_CONTRACT, USDC_ISSUER } from "../stellar/network.js";
 
@@ -22,8 +23,11 @@ import { STELLAR_PASSPHRASE, USDC_CONTRACT, USDC_ISSUER } from "../stellar/netwo
  * on the other chain, and a refund on this one.
  *
  * With Stellar on, it also moves USDC from the wallet's own Stellar address to
- * its address on Celo, as USDT. There the deposit is one call to Layerswap's
- * Stellar contract, checked by simulating it before it's signed.
+ * its address on Celo or BNB Smart Chain, as USDT. There the deposit is one
+ * call to Layerswap's Stellar contract, checked by simulating it before it's
+ * signed. Layerswap adds no gas from Stellar, so on BNB Smart Chain Bitdrum's
+ * own BNB account sends what the Busha route needs, and the wallet pays it
+ * back in USDC with the sponsor's other costs.
  *
  * Layerswap's answers are untrusted: its free text never reaches the agent.
  */
@@ -539,6 +543,10 @@ export function checkStellarCreated(created: LayerswapCreated, c: { dst: Arrival
 }
 
 const ceilTo = (n: bigint, step: bigint) => ((n + step - 1n) / step) * step;
+/** BNB sent after a move from Stellar is rounded up to a millionth of a BNB. */
+const TOPUP_STEP_WEI = 1_000_000_000_000n;
+/** Its price in USDC is rounded up to a thousandth of a USDC (Stellar units). */
+const TOPUP_PRICE_STEP = 10_000n;
 
 export class LayerswapBridge implements BridgeApi {
   private readonly pollMs: number;
@@ -547,13 +555,15 @@ export class LayerswapBridge implements BridgeApi {
   private readonly wallets: "all" | readonly string[];
   private readonly solana?: SolanaArrival;
   private readonly stellar?: StellarSource;
+  /** Bitdrum's own BNB account, for moves from Stellar to BNB Smart Chain. */
+  private readonly bscGas?: GasSponsor;
   /** Bitdrum's fee on moves from Stellar, in basis points of what Layerswap moves. */
   private readonly stellarFeeBps: bigint;
 
   constructor(
     private readonly evm: EvmUsdt,
     private readonly client: LayerswapClient,
-    opts: { wallets: "all" | readonly string[]; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; solana?: SolanaArrival; stellar?: StellarSource; stellarFeePct?: number },
+    opts: { wallets: "all" | readonly string[]; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; solana?: SolanaArrival; stellar?: StellarSource; stellarFeePct?: number; bscGas?: GasSponsor },
   ) {
     this.stellarFeeBps = BigInt(Math.round((opts.stellarFeePct ?? 0) * 100));
     this.wallets = opts.wallets;
@@ -562,9 +572,10 @@ export class LayerswapBridge implements BridgeApi {
     this.log = opts.log;
     this.solana = opts.solana;
     this.stellar = opts.stellar;
+    this.bscGas = opts.bscGas;
   }
 
-  private with(more: { solana?: SolanaArrival; stellar?: StellarSource }): LayerswapBridge {
+  private with(more: { solana?: SolanaArrival; stellar?: StellarSource; bscGas?: GasSponsor }): LayerswapBridge {
     return new LayerswapBridge(this.evm, this.client, {
       wallets: this.wallets,
       pollMs: this.pollMs,
@@ -573,6 +584,7 @@ export class LayerswapBridge implements BridgeApi {
       ...(this.log ? { log: this.log } : {}),
       ...(this.solana ? { solana: this.solana } : {}),
       ...(this.stellar ? { stellar: this.stellar } : {}),
+      ...(this.bscGas ? { bscGas: this.bscGas } : {}),
       ...more,
     });
   }
@@ -582,41 +594,74 @@ export class LayerswapBridge implements BridgeApi {
     return this.with({ solana: arrival });
   }
 
-  /** The same moves, plus moves from this wallet's own Stellar address to Celo. */
-  fromStellar(source: StellarSource): LayerswapBridge {
-    return this.with({ stellar: source });
+  /** The same moves, plus moves from this wallet's own Stellar address to Celo, and to BNB Smart Chain with BNB from `gas`. */
+  fromStellar(source: StellarSource, gas?: GasSponsor): LayerswapBridge {
+    return this.with({ stellar: source, ...(gas ? { bscGas: gas } : {}) });
   }
 
-  /** A move from Stellar arrives at this same wallet's address on Celo, where Naira payouts start. */
+  /**
+   * A move from Stellar arrives at this same wallet's address on Celo, where
+   * the Paycrest payout starts, or on BNB Smart Chain, where Busha's does.
+   */
   private stellarRoute(to: string): Arrival {
     if (!this.stellar) throw new UserError("Moving USDC from Stellar isn't available on this wallet.");
-    if (to.trim().toLowerCase() !== "celo") throw new UserError("Moves from Stellar go to Celo (celo), where Naira payouts start.");
-    const celo = this.evm.chains.find((c) => c.id === "celo");
-    if (!celo) throw new UserError("Moving USDC from Stellar needs Celo, and this server doesn't have it on.");
-    return evmArrival(celo, this.evm.address);
+    const t = to.trim().toLowerCase();
+    if (t !== "celo" && t !== "bsc") throw new UserError("Moves from Stellar go to BNB Smart Chain (bsc), where the Busha payout starts, or to Celo (celo), where the Paycrest payout starts.");
+    const chain = this.evm.chains.find((c) => c.id === t);
+    if (!chain) throw new UserError(`Moving USDC from Stellar to ${t === "bsc" ? "BNB Smart Chain" : "Celo"} needs that network, and this server doesn't have it on.`);
+    return evmArrival(chain, this.evm.address);
+  }
+
+  /**
+   * The BNB a move from Stellar to BNB Smart Chain needs Bitdrum to send, for
+   * the Busha route's swap and payout, and what it costs in USDC at
+   * CoinGecko's price, with the cost of sending it. None when the wallet
+   * already holds enough BNB there.
+   */
+  private async stellarGas(dst: Arrival): Promise<{ wei: bigint; units: bigint }> {
+    if (!dst.evm || dst.evm.feeCurrency) return { wei: 0n, units: 0n };
+    const [held, budget] = await Promise.all([
+      this.evm.rpcFor(dst.evm).balance(this.evm.address),
+      this.evm.gasBudget(dst.evm.id, ARRIVAL_GAS, "native"),
+    ]);
+    if (held >= budget.maxFee) return { wei: 0n, units: 0n };
+    const gas = this.bscGas;
+    if (!gas) {
+      throw new UserError(`This wallet holds too little ${dst.evm.gas} on ${dst.name} for the payout's network fees, and Bitdrum can't send it any on this server. Send a little ${dst.evm.gas} to ${this.evm.address} there, or move to Celo (celo) instead. Nothing was sent.`);
+    }
+    const wei = ceilTo(budget.maxFee - held, TOPUP_STEP_WEI);
+    if (wei > MAX_TOPUP_WEI) throw new UserError(`${dst.name}'s network fees are unusually high right now. Nothing was sent. Try again later.`);
+    const [price, cost] = await Promise.all([gas.usdPrice().catch(() => undefined), gas.sendCost()]);
+    if (price === undefined) throw new UserError(`Bitdrum can't price ${dst.evm.gas} right now, so it can't charge for the network fees on ${dst.name}. Nothing was sent. Try again in a few minutes.`);
+    // Stellar USDC has 7 decimals: units = BNB × price × 10^7, rounded up.
+    const microUsd = BigInt(Math.ceil(price * 1e6));
+    const units = ceilTo(((wei + cost) * microUsd * 10n + 10n ** 18n - 1n) / 10n ** 18n, TOPUP_PRICE_STEP);
+    return { wei, units };
   }
 
   /**
    * `amount` is all the USDC that leaves the Stellar address: what Bitdrum's
    * sponsor spends on the move (and on opening the address, once) is paid
-   * back from it, with Bitdrum's fee on what's moved, and Layerswap moves
-   * the rest.
+   * back from it, with any BNB Bitdrum sends on BNB Smart Chain and
+   * Bitdrum's fee on what's moved, and Layerswap moves the rest.
    */
   private async stellarPriced(input: BridgeQuoteInput) {
     this.allowed();
     const dst = this.stellarRoute(input.to);
     const total = moveUnits(input.amount, STELLAR_DECIMALS);
-    const costs = await this.stellar!.sponsorCosts();
-    if (total <= costs.units) {
-      throw new UserError(`That's no more than the ${decimalText(costs.units, STELLAR_DECIMALS)} USDC this move pays back to Bitdrum for Stellar's fees${costs.opening ? " and opening the address" : ""}. Nothing was sent.`);
+    const [costs, gas] = await Promise.all([this.stellar!.sponsorCosts(), this.stellarGas(dst)]);
+    if (total <= costs.units + gas.units) {
+      throw new UserError(
+        `That's no more than the ${decimalText(costs.units + gas.units, STELLAR_DECIMALS)} USDC this move pays back to Bitdrum for Stellar's fees${costs.opening ? " and opening the address" : ""}${gas.units ? ` and the BNB for fees on BNB Smart Chain` : ""}. Nothing was sent.`,
+      );
     }
     // The fee is a share of what Layerswap moves: fee = rest × bps / (10,000 + bps), rounded up to a millionth of a USDC.
-    const rest = total - costs.units;
+    const rest = total - costs.units - gas.units;
     const fee = this.stellarFeeBps > 0n ? ceilTo((rest * this.stellarFeeBps + 10_000n + this.stellarFeeBps - 1n) / (10_000n + this.stellarFeeBps), 10n) : 0n;
     const units = rest - fee;
     if (units <= 0n) throw new UserError("That's too little to move from Stellar after its fees. Nothing was sent.");
     const checked = checkStellarQuote(await this.client.quoteStellar(dst, units), dst, units);
-    return { dst, total, units, costs, fee, ...checked };
+    return { dst, total, units, costs, gas, fee, ...checked };
   }
 
   private async stellarHeld(): Promise<bigint> {
@@ -643,9 +688,10 @@ export class LayerswapBridge implements BridgeApi {
       maxFee: 0n,
       feeIn: "native",
       feeAsset: "XLM",
-      serviceFeeUnits: p.costs.units + p.fee,
+      serviceFeeUnits: p.costs.units + p.gas.units + p.fee,
       serviceFeeOpening: p.costs.opening,
       ...(p.fee > 0n ? { bitdrumFeeUnits: p.fee } : {}),
+      ...(p.gas.wei > 0n ? { gasTopUpWei: p.gas.wei, gasTopUpUnits: p.gas.units } : {}),
     };
   }
 
@@ -684,7 +730,27 @@ export class LayerswapBridge implements BridgeApi {
       return { status: "failed", deposit_tx: r.hash, error: "Stellar refused the USDC deposit, so your USDC didn't move." };
     }
     const progress = (await this.settle(id, plan, created.swap.id, r.hash, this.depositWaitMs)) ?? { status: "sending" as const, deposit_tx: r.hash };
-    return { ...progress, ...(await this.payBackSponsor(id, plan, r.hash)) };
+    const back = await this.payBackSponsor(id, plan, r.hash);
+    // The BNB goes out only once the wallet has paid for it.
+    const gas = back.service_fee_tx ? await this.sendGas(id, plan, dst) : {};
+    return { ...progress, ...back, ...gas };
+  }
+
+  /** Sends the BNB the human approved to this wallet on BNB Smart Chain. A send that fails is logged, not retried. */
+  private async sendGas(id: string, plan: BridgePlan, dst: Arrival): Promise<BridgeProgress> {
+    if (!plan.gasTopUpWei || !dst.evm) return {};
+    if (!this.bscGas) {
+      this.log?.(`move ${id}: no BNB sent: Bitdrum's BNB account isn't set up`);
+      return {};
+    }
+    try {
+      const r = await this.bscGas.send(dst.address, plan.gasTopUpWei, (hash) => this.log?.(`move ${id}: sending BNB for fees in ${hash}`));
+      if (r.status === "failed") this.log?.(`move ${id}: sending BNB for fees failed: ${r.error ?? "no reason"}`);
+      return r.hash && r.status !== "failed" ? { gas_topup_tx: r.hash } : {};
+    } catch (err) {
+      this.log?.(`move ${id}: sending BNB for fees failed: ${err instanceof Error ? err.message : String(err)}`);
+      return {};
+    }
   }
 
   /**

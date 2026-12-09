@@ -20,7 +20,7 @@ import { FakeWallet } from "../src/wallet/fake.js";
 import { createWallet } from "../src/wallet/index.js";
 import { LayerswapBridge, LayerswapClient, evmArrival } from "../src/wallet/layerswap.js";
 import { SwapNotReady } from "../src/wallet/swap.js";
-import type { NairaPayoutPlan, NairaPayoutProgress, NairaRecipient, NairaRouteInput, SolanaArrival, StellarDepositCall, StellarSource, SwapPlan, SwapProgress } from "../src/wallet/types.js";
+import type { GasSponsor, NairaPayoutPlan, NairaPayoutProgress, NairaRecipient, NairaRouteInput, SolanaArrival, StellarDepositCall, StellarSource, SwapPlan, SwapProgress } from "../src/wallet/types.js";
 import { WithSolana } from "../src/solana/with-solana.js";
 import type { SolanaSwaps } from "../src/solana/swap.js";
 import { bushaBankKobo } from "../src/wallet/ramp.js";
@@ -88,6 +88,24 @@ class FakeStellar implements StellarSource {
   }
   async outcome(hash: string) { return this.outcomes.get(hash); }
   async received(hash: string) { return this.payments.get(hash); }
+}
+
+const GAS_TX = `0x${"4e".repeat(32)}`;
+
+/** Bitdrum's BNB account: CoinGecko's BNB price, and what it sends. */
+class FakeGas implements GasSponsor {
+  readonly address = "0x000000000000000000000000000000000000bEEF";
+  price: number | undefined = 900;
+  result: "success" | "failed" = "success";
+  sent: Array<{ to: string; wei: bigint }> = [];
+  async usdPrice() { return this.price; }
+  /** 21,000 gas at 1.1 gwei. */
+  async sendCost() { return 23_100_000_000_000n; }
+  async send(to: string, wei: bigint, signed: (hash: string) => void) {
+    this.sent.push({ to, wei });
+    signed(GAS_TX);
+    return this.result === "success" ? { status: "success" as const, hash: GAS_TX } : { status: "failed" as const, hash: GAS_TX, error: "too low" };
+  }
 }
 
 /** The wallet's Solana side: its SOL, what Solana shows each delivery paid it, and CoinGecko's SOL price. */
@@ -249,6 +267,8 @@ const tempDir = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), "bitdrum
 interface SetupOptions extends LsOptions {
   /** USDT on Celo. */
   held?: string;
+  /** Bitdrum's BNB account, for moves from Stellar to BNB Smart Chain. */
+  bscGas?: GasSponsor;
   celoCoin?: bigint;
   bscCoin?: bigint;
   bscHeld?: string;
@@ -286,7 +306,7 @@ async function setup(o: SetupOptions = {}) {
   const api = fakeLayerswap(o);
   const moves = new LayerswapBridge(evm, new LayerswapClient(API_KEY, api.fetchImpl), { wallets: o.wallets ?? "all", pollMs: 1, depositWaitMs: 5, ...(o.stellarFeePct ? { stellarFeePct: o.stellarFeePct } : {}) });
   const withSol = o.solana ? moves.toSolana(o.solana) : moves;
-  const bridge = o.stellar ? withSol.fromStellar(o.stellar) : withSol;
+  const bridge = o.stellar ? withSol.fromStellar(o.stellar, o.bscGas) : withSol;
   const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000 }), evm, async () => ({}), o.swaps as never, o.busha as never, undefined, bridge);
   const store = new Store(path.join(dir, "bridge.db"));
   const prompts: Prompt[] = [];
@@ -1489,10 +1509,84 @@ describe("moving USDC from this wallet's Stellar address to Celo", () => {
     await expect(fromStellar(await stellarSetup({ usdc: 50_000_000n }))).rejects.toThrow("Not enough USDC on Stellar: this wallet holds 5 USDC there. Nothing was sent.");
   });
 
-  it("goes only to Celo, and only for wallets with a Stellar address", async () => {
+  it("goes to Celo or BNB Smart Chain, and only for wallets with a Stellar address", async () => {
     const s = await stellarSetup();
-    await expect(s.svc.quoteBridge({ from: "stellar", to: "bsc", amount: 10 })).rejects.toThrow("Moves from Stellar go to Celo (celo), where Naira payouts start.");
+    await expect(s.svc.quoteBridge({ from: "stellar", to: "solana", amount: 10 })).rejects.toThrow("Moves from Stellar go to BNB Smart Chain (bsc), where the Busha payout starts, or to Celo (celo), where the Paycrest payout starts.");
     await expect(quote(await setup(), 10, "stellar", "celo")).rejects.toThrow("Moving USDC from Stellar isn't available on this wallet.");
+  });
+
+  describe("to BNB Smart Chain, with BNB from Bitdrum for the Busha payout's fees", () => {
+    const toBsc = async (s: S, amount = 10) => (await s.svc.quoteBridge({ from: "stellar", to: "bsc", amount })) as View;
+    const gasSetup = async (o: SetupOptions & { usdc?: bigint | null } = {}) => {
+      const gas = new FakeGas();
+      return { ...(await stellarSetup({ bscGas: gas, ...o })), gas };
+    };
+
+    it("charges the BNB in the pay-back, at its price, and sends it only once the pay-back is in", async () => {
+      const s = await gasSetup();
+      const q = await toBsc(s);
+      // 1M gas at the fake chain's 2.1 gwei: 0.0021 BNB, plus 0.0000231 BNB to send it, at $900: 1.910790 USDC, rounded up to 1.911.
+      expect(q).toMatchObject({
+        you_send: "10 USDC on Stellar",
+        you_get_at_least: expect.stringMatching(/ USDT$/),
+        bnb_for_fees: "0.0021 BNB, sent by Bitdrum to this wallet on BNB Smart Chain for the Busha payout's network fees, once the pay-back is in: 1.911 USDC, included",
+        arrives_at: "this same wallet's address on BNB Smart Chain",
+      });
+      expect(q.you_get_about).toMatch(/ USDT on BNB Smart Chain$/);
+      expect(q.stellar_fees_paid_back).toBeUndefined();
+      const asked = s.api.quotes()[0]!.query;
+      expect([asked.get("destination_network"), asked.get("destination_token"), asked.get("amount")]).toEqual(["BSC_MAINNET", BSC.usdt, "8.089"]);
+      expect(s.gas.sent).toHaveLength(0);
+
+      const out = (await s.svc.bridge(q.bridge_id)) as unknown as View;
+      expect(s.prompts[0]!.title).toBe("Move USDC from Stellar to BNB Smart Chain?");
+      expect(rows(s.prompts[0]!)["BNB for fees"]).toBe(q.bnb_for_fees);
+      expect(s.prompts[0]!.detail![0]).toContain("where the Busha payout starts");
+      expect(s.xlm.paidBack).toEqual([19_110_000n]);
+      expect(s.gas.sent).toEqual([{ to: getAddress(ME), wei: 2_100_000_000_000_000n }]);
+      expect(out.bnb_tx).toBe(GAS_TX);
+
+      s.bsc.paid(OUT_HASH, BSC.usdt, ME, parseUnits("8", 18));
+      s.api.set({ status: "completed", transactions: [{ type: "output", status: "completed", transaction_hash: OUT_HASH }] });
+      const done = await status(s, q.bridge_id);
+      expect(done).toMatchObject({ status: "completed", received: "8 USDT" });
+      expect(done.receipt).toContain(`BNB tx      : ${GAS_TX} on BNB Smart Chain\n`);
+    });
+
+    it("adds no BNB when the wallet already holds enough there", async () => {
+      const s = await gasSetup({ bscCoin: 10n ** 16n });
+      const q = await toBsc(s);
+      expect(q.bnb_for_fees).toBeUndefined();
+      expect(s.api.quotes()[0]!.query.get("amount")).toBe("10");
+      await s.svc.bridge(q.bridge_id);
+      expect(s.gas.sent).toHaveLength(0);
+    });
+
+    it("sends no BNB when the pay-back failed, or the deposit didn't land", async () => {
+      const unpaid = await gasSetup();
+      unpaid.xlm.payBackResult = "failed";
+      await unpaid.svc.bridge((await toBsc(unpaid)).bridge_id);
+      const slow = await gasSetup();
+      slow.xlm.result = "pending";
+      await slow.svc.bridge((await toBsc(slow)).bridge_id);
+      expect([unpaid.gas.sent, slow.gas.sent]).toEqual([[], []]);
+    });
+
+    it("refuses without Bitdrum's BNB account, or without a BNB price", async () => {
+      await expect(toBsc(await stellarSetup())).rejects.toThrow(/holds too little BNB on BNB Smart Chain for the payout's network fees, and Bitdrum can't send it any on this server/);
+      const s = await gasSetup();
+      s.gas.price = undefined;
+      await expect(toBsc(s)).rejects.toThrow("Bitdrum can't price BNB right now, so it can't charge for the network fees on BNB Smart Chain. Nothing was sent. Try again in a few minutes.");
+    });
+
+    it("keeps the move when the BNB send fails, with no BNB tx on it", async () => {
+      const s = await gasSetup();
+      s.gas.result = "failed";
+      const out = (await s.svc.bridge((await toBsc(s)).bridge_id)) as unknown as View;
+      expect(out.status).toBe("bridging");
+      expect(out.pay_back_tx).toBeDefined();
+      expect(out.bnb_tx).toBeUndefined();
+    });
   });
 
   it("refuses a quote for another token, or one that costs too much", async () => {
@@ -1668,6 +1762,14 @@ describe("the Stellar setting", () => {
     expect(() => loadConfig({ ...on, BITDRUM_STELLAR: "yes" })).toThrow(/comma list/);
     expect(() => loadConfig({ ...on, STELLAR_RPC_URL: "http://rpc.example" })).toThrow(/https/);
     expect(loadConfig({ ...on, BITDRUM_STELLAR: ME.toLowerCase(), STELLAR_DAILY_OPENS: "5" }).stellar).toMatchObject({ wallets: [ME], dailyOpens: 5 });
+  });
+
+  it("takes Bitdrum's BNB account for moves to BNB Smart Chain, and never repeats its key", () => {
+    const key = "ab".repeat(32);
+    expect(loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: `0x${key.toUpperCase()}` }).stellar?.bscGas).toEqual({ privateKey: `0x${key}`, dailySends: 100 });
+    expect(loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: key, BSC_GAS_DAILY_SENDS: "7" }).stellar?.bscGas?.dailySends).toBe(7);
+    expect(() => loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: "zz12" })).toThrow("BSC_GAS_SPONSOR_KEY must be a private key: 64 hexadecimal characters, with or without 0x.");
+    expect(() => loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: `${key}00` })).toThrow(/^(?!.*abab)/);
   });
 
   it("gives the wallet its SEP-0005 Stellar address and moves from it, and only to listed wallets", async () => {

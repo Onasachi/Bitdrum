@@ -72,7 +72,7 @@ export function createServer(rt: Runtime): McpServer {
           ? "On Solana, the wallet has its own address (fund_wallet method solana): check_solana_token checks any Solana token with CoinGecko's data before buying it, and quote_solana_swap then solana_swap swap through Jupiter, held to CoinGecko's market price. Show the human the token check, especially its warnings. quote_solana_send then solana_send send SOL or a token from that address to another Solana wallet. "
           : "") +
         (stellar
-          ? "For Stellar USDC, the wallet has its own Stellar address (fund_wallet method stellar), which takes USDC from any Stellar wallet or exchange with no memo; quote_bridge from stellar to celo moves it to Celo as USDT for a Naira payout. "
+          ? "For Stellar USDC, the wallet has its own Stellar address (fund_wallet method stellar), which takes USDC from any Stellar wallet or exchange with no memo; quote_bridge from stellar moves it as USDT for a Naira payout: to bsc for the Busha route (no passport needed; Bitdrum sends the BNB for fees and charges it in the move), or to celo for the Paycrest route (its ID check with Self needs a passport). "
           : "") +
         "get_receipt gives any finished transaction's receipt again. " +
         "If the user is new, asks for help, a menu, a tutorial, or what Bitdrum can do, call get_started and present its menu. " +
@@ -382,7 +382,10 @@ export function createServer(rt: Runtime): McpServer {
           ? "It also moves USDT from either network to this wallet's own Solana address (to: solana), as Solana USDT. When the wallet holds less than 0.005 SOL, about 0.50 USDT of the amount arrives as SOL for Solana's fees, valued at CoinGecko's price. Layerswap's fee to Solana is about 0.18 USDT plus 0.2% from Celo. "
           : "") +
         (stellar
-          ? "It also moves USDC from this wallet's own Stellar address to Celo (from: stellar, to: celo), arriving as USDT; amount is then in USDC. Layerswap's fee from Stellar is about 0.06 USDC plus 0.07%. Bitdrum's sponsor pays Stellar's network fees and is paid back in USDC out of the amount: the fees, and on the first move the 1.5 XLM it locked to open the address, at Stellar's XLM price, plus Bitdrum's fee (0.5% of what's moved unless set otherwise). Then quote a Naira payout from Celo. "
+          ? "It also moves USDC from this wallet's own Stellar address (from: stellar) to BNB Smart Chain (to: bsc) or Celo (to: celo), arriving as USDT; amount is then in USDC. " +
+            "For a Naira payout, ask whether the human has a passport: without one, move to bsc, where the Busha route runs; with one, celo (Paycrest) works too. " +
+            "Layerswap's fee from Stellar is about 0.06 USDC plus 0.07% to Celo, a little more to BNB Smart Chain. Bitdrum's sponsor pays Stellar's network fees and is paid back in USDC out of the amount: the fees, and on the first move the 1.5 XLM it locked to open the address, at Stellar's XLM price, plus Bitdrum's fee (0.5% of what's moved unless set otherwise). " +
+            "To bsc, when the wallet holds too little BNB there for the Busha payout's fees, Bitdrum also sends it BNB once the pay-back is in, charged in the same pay-back at CoinGecko's price. Then compare_naira_routes on that chain. "
           : "") +
         "Returns a bridge_id to start with `bridge`.",
       {
@@ -431,7 +434,7 @@ export function createServer(rt: Runtime): McpServer {
     );
     tool(
       "paycrest_verify_identity",
-      "Paycrest payouts (quote_usdt_naira_payout) need the sender to pass a one-time ID check with Self first. Returns where that check stands. If it's needed, this opens a prompt on the human's Bitdrum page that leads to Self: they scan the chip in their passport or national ID card with the Self app. Never ask for ID details or photos in chat: you never see them or the link, only whether the check passed.",
+      "Paycrest payouts (quote_usdt_naira_payout) need the sender to pass a one-time ID check with Self first. Returns where that check stands. If it's needed, this opens a prompt on the human's Bitdrum page that leads to Self: they scan the chip in their passport with the Self app. Self hasn't accepted national ID cards so far: if the human has no passport, use the Busha route instead (naira_verify_identity). Never ask for ID details or photos in chat: you never see them or the link, only whether the check passed.",
       {},
       () => s.paycrestVerifyIdentity(ctx()),
     );
@@ -486,15 +489,16 @@ export function createServer(rt: Runtime): McpServer {
         "compare_naira_routes",
         rt.config.paycrest
           ? "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what each route would pay for the same USDT, with every fee, so the human can choose: Busha, which needs a one-time ID check, or Paycrest, which needs a one-time ID check with Self and is limited to 1,000 USDT per wallet in any 24 hours. " +
-              "From Celo, the Busha route first moves the USDT to BNB Smart Chain, within its one approval. Books nothing and moves nothing. Show them both options and let them pick."
+              "From Celo, the Busha route first moves the USDT to BNB Smart Chain, within its one approval. Books nothing and moves nothing. Show them both options and let them pick, but without a passport, Busha is the one to use: Self's check doesn't accept national ID cards yet."
           : "Use this first when the human wants to turn USDT into Naira in a bank account. Shows what the Busha route would pay, with every fee, and its steps, and gives a payout_id once it's ready. Busha needs a one-time ID check. From Celo, the USDT first moves to BNB Smart Chain, within the payout's one approval. Books nothing and moves nothing.",
         {
           amount_usdt: z.number().positive().describe("USDT leaving the wallet in total, to two decimals. Every fee comes out of this"),
           chain: z.enum(["celo", "bsc"]).describe("The network holding the USDT"),
           bank: z.string().min(2).max(60).describe("The bank's name, e.g. GTBank, Access, OPay"),
           account_number: z.string().regex(/^\d{6,12}$/, "6 to 12 digits").describe("The recipient's account number"),
+          has_passport: z.boolean().optional().describe("Whether the human has a passport. Ask if you don't know: Paycrest's ID check with Self needs one for now, so without one Busha comes first"),
         },
-        (a) => s.compareNairaRoutes({ amount: a.amount_usdt, chain: a.chain, bank: a.bank, accountNumber: a.account_number }),
+        (a) => s.compareNairaRoutes({ amount: a.amount_usdt, chain: a.chain, bank: a.bank, accountNumber: a.account_number, ...(a.has_passport === undefined ? {} : { hasPassport: a.has_passport }) }),
         { readOnlyHint: true },
       );
     }

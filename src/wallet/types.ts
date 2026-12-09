@@ -218,7 +218,7 @@ export interface SwapApi {
 }
 
 export interface BridgeQuoteInput {
-  /** Bitdrum chain ids: celo or bsc. `to` may also be solana, this wallet's own Solana address, when it has one; `from` may be stellar, this wallet's own Stellar address (USDC), to celo. */
+  /** Bitdrum chain ids: celo or bsc. `to` may also be solana, this wallet's own Solana address, when it has one; `from` may be stellar, this wallet's own Stellar address (USDC), to celo or bsc. */
   from: string;
   to: string;
   /** USDT leaving `from`. */
@@ -248,6 +248,10 @@ export interface BridgePlan {
   serviceFeeUnits?: bigint;
   /** From Stellar: Bitdrum's own fee, the part of `serviceFeeUnits` that isn't paying the sponsor back. */
   bitdrumFeeUnits?: bigint;
+  /** From Stellar to BNB Smart Chain: the BNB (18-decimal units) Bitdrum sends this wallet there for the Busha route's fees, once the pay-back is in. */
+  gasTopUpWei?: bigint;
+  /** What that BNB and its sending cost, in Stellar USDC units: part of `serviceFeeUnits`. */
+  gasTopUpUnits?: bigint;
 }
 
 export interface BridgeQuoteResult extends BridgePlan {
@@ -276,6 +280,8 @@ export interface BridgeProgress {
   refunded_units?: string;
   fee_paid?: string;
   service_fee_tx?: string;
+  /** The transaction that sent Bitdrum's BNB to this wallet on BNB Smart Chain. */
+  gas_topup_tx?: string;
   error?: string;
 }
 
@@ -301,8 +307,23 @@ export interface BridgeApi {
   gasOn(chain: string): Promise<bigint>;
   /** The same moves, plus moves to this wallet's own Solana address. */
   toSolana?(arrival: SolanaArrival): BridgeApi;
-  /** The same moves, plus moves from this wallet's own Stellar address to Celo. */
-  fromStellar?(source: StellarSource): BridgeApi;
+  /** The same moves, plus moves from this wallet's own Stellar address to Celo, and to BNB Smart Chain with BNB from `gas` for fees there. */
+  fromStellar?(source: StellarSource, gas?: GasSponsor): BridgeApi;
+}
+
+/**
+ * Bitdrum's own account on BNB Smart Chain, which sends a wallet the little
+ * BNB its Busha payout needs after a move from Stellar, where Layerswap adds
+ * none. The wallet pays it back, in USDC, before any is sent.
+ */
+export interface GasSponsor {
+  readonly address: string;
+  /** BNB's price in dollars. Undefined: none to be had now. */
+  usdPrice(): Promise<number | undefined>;
+  /** The most one send costs the sponsor in network fees, in 18-decimal units. */
+  sendCost(): Promise<bigint>;
+  /** Sends `wei` BNB to `to`. `signed` gets the hash before it goes out. */
+  send(to: string, wei: bigint, signed: (hash: string) => void): Promise<{ status: "success" | "failed" | "pending"; hash?: string; error?: string }>;
 }
 
 /**

@@ -750,6 +750,38 @@ describe("comparing the two routes", () => {
     expect(JSON.stringify(out)).not.toContain(ACCOUNT);
   });
 
+  describe("without a passport", () => {
+    const unchecked = () => setup({ busha: busha(), swaps, selfCheck: async () => false });
+    const comparePassport = async (s: S, hasPassport?: boolean) =>
+      (await s.svc.compareNairaRoutes({ amount: 10, chain: s.id, bank: "GTBank", accountNumber: ACCOUNT, ...(hasPassport === undefined ? {} : { hasPassport }) })) as unknown as { options: View[]; next: string };
+
+    it("puts Busha first, as recommended, until the human says they have a passport", async () => {
+      const out = await comparePassport(await unchecked());
+      expect(out.options.map((o) => o.route)).toEqual(["Busha", "Paycrest"]);
+      expect(out.options[0]).toMatchObject({ recommended: true, why: "No passport needed: Busha's one-time ID check takes a government ID such as a NIN, with a selfie." });
+      expect(out.options[1]).toMatchObject({ note: "Its ID check with Self needs a passport for now: national ID cards have failed there." });
+      expect(out.options[1]!.recommended).toBeUndefined();
+      expect(out.next).toMatch(/^If the human hasn't said whether they have a passport, ask\. Without a passport, Busha is the route to use/);
+      const no = await comparePassport(await unchecked(), false);
+      expect(no.options[0]!.recommended).toBe(true);
+      expect(no.next).toMatch(/^Without a passport, Busha is the route to use/);
+    });
+
+    it("leaves the choice to the human with a passport, or once Self's check has passed", async () => {
+      const withPassport = await comparePassport(await unchecked(), true);
+      const checked = await comparePassport(await setup({ busha: busha(), swaps }));
+      for (const out of [withPassport, checked]) {
+        expect(out.options.some((o) => o.recommended || o.note)).toBe(false);
+        expect(out.next).toMatch(/^Show the human every option/);
+      }
+    });
+
+    it("recommends nothing when Busha isn't on", async () => {
+      const out = await comparePassport(await setup({ selfCheck: async () => false }));
+      expect(out.options.some((o) => o.recommended)).toBe(false);
+    });
+  });
+
   it("moves nothing and books nothing", async () => {
     const s = await setup({ busha: busha(), swaps });
     await compare(s, 10);
