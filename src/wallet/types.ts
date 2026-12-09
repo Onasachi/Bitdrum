@@ -25,6 +25,8 @@ export interface PayoutTarget {
   provider?: string;
   /** Exact amount the recipient gets, in the asset, for routes that pay a set amount. */
   amountOut?: number;
+  /** BNB (wei) Bitdrum sends the wallet before this payment, for its network fee: counted as held when quoting. */
+  gasArriving?: bigint;
   /**
    * Own-balance routes, when sending: the network fee the human approved, in
    * the route's fee asset. The payment is built to cost at most this.
@@ -223,6 +225,8 @@ export interface BridgeQuoteInput {
   to: string;
   /** USDT leaving `from`. */
   amount: number;
+  /** BNB (wei) Bitdrum sends the wallet on `from` before the deposit, for its network fee: counted as held when quoting. */
+  gasArriving?: bigint;
 }
 
 /**
@@ -527,6 +531,8 @@ export interface UsdtNairaInput {
   bankCode: string;
   accountNumber: string;
   minNaira?: number;
+  /** BNB (wei) Bitdrum sends the wallet before the deposit, for its network fee: counted as held when quoting. */
+  gasArriving?: bigint;
 }
 
 /** USDT to a Nigerian bank account through Paycrest, when enabled. */

@@ -95,7 +95,7 @@ export class WithEvmUsdt implements WalletProvider {
     const chain = this.evm.chain(payout.chain);
     // Sending: build it to cost at most what the human approved, in the asset they approved it in.
     const feeIn = payout.feeAsset === undefined ? payout.feeIn : feeChoice(chain, payout.feeAsset);
-    const q = await this.evm.quote(chain.id, dest.value, amount, payout.maxFee === undefined ? undefined : gasToWei(payout.maxFee), feeIn);
+    const q = await this.evm.quote(chain.id, dest.value, amount, payout.maxFee === undefined ? undefined : gasToWei(payout.maxFee), feeIn, payout.gasArriving ?? 0n);
     const fee = Number(gasText(q.maxFee));
     const rate = await this.base.btcUsdRate();
     // Only labels the fee in dollars and counts it toward limits; without a price the fee counts as 0.

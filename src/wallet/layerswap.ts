@@ -865,10 +865,12 @@ export class LayerswapBridge implements BridgeApi {
   }
 
   /** The fee for the deposit, in the gas coin when the wallet holds enough, else in USDT where the chain takes it (Celo). */
-  private async feePlan(src: EvmChain, units: bigint): Promise<{ feeIn: FeeChoice; maxFee: bigint; feeAsset: string }> {
+  private async feePlan(src: EvmChain, units: bigint, gasArriving = 0n): Promise<{ feeIn: FeeChoice; maxFee: bigint; feeAsset: string }> {
     const me = this.evm.address;
     const rpc = this.evm.rpcFor(src);
-    const [held, native] = await Promise.all([rpc.tokenBalance(src.usdt, me), rpc.balance(me)]);
+    const [held, holds] = await Promise.all([rpc.tokenBalance(src.usdt, me), rpc.balance(me)]);
+    // BNB Bitdrum sends before the deposit counts as held.
+    const native = holds + gasArriving;
     let feeIn: FeeChoice = "native";
     let gas = await this.evm.gasBudget(src.id, TRANSFER_GAS, "native");
     if (native < gas.maxFee) {
@@ -903,7 +905,7 @@ export class LayerswapBridge implements BridgeApi {
   async quote(input: BridgeQuoteInput): Promise<BridgeQuoteResult> {
     if (input.from.trim().toLowerCase() === "stellar") return this.quoteStellar(input);
     const p = await this.priced(input);
-    const fee = await this.feePlan(p.src, p.units);
+    const fee = await this.feePlan(p.src, p.units, input.gasArriving ?? 0n);
     return {
       from: p.src.id,
       to: p.dst.id,

@@ -49,6 +49,9 @@ export interface QuoteRow extends QuotePayout {
   fee_sats: number;
   btc_usd_rate: number | null;
   memo: string | null;
+  /** On BNB Smart Chain without enough BNB: what Bitdrum sends (wei) and the USDT the wallet pays for it (18-decimal units). */
+  gas_topup_wei?: string | null;
+  gas_topup_units?: string | null;
   created_at: number;
   expires_at: number;
   status: QuoteStatus;
@@ -74,6 +77,9 @@ export interface PaymentRow {
   payout_fee_paid: string | null;
   /** Lightning payment hash, saved before sending so a lost outcome can be found. */
   payment_hash: string | null;
+  /** Bitdrum's BNB, and the wallet's USDT pay-back for it. */
+  gas_topup_tx?: string | null;
+  gas_payback_tx?: string | null;
   created_at: number;
   sent_at: number | null;
 }
@@ -119,6 +125,10 @@ export type NairaPayoutStatus = "quoted" | "awaiting_approval" | "moving" | "swa
 export type NairaFeeStatus = "due" | "sending" | "paid" | "waived" | "unpaid";
 
 export interface NairaPayoutRow {
+  /** On BNB Smart Chain without enough BNB: what Bitdrum sends (wei) and the USDT the wallet pays for it (18-decimal units). */
+  gas_topup_wei?: string | null;
+  gas_topup_units?: string | null;
+
   id: string;
   chain: string;
   /** cNGN base units. */
@@ -184,6 +194,13 @@ const BILL_DONE_WITH_ACCOUNT: readonly BillOrderStatus[] = [...BILL_FINAL, "proc
 
 export interface BillRow {
   id: string;
+  /** On BNB Smart Chain without enough BNB: what Bitdrum sends (wei) and the USDT the wallet pays for it (18-decimal units). */
+  gas_topup_wei?: string | null;
+  gas_topup_units?: string | null;
+  /** Bitdrum's BNB, and the wallet's USDT pay-back for it. */
+  gas_topup_tx?: string | null;
+  gas_payback_tx?: string | null;
+
   /** airtime, data, tv or electricity. */
   product: string;
   /** FalconPay's id for the provider, and the name shown for it. */
@@ -318,6 +335,11 @@ export type BridgeStatus = "quoted" | "awaiting_approval" | "starting" | "sendin
 /** A move of this wallet's own USDT between networks, through Layerswap. Amounts are base units as decimal strings. */
 export interface BridgeRow {
   id: string;
+  /** From BNB Smart Chain without enough BNB: what Bitdrum sends there first (wei), the USDT the wallet pays for it, and both transactions. */
+  src_gas_wei?: string | null;
+  src_gas_units?: string | null;
+  src_gas_tx?: string | null;
+  src_gas_payback_tx?: string | null;
   from_chain: string;
   to_chain: string;
   /** Base units of `from_chain`'s USDT. */
@@ -798,6 +820,17 @@ export class Store {
         this.db.exec("DROP TABLE airtime_orders");
       })();
     }
+    // BNB Bitdrum sends on BNB Smart Chain, and its pay-back.
+    for (const [table, names] of [
+      ["quotes", ["gas_topup_wei", "gas_topup_units"]],
+      ["payments", ["gas_topup_tx", "gas_payback_tx"]],
+      ["bill_orders", ["gas_topup_wei", "gas_topup_units", "gas_topup_tx", "gas_payback_tx"]],
+      ["naira_payouts", ["gas_topup_wei", "gas_topup_units"]],
+      ["bridges", ["src_gas_wei", "src_gas_units", "src_gas_tx", "src_gas_payback_tx"]],
+    ] as const) {
+      const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      for (const name of names) if (!columns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} TEXT`);
+    }
     this.db
       .prepare("INSERT OR IGNORE INTO limits (id, per_tx_sats, daily_sats, require_confirm_above_sats) VALUES (1, ?, ?, ?)")
       .run(DEFAULT_LIMITS.per_tx_sats, DEFAULT_LIMITS.daily_sats, DEFAULT_LIMITS.require_confirm_above_sats);
@@ -1133,11 +1166,11 @@ export class Store {
     this.db
       .prepare(
         `INSERT INTO quotes (id, payee_id, destination, dest_type, amount_sats, amount_usd, currency, fee_sats, btc_usd_rate, memo,
-           payout_chain, payout_asset, payout_provider, payout_estimated_out, payout_service_fee, payout_fee_asset, created_at, expires_at, status)
+           payout_chain, payout_asset, payout_provider, payout_estimated_out, payout_service_fee, payout_fee_asset, gas_topup_wei, gas_topup_units, created_at, expires_at, status)
          VALUES (@id, @payee_id, @destination, @dest_type, @amount_sats, @amount_usd, @currency, @fee_sats, @btc_usd_rate, @memo,
-           @payout_chain, @payout_asset, @payout_provider, @payout_estimated_out, @payout_service_fee, @payout_fee_asset, @created_at, @expires_at, @status)`,
+           @payout_chain, @payout_asset, @payout_provider, @payout_estimated_out, @payout_service_fee, @payout_fee_asset, @gas_topup_wei, @gas_topup_units, @created_at, @expires_at, @status)`,
       )
-      .run(q);
+      .run({ gas_topup_wei: null, gas_topup_units: null, ...q });
   }
 
   getQuote(id: string): QuoteRow | undefined {

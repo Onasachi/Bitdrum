@@ -547,7 +547,7 @@ export class EvmUsdt {
    * needs more. Celo charges either way: without `feeIn` it takes CELO if the
    * wallet holds enough (cheaper, and it leaves the USDT whole), else USDT.
    */
-  async quote(chainId: string, recipient: string, amount: number, approvedMaxFee?: bigint, feeIn?: FeeChoice): Promise<EvmQuote> {
+  async quote(chainId: string, recipient: string, amount: number, approvedMaxFee?: bigint, feeIn?: FeeChoice, gasArriving = 0n): Promise<EvmQuote> {
     const c = this.chain(chainId);
     const to = checksumAddress(recipient);
     if (to === this.address) throw new UserError("That's this wallet's own EVM address.");
@@ -556,7 +556,9 @@ export class EvmUsdt {
     // An approved cap is a number in one asset: it must never drift to the other.
     if (approvedMaxFee !== undefined && c.feeCurrency && !feeIn) throw new Error("An approved network fee needs its asset.");
     const rpc = this.rpcFor(c);
-    const [usdt, native] = await Promise.all([rpc.tokenBalance(c.usdt, this.address), rpc.balance(this.address)]);
+    const [usdt, held] = await Promise.all([rpc.tokenBalance(c.usdt, this.address), rpc.balance(this.address)]);
+    // Gas that Bitdrum sends before this transaction counts as held.
+    const native = held + gasArriving;
     if (usdt < units) {
       // Exchanges may have sent the network's other USDT: say where it is rather than "you have nothing".
       const other = this.chains.find((x) => x.variantOf === c.id);

@@ -441,7 +441,9 @@ export class PaycrestPayouts implements UsdtNairaApi {
 
     // The wallet is checked before the bank, so an unfunded wallet can't be used to look up people's names.
     const rpc = this.evm.rpcFor(chain);
-    const [held, native] = await Promise.all([rpc.tokenBalance(chain.usdt, me), rpc.balance(me)]);
+    const [held, holds] = await Promise.all([rpc.tokenBalance(chain.usdt, me), rpc.balance(me)]);
+    // BNB Bitdrum sends before the deposit counts as held.
+    const native = holds + (input.gasArriving ?? 0n);
     let feeIn: FeeChoice = "native";
     let gas = await this.evm.gasBudget(chain.id, TRANSFER_GAS, "native");
     if (native < gas.maxFee) {

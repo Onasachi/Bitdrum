@@ -152,3 +152,28 @@ export function routeSignPlan(id: string, t: RouteSignTerms, now = Date.now()): 
     proofs: true,
   });
 }
+
+/** BNB Bitdrum sends a wallet on BNB Smart Chain before the rest, and the USDT it's paid back with. */
+export interface BnbPayback {
+  /** Bitdrum's BNB account, which the pay-back goes to. */
+  to: string;
+  /** The USDT pay-back, in BNB Smart Chain's 18-decimal units. */
+  units: bigint;
+  /** The BNB sent, in wei: the pay-back's own fee comes out of it. */
+  wei: bigint;
+}
+
+/**
+ * The same plan, also letting the page sign the one USDT pay-back for
+ * Bitdrum's BNB: exactly to Bitdrum's BNB account, at most the quoted USDT,
+ * its fee within the BNB that arrived for it.
+ */
+export function withBnbPayback(p: SignPlan | undefined, g: BnbPayback | undefined): SignPlan | undefined {
+  if (!p || !g) return p;
+  const bsc = chainOf("bsc");
+  return {
+    ...p,
+    spends: [...p.spends, { chainId: bsc.chainId, token: bsc.usdt, to: { address: g.to }, maxUnits: g.units.toString() }],
+    gas: mergeGas([...p.gas, gas("bsc", "native", g.wei)]),
+  };
+}

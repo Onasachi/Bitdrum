@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { swapSignPlan, withBnbPayback } from "../src/signer/plans.js";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -912,7 +913,7 @@ describe("a Naira payout from USDT, with one approval", () => {
 
   describe("from BNB Smart Chain without BNB", () => {
     const UNFUNDED = { bscHeld: "20", bscCoin: 0n };
-    const sponsored = async (o: SetupOptions = {}) => {
+    const sponsored = async (o: Parameters<typeof routeSetup>[0] = {}) => {
       const gas = new FakeGas();
       const r = await routeSetup({ ...UNFUNDED, bscGas: gas, ...o });
       gas.chain = r.bsc;
@@ -975,6 +976,39 @@ describe("a Naira payout from USDT, with one approval", () => {
       expect(payback[1]).toBe(parseUnits("0.275", 18));
       expect(r.sw.plans[0]!.sellUnits).toBe(parseUnits("9.725", 18));
       expect(out.receipt).toContain("BNB for fees: 0.000282 BNB from Bitdrum");
+    });
+
+    it("covers a USDT send on BNB Smart Chain: BNB from Bitdrum, paid for first, then the send", async () => {
+      const r = await sponsored();
+      const to = "0x00000000000000000000000000000000000b0b01";
+      const q = (await r.svc.quote({ destination: to, amount: 5, currency: "usd", pay_from: "evm_usdt", chain: "bsc" })) as unknown as View;
+      expect(q.bnb_for_fees).toMatch(/^0\.\d+ BNB from Bitdrum for the network fee, paid for first with 0\.\d+ USDT from this wallet, on top$/);
+      const out = (await r.svc.pay(q.quote_id)) as unknown as View;
+      expect(out).toMatchObject({ status: expect.stringMatching(/^(pending|sent)$/), bnb_tx: GAS_TX, bnb_payback_tx: expect.stringMatching(/^0x/) });
+      expect(r.gas.sent).toHaveLength(1);
+      const [payback, send] = r.bsc.sent.map((t) => ERC20.decodeFunctionData("transfer", t.data));
+      expect(getAddress(payback![0] as string)).toBe(getAddress(r.gas.address));
+      expect([getAddress(send![0] as string), send![1]]).toEqual([getAddress(to), parseUnits("5", 18)]);
+    });
+
+    it("covers a move from BNB Smart Chain: BNB from Bitdrum, paid for first, then the deposit", async () => {
+      const r = await sponsored();
+      const q = (await r.svc.quoteBridge({ from: "bsc", to: "celo", amount: 5 })) as unknown as View;
+      expect(q.bnb_for_fees).toMatch(/^0\.\d+ BNB from Bitdrum for the network fee/);
+      await r.svc.bridge(q.bridge_id);
+      await vi.waitFor(() => expect(r.bsc.sent.length).toBeGreaterThanOrEqual(2), { timeout: 4_000, interval: 2 });
+      expect(r.gas.sent).toHaveLength(1);
+      expect(getAddress(ERC20.decodeFunctionData("transfer", r.bsc.sent[0]!.data)[0] as string)).toBe(getAddress(r.gas.address));
+      const view = (await r.svc.bridgeStatus(q.bridge_id)) as unknown as View;
+      expect(view).toMatchObject({ bnb_tx: GAS_TX, bnb_payback_tx: expect.stringMatching(/^0x/) });
+    });
+
+    it("lets a wallet that signs in the browser sign the pay-back, and nothing more", () => {
+      const base = swapSignPlan("sw_1", { chain: "bsc", sell: "USDT", buy: "cNGN", sellUnits: 10n ** 19n, buyUnits: 1n, minBuyUnits: 1n, maxFee: 1000n, venue: "textile" } as never);
+      const plan = withBnbPayback(base, { to: "0x00000000000000000000000000000000000b0b02", units: 275n * 10n ** 15n, wei: 282n * 10n ** 12n })!;
+      expect(plan.spends).toEqual([{ chainId: 56, token: BSC.usdt, to: { address: "0x00000000000000000000000000000000000b0b02" }, maxUnits: (275n * 10n ** 15n).toString() }]);
+      expect(plan.gas).toEqual([{ chainId: 56, asset: "native", maxUnits: (1000n + 282n * 10n ** 12n).toString() }]);
+      expect(withBnbPayback(base, undefined)).toBe(base);
     });
 
     it("still says what's missing without Bitdrum's BNB account", async () => {

@@ -9,16 +9,16 @@ import type { NairaSender } from "./naira-sender.js";
 import type { PageReply, Prompt, PromptRow } from "./passkey/bridge.js";
 import type { SelfCheckHooks, SelfCheckState } from "./identity/checks.js";
 import { BILLS_DAILY_KOBO, BILL_MAX_NAIRA, BILL_MIN_NAIRA, PAYCREST_DAILY_CAP, evaluatePayment, loosensLimits } from "./policy.js";
-import type { EvmSendStatus } from "./wallet/evm.js";
+import { gasToWei, usdtUnits, type EvmSendStatus } from "./wallet/evm.js";
 import { BILL_PRODUCTS, accountEnding, billAccount, mobileNetwork, nigerianMobile, usualNetwork, type BillCustomer, type BillProduct } from "./wallet/falconpay.js";
 import { SATS_PER_BTC, fmtSats, fmtToken, fmtUsd, satsToUsd, usdToSats } from "./units.js";
 import { EVM_CHAINS, EVM_USDT_PROVIDER } from "./wallet/evm-chains.js";
 import { DEFAULT_MARKET_GAP_BPS, SWAP_VENUES, marketGapBps, swapToken, uniswapOnly } from "./wallet/swap-pairs.js";
 import { TRON_USDT_PROVIDER } from "./wallet/tron.js";
-import { priceTopUp } from "./wallet/gas-sponsor.js";
-import type { Balance, BridgeApi, BridgePlan, BridgePreview, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, GasSponsor, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaRoutePrice, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, SwapQuoteResult, SwapShortfall, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
+import { MAX_TOPUP_WEI, priceTopUp } from "./wallet/gas-sponsor.js";
+import type { Balance, BridgeApi, BridgePlan, BridgePreview, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, GasSponsor, NairaIdentityState, NairaPayoutApi, NairaPayoutQuote, NairaRoutePrice, NairaSettlementApi, NairaPayoutInput, NairaPayoutPlan, NairaRecipient, PayoutQuote, PayoutTarget, PayoutUpdate, PreparedSend, SentPayment, SwapApi, SwapMarket, SwapPlan, SwapQuoteInput, SwapQuoteResult, SwapShortfall, UsdtNairaApi, UsdtNairaInput, WalletPaymentUpdate, WalletProvider } from "./wallet/types.js";
 import { signingScope, type SigningScope } from "./signer/remote.js";
-import { bridgeSignPlan, evmPayoutSignPlan, nairaSignPlan, routeSignPlan, swapSignPlan, tronPayoutSignPlan } from "./signer/plans.js";
+import { bridgeSignPlan, evmPayoutSignPlan, nairaSignPlan, routeSignPlan, swapSignPlan, tronPayoutSignPlan, withBnbPayback, type BnbPayback } from "./signer/plans.js";
 import type { SignPlan } from "./signer/plan.js";
 import type { SolanaSendRow, SolanaSwapRow } from "./db/index.js";
 import { checkView, knownToken } from "./solana/check.js";
@@ -839,7 +839,7 @@ export class PaymentService {
    * can't send BNB, or the wallet has no USDT to pay for it.
    */
   private async sponsoredSwap(wallet: WalletProvider, swaps: SwapApi, input: SwapQuoteInput): Promise<{ q: SwapQuoteResult; gas: BscTopUp } | undefined> {
-    if (!this.deps.bscGas || !wallet.evm || this.deps.passkey?.selfCustodial) return undefined;
+    if (!this.deps.bscGas || !wallet.evm) return undefined;
     const bsc = EVM_CHAINS.bsc!;
     const probe = await swaps.plan(input);
     const gas = await this.bscTopUp(wallet, probe.maxFee);
@@ -848,6 +848,8 @@ export class PaymentService {
       if (probe.sellUnits <= gas.costUnits) throw new UserError(`That's no more than the ${fmtToken(gas.costUnits, bsc.decimals)} USDT the BNB for the network fee costs. Nothing was swapped.`);
       return { q: await swaps.plan({ ...input, amount: microAmount(probe.sellUnits - gas.costUnits, bsc.decimals) }), gas };
     }
+    // Buying USDT: paid for out of what the swap buys, so the wallet needs no USDT first.
+    if (probe.buy === "USDT") return probe.minBuyUnits > gas.costUnits ? { q: probe, gas } : undefined;
     const usdt = await wallet.evm.rpcFor(bsc).tokenBalance(bsc.usdt, wallet.evm.address);
     return usdt >= gas.costUnits ? { q: probe, gas } : undefined;
   }
@@ -871,7 +873,7 @@ export class PaymentService {
       const market = await swaps.marketCheck(plan);
       if (!store.transitionSwap(id, "quoted", "awaiting_approval")) return { ...this.swapView(store.getSwap(id)!), note: "This swap was already started." };
       try {
-        return await this.approveThen(ctx, swapPrompt(row, market), "call swap_status", (approvedBy) => this.runSwap(swaps, row, plan, approvedBy), this.custodyPlan(() => swapSignPlan(id, plan)));
+        return await this.approveThen(ctx, swapPrompt(row, market), "call swap_status", (approvedBy) => this.runSwap(swaps, row, plan, approvedBy), this.custodyPlan(() => withBnbPayback(swapSignPlan(id, plan), this.bnbPayback(swapTopUp(row)))));
       } catch (err) {
         if (store.transitionSwap(id, "awaiting_approval", "failed")) store.updateSwap(id, { error: "It wasn't approved, so your tokens didn't move." });
         throw err;
@@ -890,15 +892,23 @@ export class PaymentService {
     this.activeSwaps.add(row.id);
     try {
       const g = swapTopUp(row);
+      const wallet = g ? await this.deps.wallet() : undefined;
+      const after = g && swapPaysAfter(row);
       if (g) {
-        const timing = this.deps.routeTiming ?? {};
-        const why = await this.payForBnb(await this.deps.wallet(), row.id, g, (f) => store.updateSwap(row.id, f), timing.pollMs ?? ROUTE_POLL_MS, timing.gasWaitMs ?? ROUTE_GAS_WAIT_MS);
+        const { pollMs, waitMs } = this.bnbTiming();
+        const why = after ? await this.receiveBnb(wallet!, row.id, g, (f) => store.updateSwap(row.id, f), pollMs, waitMs) : await this.payForBnb(wallet!, row.id, g, (f) => store.updateSwap(row.id, f), pollMs, waitMs);
         if (why) {
           store.updateSwap(row.id, { status: "failed", error: `${why} Your tokens weren't swapped.` });
           return this.swapResult(store.getSwap(row.id)!);
         }
       }
       store.updateSwap(row.id, await swaps.execute(row.id, plan, (p) => store.updateSwap(row.id, p)));
+      if (after) {
+        // Out of the USDT the swap bought, now it's in the wallet.
+        const { pollMs, waitMs } = this.bnbTiming();
+        const unpaid = await this.payBackBnb(wallet!, row.id, g!, (f) => store.updateSwap(row.id, f), pollMs, waitMs).catch((err) => errorMessage(err));
+        if (unpaid) this.deps.log?.(`swap ${row.id}: the USDT for Bitdrum's BNB isn't paid: ${unpaid}`);
+      }
     } catch (err) {
       // If the swap transaction exists its outcome is on-chain, whatever went wrong around it.
       const onChain = await swaps.settle(row.id, plan).catch(() => undefined);
@@ -1218,7 +1228,8 @@ export class PaymentService {
     return this.operation(async () => {
       const bridges = (await this.deps.wallet()).bridges;
       if (!bridges) throw new UserError("Moving USDT between networks isn't enabled on this wallet.");
-      const q = await bridges.quote(input);
+      // From BNB Smart Chain without BNB: Bitdrum sends it, and the wallet pays for it in USDT first.
+      const { q, gas } = await this.onBsc(await this.deps.wallet(), input.from, (arriving) => bridges.quote(arriving > 0n ? { ...input, gasArriving: arriving } : input), (x) => (x.feeIn === "native" ? x.maxFee : 0n), (x) => x.sendUnits);
       const at = now();
       const row: BridgeRow = {
         id: `br_${shortId()}`,
@@ -1236,6 +1247,7 @@ export class PaymentService {
         ...(q.serviceFeeUnits ? { service_fee_units: q.serviceFeeUnits.toString(), service_fee_opening: q.serviceFeeOpening ? 1 : 0 } : {}),
         ...(q.bitdrumFeeUnits ? { bitdrum_fee_units: q.bitdrumFeeUnits.toString() } : {}),
         ...(q.gasTopUpWei ? { gas_topup_wei: q.gasTopUpWei.toString(), gas_topup_units: (q.gasTopUpUnits ?? 0n).toString() } : {}),
+        ...(gas ? { src_gas_wei: gas.topUpWei.toString(), src_gas_units: gas.costUnits.toString() } : {}),
         max_fee: q.maxFee.toString(),
         fee_in: q.feeIn,
         status: "quoted",
@@ -1275,7 +1287,7 @@ export class PaymentService {
       const plan = bridgePlan(row);
       if (!store.transitionBridge(id, "quoted", "awaiting_approval")) return { ...this.bridgeView(store.getBridge(id)!), note: "This move was already started." };
       try {
-        return await this.approveThen(ctx, bridgePrompt(row), "call bridge_status", (approvedBy) => this.runBridge(bridges, row, plan, approvedBy), this.custodyPlan(() => bridgeSignPlan(id, plan)));
+        return await this.approveThen(ctx, bridgePrompt(row), "call bridge_status", (approvedBy) => this.runBridge(bridges, row, plan, approvedBy), this.custodyPlan(() => withBnbPayback(bridgeSignPlan(id, plan), this.bnbPayback(bridgeSrcTopUp(row)))));
       } catch (err) {
         if (store.transitionBridge(id, "awaiting_approval", "failed")) store.updateBridge(id, { error: "It wasn't approved, so your USDT didn't move." });
         throw err;
@@ -1293,6 +1305,15 @@ export class PaymentService {
     store.updateBridge(row.id, { approval: approvedBy });
     this.activeBridges.add(row.id);
     try {
+      const g = bridgeSrcTopUp(row);
+      if (g) {
+        const { pollMs, waitMs } = this.bnbTiming();
+        const why = await this.payForBnb(await this.deps.wallet(), row.id, g, (f) => store.updateBridge(row.id, { ...(f.gas_topup_tx ? { src_gas_tx: f.gas_topup_tx } : {}), ...(f.gas_payback_tx ? { src_gas_payback_tx: f.gas_payback_tx } : {}) }), pollMs, waitMs);
+        if (why) {
+          store.updateBridge(row.id, { status: "failed", error: `${why} Your USDT didn't move.` });
+          return this.bridgeResult(store.getBridge(row.id)!);
+        }
+      }
       store.updateBridge(row.id, await bridges.execute(row.id, plan, (p) => store.updateBridge(row.id, p)));
     } catch (err) {
       // If the deposit exists its outcome is on-chain, whatever went wrong around it.
@@ -1349,6 +1370,9 @@ export class PaymentService {
       ...(r.service_fee_tx ? { pay_back_tx: r.service_fee_tx } : {}),
       ...(r.gas_topup_wei ? { bnb_for_fees: bridgeGasText(r) } : {}),
       ...(r.gas_topup_tx ? { bnb_tx: r.gas_topup_tx } : {}),
+      ...(bridgeSrcTopUp(r) ? { bnb_for_fees: bnbText(bridgeSrcTopUp(r)!) } : {}),
+      ...(r.src_gas_tx ? { bnb_tx: r.src_gas_tx } : {}),
+      ...(r.src_gas_payback_tx ? { bnb_payback_tx: r.src_gas_payback_tx } : {}),
       ...(r.refuel ? { gas_for_fees_there: bridgeRefuelText(r) } : {}),
       network_fee_at_most: r.from_chain === "stellar" ? bridgeFeeText(r) : `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}`,
       arrives_at: r.to_address ? `this wallet's own ${chainName(r.to_chain)} address, ${r.to_address}` : `this same wallet's address on ${chainName(r.to_chain)}`,
@@ -1505,7 +1529,7 @@ export class PaymentService {
       swap = await swaps.plan({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: microAmount(move.receiveUnits, bsc.decimals) });
     } else {
       // Without enough BNB, Bitdrum sends it, and the wallet pays for it in USDT out of the amount, first.
-      const sponsored = this.deps.bscGas && wallet.evm && !this.deps.passkey?.selfCustodial;
+      const sponsored = this.deps.bscGas && wallet.evm;
       const probe = sponsored ? await swaps.plan({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: input.amount }) : undefined;
       const transfers = probe ? await wallet.evm!.gasBudget("bsc", PAYOUT_TRANSFERS_GAS, "native") : undefined;
       gas = probe && transfers ? await this.bscTopUp(wallet, probe.maxFee + transfers.maxFee) : undefined;
@@ -1619,7 +1643,7 @@ export class PaymentService {
     const gas = this.deps.bscGas;
     const evm = wallet.evm;
     const bsc = evm?.chains.find((c) => c.id === "bsc");
-    if (!gas || !evm || !bsc || this.deps.passkey?.selfCustodial) return undefined;
+    if (!gas || !evm || !bsc) return undefined;
     const [held, payback] = await Promise.all([evm.rpcFor(bsc).balance(evm.address), evm.gasBudget("bsc", PAYBACK_GAS, "native")]);
     if (held >= need) return undefined;
     const top = await priceTopUp(gas, held, need + payback.maxFee);
@@ -1630,30 +1654,82 @@ export class PaymentService {
   }
 
   /**
+   * Runs `quote` for a transaction on BNB Smart Chain as if Bitdrum's BNB had
+   * already arrived, to learn the most its network fee can be. When the
+   * wallet holds less BNB than that, the answer comes with what Bitdrum sends
+   * and the USDT it costs, checked to fit beside `usdtSpent`, the USDT the
+   * transaction itself takes. Elsewhere, or without Bitdrum's BNB account,
+   * `quote` runs as usual and says what's missing.
+   */
+  private async onBsc<T>(wallet: WalletProvider, chain: string | undefined, quote: (arriving: bigint) => Promise<T>, fee: (q: T) => bigint, usdtSpent: (q: T) => bigint): Promise<{ q: T; gas?: BscTopUp }> {
+    const evm = wallet.evm;
+    const bsc = evm?.chains.find((c) => c.id === "bsc");
+    if (chain !== "bsc" || !this.deps.bscGas || !evm || !bsc) return { q: await quote(0n) };
+    const probe = await quote(MAX_TOPUP_WEI);
+    const rpc = evm.rpcFor(bsc);
+    if ((await rpc.balance(evm.address)) >= fee(probe)) return { q: probe };
+    const gas = await this.bscTopUp(wallet, fee(probe));
+    if (!gas) return { q: await quote(0n) };
+    const held = await rpc.tokenBalance(bsc.usdt, evm.address);
+    const need = usdtSpent(probe) + gas.costUnits;
+    if (held < need) {
+      throw new UserError(
+        `Not enough USDT on BNB Smart Chain: this needs ${fmtToken(need, bsc.decimals)} USDT, ${fmtToken(gas.costUnits, bsc.decimals)} of it for the BNB Bitdrum sends for the network fee, and the wallet holds ${fmtToken(held, bsc.decimals)}. Nothing was sent.`,
+      );
+    }
+    return { q: probe, gas };
+  }
+
+  /** What a browser-signed plan must also allow for a top-up: the USDT pay-back to Bitdrum's BNB account. */
+  private bnbPayback(g: BscTopUp | undefined): BnbPayback | undefined {
+    const gas = this.deps.bscGas;
+    return g && gas ? { to: gas.address, units: g.costUnits, wei: g.topUpWei } : undefined;
+  }
+
+  /** How long a top-up waits for its BNB, and between looks. */
+  private bnbTiming(): { pollMs: number; waitMs: number } {
+    const t = this.deps.routeTiming ?? {};
+    return { pollMs: t.pollMs ?? ROUTE_POLL_MS, waitMs: t.gasWaitMs ?? ROUTE_GAS_WAIT_MS };
+  }
+
+  /**
    * Bitdrum's BNB in, then the wallet's USDT pay-back for it out, before
    * anything else on BNB Smart Chain, so Bitdrum is paid before the wallet
    * spends anything. `record` keeps both transactions. A string: why it
    * stopped, before anything else moved. Null: stopped elsewhere. Undefined: done.
    */
   private async payForBnb(wallet: WalletProvider, id: string, g: BscTopUp, record: (f: { gas_topup_tx?: string; gas_payback_tx?: string }) => void, pollMs: number, waitMs: number, alive: () => boolean = () => true): Promise<string | null | undefined> {
+    const why = await this.receiveBnb(wallet, id, g, record, pollMs, waitMs, alive);
+    return why === undefined ? this.payBackBnb(wallet, id, g, record, pollMs, waitMs) : why;
+  }
+
+  /** Bitdrum's BNB, sent and arrived. The same answers as payForBnb. */
+  private async receiveBnb(wallet: WalletProvider, id: string, g: BscTopUp, record: (f: { gas_topup_tx?: string }) => void, pollMs: number, waitMs: number, alive: () => boolean = () => true): Promise<string | null | undefined> {
     const gas = this.deps.bscGas;
     const evm = wallet.evm;
-    const bsc = EVM_CHAINS.bsc!;
     if (!gas || !evm) return "Bitdrum can't send BNB for network fees on this server any more, so nothing else was sent.";
     const sent = await gas.send(evm.address, g.topUpWei, (hash) => record({ gas_topup_tx: hash }));
     if (sent.status === "failed" || !sent.hash) {
       this.deps.log?.(`${id}: Bitdrum's BNB didn't go out: ${sent.error ?? "no reason"}`);
       return "Bitdrum couldn't send the BNB for the network fees, so nothing else was sent.";
     }
-    const rpc = evm.rpcFor(bsc);
+    const rpc = evm.rpcFor(EVM_CHAINS.bsc!);
     const until = Date.now() + waitMs;
     for (;;) {
       const r = await rpc.receipt(sent.hash).catch(() => null);
-      if (r?.status === 1) break;
+      if (r?.status === 1) return undefined;
       if (r || Date.now() >= until) return "Bitdrum's BNB for the network fees hasn't arrived, so nothing else was sent.";
       if (!alive()) return null;
       await sleep(pollMs);
     }
+  }
+
+  /** The wallet's USDT for Bitdrum's BNB, to Bitdrum's BNB account. A string: why it isn't paid. */
+  private async payBackBnb(wallet: WalletProvider, id: string, g: BscTopUp, record: (f: { gas_payback_tx?: string }) => void, pollMs: number, waitMs: number): Promise<string | undefined> {
+    const gas = this.deps.bscGas;
+    const evm = wallet.evm;
+    const bsc = EVM_CHAINS.bsc!;
+    if (!gas || !evm) return "Bitdrum can't take payment for BNB on this server any more, so nothing else was sent.";
     const key = `${id}-gas-payback`;
     const q = await evm.quote("bsc", gas.address, unitsToAmount(g.costUnits, bsc.decimals));
     const out = await evm.sendOrKeep(key, q);
@@ -1743,7 +1819,7 @@ export class PaymentService {
       if (!wallet.usdtNairaPayouts) throw new UserError("USDT payouts to Nigerian banks aren't enabled on this wallet.");
       const unchecked = await this.paycrestUnchecked();
       if (unchecked) throw new UserError(unchecked);
-      return this.recordNairaQuote(wallet, await wallet.usdtNairaPayouts.quote(input));
+      return this.recordNairaQuote(wallet, ...(await this.paycrestQuote(wallet, wallet.usdtNairaPayouts, input)));
     });
   }
 
@@ -1821,7 +1897,7 @@ export class PaymentService {
     if (unchecked) return { ...shown, ready: false, needs: unchecked };
     try {
       const bank = await engine.findBank(input.bank);
-      const q = await this.recordNairaQuote(wallet, await engine.quote({ amount: price.sendAmount, chain: input.chain, bankCode: bank.code, accountNumber: input.accountNumber }));
+      const q = await this.recordNairaQuote(wallet, ...(await this.paycrestQuote(wallet, engine, { amount: price.sendAmount, chain: input.chain, bankCode: bank.code, accountNumber: input.accountNumber })));
       return { ...shown, id_check: "done", ready: true, payout_id: q.payout_id, bank: bank.name };
     } catch (err) {
       if (err instanceof UserError) return { ...shown, id_check: "done", ready: false, needs: err.message };
@@ -1885,7 +1961,13 @@ export class PaymentService {
     }
   }
 
-  private async recordNairaQuote(wallet: WalletProvider, q: NairaPayoutQuote) {
+  /** A Paycrest quote; from BNB Smart Chain without BNB, with the BNB Bitdrum sends and the USDT it costs. */
+  private async paycrestQuote(wallet: WalletProvider, engine: UsdtNairaApi, input: UsdtNairaInput): Promise<[NairaPayoutQuote, BscTopUp | undefined]> {
+    const { q, gas } = await this.onBsc(wallet, input.chain, (arriving) => engine.quote(arriving > 0n ? { ...input, gasArriving: arriving } : input), (x) => x.maxFee, (x) => x.route?.totalUnits ?? x.sendUnits);
+    return [q, gas];
+  }
+
+  private async recordNairaQuote(wallet: WalletProvider, q: NairaPayoutQuote, gas?: BscTopUp) {
     const { store } = this.deps;
     // Checked first: the human can't change either of these.
     if (q.route?.provider === "paycrest") {
@@ -1918,6 +2000,7 @@ export class PaymentService {
       asset_decimals: q.route?.decimals ?? 6,
       total_units: q.route ? q.route.totalUnits.toString() : null,
       gas_asset: q.route ? q.feeAsset : null,
+      ...topUpColumns(gas),
       amount_usd: Number.isFinite(q.amountUsd) ? q.amountUsd : null,
       error: null,
       created_at: at,
@@ -1969,13 +2052,16 @@ export class PaymentService {
           (approvedBy) => (terms ? this.beginRoute(wallet, row, terms, saved.to, approvedBy) : this.runNairaPayout(payouts, row, plan, saved.to, approvedBy)),
           this.custodyPlan(() =>
             terms
-              ? routeSignPlan(id, {
-                  ...(terms.move ? { move: { sendUnits: BigInt(row.source_units!), maxFee: terms.move.maxFee, feeIn: terms.move.feeIn } } : {}),
-                  swap: terms.swap,
-                  payoutMaxFee: BigInt(row.max_fee),
-                  feeMaxUnits: payouts.feeCeilingUnits?.() ?? BigInt(row.bitdrum_fee),
-                })
-              : nairaSignPlan(id, plan, row.provider === "paycrest" ? "paycrest" : "busha", row.chain),
+              ? withBnbPayback(
+                  routeSignPlan(id, {
+                    ...(terms.move ? { move: { sendUnits: BigInt(row.source_units!), maxFee: terms.move.maxFee, feeIn: terms.move.feeIn } } : {}),
+                    swap: terms.swap,
+                    payoutMaxFee: BigInt(row.max_fee),
+                    feeMaxUnits: payouts.feeCeilingUnits?.() ?? BigInt(row.bitdrum_fee),
+                  }),
+                  this.bnbPayback(terms.gas),
+                )
+              : withBnbPayback(nairaSignPlan(id, plan, row.provider === "paycrest" ? "paycrest" : "busha", row.chain), this.bnbPayback(rowTopUp(row))),
           ),
         );
       } catch (err) {
@@ -2019,6 +2105,15 @@ export class PaymentService {
       // Each Paycrest payout is recorded against its verified sender, which also restarts the record's five years.
       if (row.provider === "paycrest") this.deps.paycrestIdentity?.paidOut(row.id);
       store.updateNairaPayout(row.id, { approval: approvedBy });
+      const g = rowTopUp(row);
+      if (g) {
+        const { pollMs, waitMs } = this.bnbTiming();
+        const why = await this.payForBnb(await this.deps.wallet(), row.id, g, (f) => store.updateNairaPayout(row.id, f), pollMs, waitMs);
+        if (why) {
+          store.updateNairaPayout(row.id, { status: "failed", error: `${why} The bank wasn't paid.` });
+          return this.nairaPayoutView(store.getNairaPayout(row.id)!);
+        }
+      }
       await this.sendNaira(payouts, row, plan, to);
       await this.collectNairaFee(row.id, payouts);
       return this.nairaResult(store.getNairaPayout(row.id)!);
@@ -2386,6 +2481,7 @@ export class PaymentService {
           }
         : {}),
       network_fee_at_most: r.source_chain ? routeGasText(r) : `${fmtGas(nairaGasCap(r))} ${nairaGasAsset(r)}`,
+      ...(!r.source_chain && rowTopUp(r) ? { bnb_for_fees: bnbText(rowTopUp(r)!), ...(r.gas_topup_tx ? { bnb_tx: r.gas_topup_tx } : {}), ...(r.gas_payback_tx ? { bnb_payback_tx: r.gas_payback_tx } : {}) } : {}),
       ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
       ...(r.fee_paid !== null ? { [r.source_chain ? "payout_network_fee_paid" : "network_fee_paid"]: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${nairaGasAsset(r)}` } : {}),
       ...(r.deposit_tx ? { tx_hash: r.deposit_tx } : {}),
@@ -2470,14 +2566,15 @@ export class PaymentService {
       if (used + offer.faceKobo > BILLS_DAILY_KOBO) throw new UserError(overBillsCap(used));
       // The first network holding enough USDT for the price and its network fee.
       const chains = input.chain ? [input.chain] : bills.chains.filter((c) => evm.chains.some((x) => x.id === c));
-      let picked: { chain: string; price: { units: bigint; decimals: number; rate: string }; maxFee: bigint; feeAsset: string; feeIn: "native" | "usdt" } | undefined;
+      let picked: { chain: string; price: { units: bigint; decimals: number; rate: string }; maxFee: bigint; feeAsset: string; feeIn: "native" | "usdt"; gas?: BscTopUp } | undefined;
       let short: unknown;
       for (const chain of chains) {
         try {
           const price = await bills.usdtPrice(chain, offer.faceKobo);
-          const q = await evm.quote(chain, bills.payTo, microAmount(price.units, price.decimals));
+          // On BNB Smart Chain without BNB, Bitdrum sends it and the wallet pays for it in USDT first.
+          const { q, gas } = await this.onBsc(wallet, chain, (arriving) => evm.quote(chain, bills.payTo, microAmount(price.units, price.decimals), undefined, undefined, arriving), (x) => x.maxFee, (x) => x.units);
           if (q.units !== price.units) throw new UserError("Bitdrum couldn't price this payment exactly. Nothing was charged. Quote again.");
-          picked = { chain, price, maxFee: q.maxFee, feeAsset: q.feeAsset, feeIn: q.feeCurrency ? "usdt" : "native" };
+          picked = { chain, price, maxFee: q.maxFee, feeAsset: q.feeAsset, feeIn: q.feeCurrency ? "usdt" : "native", ...(gas ? { gas } : {}) };
           break;
         } catch (err) {
           if (!(err instanceof UserError)) throw err;
@@ -2509,6 +2606,7 @@ export class PaymentService {
         max_fee: picked.maxFee.toString(),
         fee_asset: picked.feeAsset,
         fee_in: picked.feeIn,
+        ...topUpColumns(picked.gas),
         amount_sats: amountSats,
         amount_usd: amountUsd,
         status: "quoted",
@@ -2573,7 +2671,10 @@ export class PaymentService {
           "call bill_status",
           (approvedBy) => this.runBill(wallet, bills, row, approvedBy),
           this.custodyPlan(() =>
-            evmPayoutSignPlan(id, { chain: row.chain, recipient: row.pay_to, amount: microAmount(BigInt(row.units), row.decimals), maxFee: Number(BigInt(row.max_fee)) / 1e18, feeAsset: row.fee_asset }),
+            withBnbPayback(
+              evmPayoutSignPlan(id, { chain: row.chain, recipient: row.pay_to, amount: microAmount(BigInt(row.units), row.decimals), maxFee: Number(BigInt(row.max_fee)) / 1e18, feeAsset: row.fee_asset }),
+              this.bnbPayback(rowTopUp(row)),
+            ),
           ),
         );
       } catch (err) {
@@ -2627,6 +2728,12 @@ export class PaymentService {
     const key = `${row.id}-pay`;
     this.activeBills.add(row.id);
     try {
+      const g = rowTopUp(row);
+      if (g) {
+        const { pollMs, waitMs } = this.bnbTiming();
+        const why = await this.payForBnb(wallet, row.id, g, (f) => store.updateBill(row.id, f), pollMs, waitMs);
+        if (why) throw new UserError(`${why} Nothing was charged.`);
+      }
       // Exactly the approved payment: this amount, to this address, for at most this network fee.
       const q = await evm.quote(row.chain, row.pay_to, microAmount(BigInt(row.units), row.decimals), BigInt(row.max_fee), row.fee_in === "usdt" ? "usdt" : "native");
       if (q.units !== BigInt(row.units) || q.recipient.toLowerCase() !== row.pay_to.toLowerCase()) throw new UserError("Bitdrum couldn't build the exact payment. Nothing was charged.");
@@ -2723,6 +2830,9 @@ export class PaymentService {
       rate: `₦${r.rate} per USDT`,
       paid_to: `Cracked Studios, ${r.pay_to}`,
       network_fee_at_most: `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${r.fee_asset}`,
+      ...(rowTopUp(r) ? { bnb_for_fees: bnbText(rowTopUp(r)!) } : {}),
+      ...(r.gas_topup_tx ? { bnb_tx: r.gas_topup_tx } : {}),
+      ...(r.gas_payback_tx ? { bnb_payback_tx: r.gas_payback_tx } : {}),
       ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
       ...(r.fee_paid !== null ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${r.fee_asset}` } : {}),
       ...(r.pay_tx ? { payment_tx: r.pay_tx } : {}),
@@ -2835,7 +2945,14 @@ export class PaymentService {
             ? { chain, asset, provider: EVM_USDT_PROVIDER, amountOut: amountUsd!, ...(input.pay_fee_in ? { feeIn: input.pay_fee_in } : {}) }
             : { chain, asset };
       }
-      const prepared = await wallet.prepareSend(dest, amountSats, memo, target);
+      // Sending USDT on BNB Smart Chain without BNB: Bitdrum sends it, and the wallet pays for it in USDT first.
+      const { q: prepared, gas } = await this.onBsc(
+        wallet,
+        fromEvm ? target?.chain : undefined,
+        (arriving) => wallet.prepareSend(dest, amountSats, memo, target && arriving > 0n ? { ...target, gasArriving: arriving } : target),
+        (p) => gasToWei(p.payout?.serviceFee ?? 0),
+        () => usdtUnits(amountUsd ?? 0, EVM_CHAINS.bsc!.decimals),
+      );
       // A wallet without that balance would quote its own sats-funded route for the same chain and asset.
       if ((fromTron || fromEvm) && ownSourceOf(prepared.payout?.provider) !== input.pay_from) {
         throw new UserError(`The ${fromTron ? "Tron" : "EVM"} USDT balance isn't enabled on this server. Omit pay_from to pay from the sats balance instead.`);
@@ -2867,6 +2984,7 @@ export class PaymentService {
         btc_usd_rate: rate,
         memo: memo ?? null,
         ...payoutColumns(prepared.payout),
+        ...topUpColumns(gas),
         created_at: now(),
         expires_at: now() + this.deps.quoteTtlSecs,
         status: "open",
@@ -2884,6 +3002,7 @@ export class PaymentService {
           network: ledger === "evm" ? chainName(row.payout_chain) : "Tron",
           amount: `${row.payout_estimated_out} USDT`,
           network_fee: usdtFee(null, row, ledger),
+          ...(gas ? { bnb_for_fees: bnbText(gas) } : {}),
           ...(limitsUsd === null ? {} : { counts_toward_limits: `≈ ${fmtUsd(limitsUsd)}` }),
           payout: this.payoutView(row),
           expires_at: iso(row.expires_at),
@@ -2949,7 +3068,7 @@ export class PaymentService {
       if (method === "passkey" || method === "passphrase") {
         const approval = this.operation(async () => {
           try {
-            const plan = this.custodyPlan(() => paymentSignPlan(id, quote));
+            const plan = this.custodyPlan(() => withBnbPayback(paymentSignPlan(id, quote), this.bnbPayback(rowTopUp(quote))));
             const scope = plan ? await this.deps.passkey!.approveWithPlan?.(this.approvalPrompt(quote), plan) : undefined;
             if (!scope) {
               await this.deps.passkey!.approve(this.approvalPrompt(quote));
@@ -3480,6 +3599,12 @@ export class PaymentService {
 
       try {
         const wallet = await this.deps.wallet();
+        const g = rowTopUp(quote);
+        if (g) {
+          const { pollMs, waitMs } = this.bnbTiming();
+          const why = await this.payForBnb(wallet, paymentId, g, (f) => store.updatePayment(paymentId, f), pollMs, waitMs);
+          if (why) return fail(why);
+        }
         const dest = await wallet.parseDestination(quote.destination);
         const own = ownSource(quote);
         const target = quote.payout_chain && quote.payout_asset
@@ -3633,6 +3758,7 @@ export class PaymentService {
           label: "Network fee",
           value: `at most ${fmtGas(q.payout_service_fee)} ${q.payout_fee_asset}${usd === null ? "" : usd < 0.01 ? " (under $0.01)" : ` (≈ ${fmtUsd(usd)})`}, paid from the same address`,
         },
+        ...(rowTopUp(q) ? [{ label: "BNB for fees", value: bnbText(rowTopUp(q)!) }] : []),
         ...countsToward(q),
         ...(note ? [{ label: "Note", value: note }] : []),
         ...(q.memo ? [{ label: "Memo", value: q.memo }] : []),
@@ -3686,7 +3812,11 @@ export class PaymentService {
       // Once it's sent, its receipt comes with it, for the agent to show the user.
       ...(p.status === "sent" ? { receipt: this.paymentReceipt(p, q).text } : {}),
     };
-    if (ledger !== "bitcoin") return { ...usdtListItem(p, q, this.payeeName(q) ?? null, ledger), ...sent };
+    if (ledger !== "bitcoin") {
+      const g = rowTopUp(q);
+      const bnb = { ...(g ? { bnb_for_fees: bnbText(g) } : {}), ...(p.gas_topup_tx ? { bnb_tx: p.gas_topup_tx } : {}), ...(p.gas_payback_tx ? { bnb_payback_tx: p.gas_payback_tx } : {}) };
+      return { ...usdtListItem(p, q, this.payeeName(q) ?? null, ledger), ...bnb, ...sent };
+    }
     return {
       payment_id: p.id,
       balance: ledger,
@@ -3749,7 +3879,7 @@ function fingerprint(q: QuoteRow): string {
   // The provider picks which balance pays; an own balance's service fee is the fee cap the send is held to.
   const fields = [
     q.id, q.destination, q.dest_type, q.amount_sats, q.fee_sats, q.payee_id, q.memo, q.payout_chain, q.payout_asset, q.payout_estimated_out,
-    q.payout_provider, q.payout_service_fee, q.payout_fee_asset,
+    q.payout_provider, q.payout_service_fee, q.payout_fee_asset, q.gas_topup_wei ?? null, q.gas_topup_units ?? null,
   ];
   return crypto.createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
@@ -3976,11 +4106,31 @@ function swapTopUp(r: SwapRow): BscTopUp | undefined {
   return { topUpWei: BigInt(r.gas_topup_wei), costUnits: BigInt(r.gas_topup_units) };
 }
 
+/** Buying USDT with something else: Bitdrum's BNB is paid for out of the USDT bought, once it's in. */
+const swapPaysAfter = (r: SwapRow) => r.sell_symbol !== "USDT" && r.buy_symbol === "USDT";
+
 function swapTopUpText(r: SwapRow): string {
   const g = swapTopUp(r)!;
-  const from = r.sell_symbol === "USDT" ? "USDT on top of what's swapped" : "of this wallet's USDT";
-  return `${fmtGas(Number(g.topUpWei) / 1e18)} BNB from Bitdrum for the network fee, paid for first with ${fmtToken(g.costUnits, EVM_CHAINS.bsc!.decimals)} ${from}`;
+  const usdt = fmtToken(g.costUnits, EVM_CHAINS.bsc!.decimals);
+  const how = r.sell_symbol === "USDT" ? `paid for first with ${usdt} USDT on top of what's swapped` : swapPaysAfter(r) ? `paid for with ${usdt} USDT out of what the swap buys` : `paid for first with ${usdt} of this wallet's USDT`;
+  return `${fmtGas(Number(g.topUpWei) / 1e18)} BNB from Bitdrum for the network fee, ${how}`;
 }
+
+/** The BNB Bitdrum sends before a payment, bill or payout, and its USDT pay-back, from its record. */
+function rowTopUp(r: { gas_topup_wei?: string | null; gas_topup_units?: string | null }): BscTopUp | undefined {
+  if (!r.gas_topup_wei || !r.gas_topup_units || !UNITS.test(r.gas_topup_wei) || !UNITS.test(r.gas_topup_units)) return undefined;
+  return { topUpWei: BigInt(r.gas_topup_wei), costUnits: BigInt(r.gas_topup_units) };
+}
+
+/** BNB Bitdrum sends before a move from BNB Smart Chain, and its pay-back. */
+const bridgeSrcTopUp = (r: BridgeRow) => (r.from_chain === "bsc" ? rowTopUp({ gas_topup_wei: r.src_gas_wei, gas_topup_units: r.src_gas_units }) : undefined);
+
+/** A top-up's line on an approval, view or receipt. */
+function bnbText(g: BscTopUp, on = "on top"): string {
+  return `${fmtGas(Number(g.topUpWei) / 1e18)} BNB from Bitdrum for the network fee, paid for first with ${fmtToken(g.costUnits, EVM_CHAINS.bsc!.decimals)} USDT from this wallet, ${on}`;
+}
+
+const topUpColumns = (g: BscTopUp | undefined) => (g ? { gas_topup_wei: g.topUpWei.toString(), gas_topup_units: g.costUnits.toString() } : {});
 
 function swapPlan(r: SwapRow): SwapPlan {
   return {
@@ -4172,6 +4322,7 @@ function bridgePrompt(r: BridgeRow): Prompt {
       ...(bridgeSponsorText(r) ? [{ label: "Stellar fees", value: bridgeSponsorText(r)! }] : []),
       ...(r.bitdrum_fee_units ? [{ label: "Bitdrum fee", value: bridgeBitdrumFeeText(r)! }] : []),
       ...(r.gas_topup_wei ? [{ label: "BNB for fees", value: bridgeGasText(r) }] : []),
+      ...(bridgeSrcTopUp(r) ? [{ label: "BNB for fees", value: bnbText(bridgeSrcTopUp(r)!) }] : []),
       { label: "Network fee", value: stellar ? (r.service_fee_units ? "Paid by Bitdrum, and paid back in the Stellar fees above" : "None for you: Bitdrum pays Stellar's network fee") : `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}, paid from this wallet on ${from.name}` },
       { label: "Through", value: `Layerswap, which holds the ${from.coin} for the seconds it takes to move` },
     ],
@@ -4516,6 +4667,7 @@ function billPrompt(r: BillRow, customer?: BillCustomer): Prompt {
       { label: "Paid to", value: "Cracked Studios, which pays the bill" },
       { label: "Network", value: chainName(r.chain) },
       { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${r.fee_asset}, paid from this wallet` },
+      ...(rowTopUp(r) ? [{ label: "BNB for fees", value: bnbText(rowTopUp(r)!) }] : []),
     ],
     detail: [
       `Check the ${kind}${r.product === "airtime" || r.product === "data" ? " and the network" : customer?.name ? " and the name" : ""}. A bill paid to the wrong account can't be taken back.`,
@@ -4573,6 +4725,7 @@ function nairaPrompt(r: NairaPayoutRow, to: NairaRecipient, estimateKobo?: bigin
         { label: "Bank receives", value: `${estimateKobo === undefined ? "" : `about ${fmtNaira(estimateKobo.toString())}, `}at least ${fmtNaira(r.min_kobo)}` },
         { label: "Network", value: chainName(r.chain) },
         { label: "Network fee", value: `at most ${fmtGas(nairaGasCap(r))} ${nairaGasAsset(r)}, paid from this wallet` },
+        ...(rowTopUp(r) ? [{ label: "BNB for fees", value: bnbText(rowTopUp(r)!) }] : []),
       ],
       detail: [
         "Check the name. A bank transfer can't be pulled back once it lands.",
