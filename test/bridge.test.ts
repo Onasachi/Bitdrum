@@ -269,6 +269,8 @@ interface SetupOptions extends LsOptions {
   solana?: SolanaArrival;
   /** The wallet's Stellar side, so moves can start there. */
   stellar?: StellarSource;
+  /** Bitdrum's fee on moves from Stellar. */
+  stellarFeePct?: number;
 }
 
 async function setup(o: SetupOptions = {}) {
@@ -282,7 +284,7 @@ async function setup(o: SetupOptions = {}) {
   const dir = tempDir();
   const evm = new EvmUsdt({ signer: o.signer ?? signer, chains: [BSC, CELO], rpc: (c) => (c.id === "celo" ? celo : bsc), dataDir: dir });
   const api = fakeLayerswap(o);
-  const moves = new LayerswapBridge(evm, new LayerswapClient(API_KEY, api.fetchImpl), { wallets: o.wallets ?? "all", pollMs: 1, depositWaitMs: 5 });
+  const moves = new LayerswapBridge(evm, new LayerswapClient(API_KEY, api.fetchImpl), { wallets: o.wallets ?? "all", pollMs: 1, depositWaitMs: 5, ...(o.stellarFeePct ? { stellarFeePct: o.stellarFeePct } : {}) });
   const withSol = o.solana ? moves.toSolana(o.solana) : moves;
   const bridge = o.stellar ? withSol.fromStellar(o.stellar) : withSol;
   const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000 }), evm, async () => ({}), o.swaps as never, o.busha as never, undefined, bridge);
@@ -1613,6 +1615,26 @@ describe("moving USDC from this wallet's Stellar address to Celo", () => {
       expect(out.pay_back_tx).toBeUndefined();
     });
 
+    it("adds Bitdrum's 0.5% fee to the pay-back, shown apart from the Stellar fees", async () => {
+      const s = await opening({ stellarFeePct: 0.5 });
+      const q = await fromStellar(s);
+      expect(q).toMatchObject({
+        you_send: "10 USDC on Stellar",
+        stellar_fees_paid_back: "0.184 USDC, included: pays back the XLM Bitdrum locked to open your Stellar address and Stellar's network fees",
+        bitdrum_fee: "0.048836 USDC (0.5% of what's moved), included",
+      });
+      // 10 − 0.184 back to the sponsor − 0.048836 Bitdrum's fee.
+      expect(s.api.quotes()[0]!.query.get("amount")).toBe("9.767164");
+      const out = (await s.svc.bridge(q.bridge_id)) as unknown as View;
+      expect(rows(s.prompts[0]!)).toMatchObject({ "Bitdrum fee": "0.048836 USDC (0.5% of what's moved), included" });
+      expect(s.xlm.calls[0]!.amount).toBe(97_671_640n);
+      // One payment to the sponsor account: what it spent, plus the fee.
+      expect(s.xlm.paidBack).toEqual([2_328_360n]);
+      expect(out.pay_back_tx).toBe(PAY_BACK);
+      deliver(s, 9_700_000n);
+      expect((await status(s, q.bridge_id)).receipt).toContain("Bitdrum fee : 0.048836 USDC (0.5% of what's moved), included\n");
+    });
+
     it("needs the whole amount there, and more than the pay-back", async () => {
       await expect(fromStellar(await opening({ usdc: 99_000_000n } as never))).rejects.toThrow("Not enough USDC on Stellar: this wallet holds 9.9 USDC there. Nothing was sent.");
       const s = await opening();
@@ -1637,7 +1659,9 @@ describe("the Stellar setting", () => {
 
   it("needs moves on, mainnet and the sponsor's key", () => {
     expect(() => checkEnvNames(on)).not.toThrow();
-    expect(loadConfig(on).stellar).toEqual({ wallets: "all", sponsorSecret: SPONSOR_KEY, dailyOpens: 100 });
+    expect(loadConfig(on).stellar).toEqual({ wallets: "all", sponsorSecret: SPONSOR_KEY, dailyOpens: 100, feePct: 0.5 });
+    expect(loadConfig({ ...on, STELLAR_FEE_PCT: "0" }).stellar?.feePct).toBe(0);
+    expect(() => loadConfig({ ...on, STELLAR_FEE_PCT: "12" })).toThrow(/STELLAR_FEE_PCT must be a percentage from 0 to 10/);
     expect(loadConfig({ ...on, BITDRUM_BRIDGE: "" }).stellar).toBeUndefined();
     expect(loadConfig({ ...on, BITDRUM_NETWORK: "regtest" }).stellar).toBeUndefined();
     expect(() => loadConfig({ ...on, STELLAR_SPONSOR_SECRET: "" })).toThrow(/STELLAR_SPONSOR_SECRET/);

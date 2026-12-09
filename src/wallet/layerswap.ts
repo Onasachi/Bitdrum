@@ -538,6 +538,8 @@ export function checkStellarCreated(created: LayerswapCreated, c: { dst: Arrival
   return { depository: LAYERSWAP_STELLAR_DEPOSITORY, id: Uint8Array.from(Buffer.from(idHex, "hex")), token: USDC_CONTRACT, receiver: LAYERSWAP_STELLAR_RECEIVER, amount: c.units };
 }
 
+const ceilTo = (n: bigint, step: bigint) => ((n + step - 1n) / step) * step;
+
 export class LayerswapBridge implements BridgeApi {
   private readonly pollMs: number;
   private readonly depositWaitMs: number;
@@ -545,12 +547,15 @@ export class LayerswapBridge implements BridgeApi {
   private readonly wallets: "all" | readonly string[];
   private readonly solana?: SolanaArrival;
   private readonly stellar?: StellarSource;
+  /** Bitdrum's fee on moves from Stellar, in basis points of what Layerswap moves. */
+  private readonly stellarFeeBps: bigint;
 
   constructor(
     private readonly evm: EvmUsdt,
     private readonly client: LayerswapClient,
-    opts: { wallets: "all" | readonly string[]; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; solana?: SolanaArrival; stellar?: StellarSource },
+    opts: { wallets: "all" | readonly string[]; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; solana?: SolanaArrival; stellar?: StellarSource; stellarFeePct?: number },
   ) {
+    this.stellarFeeBps = BigInt(Math.round((opts.stellarFeePct ?? 0) * 100));
     this.wallets = opts.wallets;
     this.pollMs = opts.pollMs ?? 1_500;
     this.depositWaitMs = opts.depositWaitMs ?? DEPOSIT_WAIT_MS;
@@ -564,6 +569,7 @@ export class LayerswapBridge implements BridgeApi {
       wallets: this.wallets,
       pollMs: this.pollMs,
       depositWaitMs: this.depositWaitMs,
+      stellarFeePct: Number(this.stellarFeeBps) / 100,
       ...(this.log ? { log: this.log } : {}),
       ...(this.solana ? { solana: this.solana } : {}),
       ...(this.stellar ? { stellar: this.stellar } : {}),
@@ -593,7 +599,8 @@ export class LayerswapBridge implements BridgeApi {
   /**
    * `amount` is all the USDC that leaves the Stellar address: what Bitdrum's
    * sponsor spends on the move (and on opening the address, once) is paid
-   * back from it, and Layerswap moves the rest.
+   * back from it, with Bitdrum's fee on what's moved, and Layerswap moves
+   * the rest.
    */
   private async stellarPriced(input: BridgeQuoteInput) {
     this.allowed();
@@ -603,9 +610,13 @@ export class LayerswapBridge implements BridgeApi {
     if (total <= costs.units) {
       throw new UserError(`That's no more than the ${decimalText(costs.units, STELLAR_DECIMALS)} USDC this move pays back to Bitdrum for Stellar's fees${costs.opening ? " and opening the address" : ""}. Nothing was sent.`);
     }
-    const units = total - costs.units;
+    // The fee is a share of what Layerswap moves: fee = rest × bps / (10,000 + bps), rounded up to a millionth of a USDC.
+    const rest = total - costs.units;
+    const fee = this.stellarFeeBps > 0n ? ceilTo((rest * this.stellarFeeBps + 10_000n + this.stellarFeeBps - 1n) / (10_000n + this.stellarFeeBps), 10n) : 0n;
+    const units = rest - fee;
+    if (units <= 0n) throw new UserError("That's too little to move from Stellar after its fees. Nothing was sent.");
     const checked = checkStellarQuote(await this.client.quoteStellar(dst, units), dst, units);
-    return { dst, total, units, costs, ...checked };
+    return { dst, total, units, costs, fee, ...checked };
   }
 
   private async stellarHeld(): Promise<bigint> {
@@ -632,8 +643,9 @@ export class LayerswapBridge implements BridgeApi {
       maxFee: 0n,
       feeIn: "native",
       feeAsset: "XLM",
-      serviceFeeUnits: p.costs.units,
+      serviceFeeUnits: p.costs.units + p.fee,
       serviceFeeOpening: p.costs.opening,
+      ...(p.fee > 0n ? { bitdrumFeeUnits: p.fee } : {}),
     };
   }
 

@@ -174,7 +174,7 @@ async function withEvmUsdt(base: WalletProvider, config: AppConfig, keys: { seed
     const bridgesFor = async (evm: Evm) => {
       if (!config.bridge) return undefined;
       const { LayerswapBridge, sharedLayerswap } = await import("./layerswap.js");
-      return new LayerswapBridge(evm, sharedLayerswap(config.bridge.apiKey), { wallets: config.bridge.wallets, log });
+      return new LayerswapBridge(evm, sharedLayerswap(config.bridge.apiKey), { wallets: config.bridge.wallets, stellarFeePct: config.stellar?.feePct ?? 0, log });
     };
     if (!config.textile) {
       const evm = await EvmUsdt.connect({ ...keys, chains: config.evmUsdt.chains, rpc: config.evmUsdt.rpc, dataDir: config.dataDir, log });

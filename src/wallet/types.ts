@@ -244,8 +244,10 @@ export interface BridgePlan {
   feeIn: FeeChoice;
   /** Where it arrives when that isn't this same address: the wallet's own Solana address. */
   toAddress?: string;
-  /** From Stellar: base units of USDC paid back to Bitdrum's sponsor account once the deposit lands, on top of `sendUnits`. */
+  /** From Stellar: base units of USDC paid to Bitdrum's sponsor account once the deposit lands, on top of `sendUnits`: what the sponsor spent, plus Bitdrum's fee. */
   serviceFeeUnits?: bigint;
+  /** From Stellar: Bitdrum's own fee, the part of `serviceFeeUnits` that isn't paying the sponsor back. */
+  bitdrumFeeUnits?: bigint;
 }
 
 export interface BridgeQuoteResult extends BridgePlan {

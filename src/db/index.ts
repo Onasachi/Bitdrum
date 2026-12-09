@@ -347,6 +347,8 @@ export interface BridgeRow {
   /** 1: that includes the reserve the sponsor locked to open the address. */
   service_fee_opening?: number | null;
   service_fee_tx?: string | null;
+  /** From Stellar: Bitdrum's fee, the part of service_fee_units that isn't paying the sponsor back. */
+  bitdrum_fee_units?: string | null;
   error: string | null;
   created_at: number;
   expires_at: number;
@@ -583,7 +585,8 @@ CREATE TABLE IF NOT EXISTS bridges (
   finished_at          INTEGER,
   service_fee_units    TEXT,
   service_fee_opening  INTEGER,
-  service_fee_tx       TEXT
+  service_fee_tx       TEXT,
+  bitdrum_fee_units    TEXT
 );
 CREATE INDEX IF NOT EXISTS bridges_status ON bridges(status);
 
@@ -748,7 +751,7 @@ export class Store {
     const bridgeColumns = this.db.prepare("PRAGMA table_info(bridges)").all() as Array<{ name: string }>;
     if (!bridgeColumns.some((c) => c.name === "refuel_worth_usd")) this.db.exec("ALTER TABLE bridges ADD COLUMN refuel_worth_usd REAL");
     if (!bridgeColumns.some((c) => c.name === "to_address")) this.db.exec("ALTER TABLE bridges ADD COLUMN to_address TEXT");
-    for (const [name, type] of [["service_fee_units", "TEXT"], ["service_fee_opening", "INTEGER"], ["service_fee_tx", "TEXT"]] as const) {
+    for (const [name, type] of [["service_fee_units", "TEXT"], ["service_fee_opening", "INTEGER"], ["service_fee_tx", "TEXT"], ["bitdrum_fee_units", "TEXT"]] as const) {
       if (!bridgeColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE bridges ADD COLUMN ${name} ${type}`);
     }
     // A receipt's finish time, set when a row first completes. Rows that completed before it existed take their last update.

@@ -1181,6 +1181,7 @@ export class PaymentService {
         refuel_worth_usd: q.refuelWorthUsd ?? null,
         to_address: q.toAddress ?? null,
         ...(q.serviceFeeUnits ? { service_fee_units: q.serviceFeeUnits.toString(), service_fee_opening: q.serviceFeeOpening ? 1 : 0 } : {}),
+        ...(q.bitdrumFeeUnits ? { bitdrum_fee_units: q.bitdrumFeeUnits.toString() } : {}),
         max_fee: q.maxFee.toString(),
         fee_in: q.feeIn,
         status: "quoted",
@@ -1289,7 +1290,8 @@ export class PaymentService {
       you_get_about: `${got(r.quoted_receive_units)} on ${chainName(r.to_chain)}`,
       you_get_at_least: got(r.min_receive_units),
       layerswap_fee_included: sent(r.layerswap_fee_units),
-      ...(r.service_fee_units ? { stellar_fees_paid_back: bridgeSponsorText(r) } : {}),
+      ...(bridgeSponsorText(r) ? { stellar_fees_paid_back: bridgeSponsorText(r) } : {}),
+      ...(r.bitdrum_fee_units ? { bitdrum_fee: bridgeBitdrumFeeText(r) } : {}),
       ...(r.service_fee_tx ? { pay_back_tx: r.service_fee_tx } : {}),
       ...(r.refuel ? { gas_for_fees_there: bridgeRefuelText(r) } : {}),
       network_fee_at_most: r.from_chain === "stellar" ? bridgeFeeText(r) : `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}`,
@@ -3012,7 +3014,8 @@ export class PaymentService {
       ["You sent", `${sent} on ${chainName(r.from_chain)}`],
       ["You got", `${got} on ${chainName(r.to_chain)}, at ${r.to_address ? `this wallet's own ${chainName(r.to_chain)} address, ${r.to_address}` : "this same wallet's address"}`],
       ["Move fee", `${fmtToken(BigInt(r.layerswap_fee_units), sentDecimals)} ${start.coin} to Layerswap, included`],
-      r.service_fee_units && ["Stellar fees", bridgeSponsorText(r)!],
+      r.service_fee_units && bridgeSponsorText(r) && ["Stellar fees", bridgeSponsorText(r)!],
+      r.bitdrum_fee_units && ["Bitdrum fee", bridgeBitdrumFeeText(r)!],
       r.service_fee_tx && ["Pay-back tx", `${r.service_fee_tx} on Stellar`],
       r.refuel === 1 && ["Gas bought", bridgeRefuelText(r)],
       ["Network fee", fee],
@@ -3921,6 +3924,7 @@ function bridgePlan(r: BridgeRow): BridgePlan {
     feeIn: r.fee_in === "usdt" ? "usdt" : "native",
     ...(r.to_address ? { toAddress: r.to_address } : {}),
     ...(r.service_fee_units ? { serviceFeeUnits: BigInt(r.service_fee_units) } : {}),
+    ...(r.bitdrum_fee_units ? { bitdrumFeeUnits: BigInt(r.bitdrum_fee_units) } : {}),
   };
 }
 
@@ -3930,8 +3934,18 @@ const bridgeTotal = (r: BridgeRow): bigint => BigInt(r.send_units) + BigInt(r.se
 /** What a move from Stellar pays back to Bitdrum's sponsor account, and for what. */
 function bridgeSponsorText(r: BridgeRow): string | undefined {
   if (!r.service_fee_units) return undefined;
+  const units = BigInt(r.service_fee_units) - BigInt(r.bitdrum_fee_units ?? "0");
+  if (units <= 0n) return undefined;
   const what = r.service_fee_opening ? "the XLM Bitdrum locked to open your Stellar address and Stellar's network fees" : "Stellar's network fees, which Bitdrum paid";
-  return `${fmtToken(BigInt(r.service_fee_units), 7)} USDC, included: pays back ${what}`;
+  return `${fmtToken(units, 7)} USDC, included: pays back ${what}`;
+}
+
+/** Bitdrum's own fee on a move from Stellar, as a share of what Layerswap moves. */
+function bridgeBitdrumFeeText(r: BridgeRow): string | undefined {
+  if (!r.bitdrum_fee_units) return undefined;
+  const fee = BigInt(r.bitdrum_fee_units);
+  const pct = (Number((fee * 1_000_000n) / BigInt(r.send_units)) / 10_000).toFixed(2).replace(/\.?0+$/, "");
+  return `${fmtToken(fee, 7)} USDC (${pct}% of what's moved), included`;
 }
 
 /** Where a move starts: an EVM chain's USDT, or the wallet's Stellar address, whose USDC has 7 decimals and whose fee Bitdrum's sponsor pays. */
@@ -3974,7 +3988,8 @@ function bridgePrompt(r: BridgeRow): Prompt {
       ...(r.refuel ? [{ label: `${to.gas} for fees`, value: bridgeRefuelText(r) }] : []),
       ...(r.to_address ? [{ label: "Arrives at", value: r.to_address }] : []),
       { label: "Layerswap fee", value: `${fmtToken(BigInt(r.layerswap_fee_units), from.decimals)} ${from.coin}, included` },
-      ...(r.service_fee_units ? [{ label: "Stellar fees", value: bridgeSponsorText(r)! }] : []),
+      ...(bridgeSponsorText(r) ? [{ label: "Stellar fees", value: bridgeSponsorText(r)! }] : []),
+      ...(r.bitdrum_fee_units ? [{ label: "Bitdrum fee", value: bridgeBitdrumFeeText(r)! }] : []),
       { label: "Network fee", value: stellar ? (r.service_fee_units ? "Paid by Bitdrum, and paid back in the Stellar fees above" : "None for you: Bitdrum pays Stellar's network fee") : `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}, paid from this wallet on ${from.name}` },
       { label: "Through", value: `Layerswap, which holds the ${from.coin} for the seconds it takes to move` },
     ],
