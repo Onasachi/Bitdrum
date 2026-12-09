@@ -82,6 +82,8 @@ Bitdrum refuses to buy a token whose issuer can freeze it, one CoinGecko flags a
 
 Solana's network fees are paid in SOL, so a wallet needs a little SOL first, even to swap other tokens.
 
+`quote_solana_send` then `solana_send` send SOL, USDT, USDC or another Solana token from the wallet's Solana address to someone else's. Bitdrum builds the transfer itself and sends only to wallet addresses: it refuses token accounts and programs' addresses, where funds can be lost. If the recipient has never held the token, Bitdrum opens their account for it, and this wallet pays Solana's rent for it (about 0.0015 SOL). You approve with Face ID the amount and the whole address. Bitdrum then simulates the transfer and signs it only if exactly that amount leaves your wallet and reaches theirs, so a token that takes a fee on transfers is refused rather than sent short.
+
 With moves between networks on (`BITDRUM_BRIDGE`), `quote_bridge` with `to: solana` funds the Solana address from USDT on Celo or BNB Smart Chain, through [Layerswap](https://layerswap.io). The USDT arrives there as Solana USDT. When the wallet holds less than 0.005 SOL, about 0.50 USDT of the amount arrives as SOL for fees, and Bitdrum refuses that SOL if CoinGecko's price values it at under 90% of what it costs. You approve the amount, the least that arrives, the SOL and your Solana address with Face ID. Bitdrum checks the swap Layerswap creates and its deposit before sending any USDT, and reads what arrived from Solana itself. Layerswap's fee to Solana was about 0.18 USDT plus 0.2% from Celo in December 2026, and 0.11 USDT more with SOL for fees. Bitdrum doesn't move USDT away from Solana.
 
 ### Stellar: USDC from any Stellar wallet or exchange, to Naira
@@ -219,6 +221,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 | `quote_swap` / `swap` / `swap_status` | Swap USDT with cNGN and the other listed tokens, or USDT to BNB, inside the wallet, when enabled. The human approves every swap |
 | `check_solana_token` | Checks a Solana token with CoinGecko's data and the chain before buying it: price, liquidity, pools, holders, mint and freeze authority, each with its source. Lists the matches for a name. Moves nothing |
 | `quote_solana_swap` / `solana_swap` / `solana_swap_status` | Swap SOL, USDC, USDT or any Solana token through Jupiter, held to CoinGecko's market price, when enabled. The human approves every swap |
+| `quote_solana_send` / `solana_send` / `solana_send_status` | Send SOL, USDT, USDC or another Solana token from the Solana address to another Solana wallet. The human approves every send |
 | `find_naira_bank` / `naira_sender_details` / `naira_verify_identity` / `compare_naira_routes` / `find_usdt_naira_bank` / `quote_usdt_naira_payout` / `quote_naira_payout` / `naira_payout` / `naira_payout_status` | Send cNGN to a Nigerian bank account, when enabled. The human approves every payout |
 | `payment_status` / `get_receipt` / `list_payments` | Status, receipt and history, kept apart for each balance: Bitcoin (sats, USD, fee, preimage or destination-chain tx) and EVM USDT (USDT, chain, network fee, transaction, nothing in sats). Every payment, swap, move between networks, Naira payout and deposit claim returns its receipt when it finishes, and `get_receipt` gives it again by the transaction's id. A Naira payout's receipt never shows the bank account, which Bitdrum doesn't keep |
 | `get_limits` / `set_limits` | Spending policy |
@@ -366,12 +369,14 @@ Bitdrum existed before this hackathon: its first commit is from 29 October 2026.
   - `rpc.ts`, `jupiter.ts` and `coingecko.ts` are the clients;
   - `check.ts` is the token check;
   - `swap.ts` is the swap engine;
+  - `send.ts` sends SOL and tokens to other addresses;
   - `service.ts` holds the views, approval screen and receipts;
   - `with-solana.ts` adds Solana to the wallet;
   - `arrival.ts` is the Solana end of a move from Celo or BNB Smart Chain.
 - The tools `check_solana_token`, `quote_solana_swap`, `solana_swap` and `solana_swap_status`; `fund_wallet` method `solana`; the Solana part of `get_balance`; and receipts for Solana swaps (`ss_…`).
+- Sending from the Solana address to another wallet (`quote_solana_send`, `solana_send`, `solana_send_status`, receipts `sx_…`), added on 9 December 2026.
 - Moves from Celo or BNB Smart Chain to the Solana address (`quote_bridge` with `to: solana`), with SOL for fees: the Solana destination in `src/wallet/layerswap.ts`, added on 6 December 2026.
-- The `solana_swaps` table, the `BITDRUM_SOLANA` setting, and the wiring in `src/wallet/index.ts`, `src/payments.ts`, `src/server.ts`, `src/guide.ts`, the home page and the privacy page.
+- The `solana_swaps` and `solana_sends` tables, the `BITDRUM_SOLANA` setting, and the wiring in `src/wallet/index.ts`, `src/payments.ts`, `src/server.ts`, `src/guide.ts`, the home page and the privacy page.
 - Tests: `test/solana.test.ts`, `test/solana-swap.test.ts`, and real Jupiter transactions in `test/fixtures/solana/`.
 - Every commit for it starts with "Solana" (`git log --grep '^Solana'`).
 

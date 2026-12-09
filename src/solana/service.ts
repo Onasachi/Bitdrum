@@ -3,11 +3,12 @@
  * approval screen and receipts. The service (payments.ts) runs the flow:
  * quote, the human's approval, then SolanaSwaps.execute.
  */
-import type { SolanaSwapRow } from "../db/index.js";
+import type { SolanaSendRow, SolanaSwapRow } from "../db/index.js";
 import type { PromptRow, Prompt } from "../passkey/bridge.js";
 import { fmtToken } from "../units.js";
 import { checkRows, checkView, shortMint, type TokenCheck } from "./check.js";
 import type { SolanaBalance, SolanaSwapNotReady, SolanaSwapPlan, SolanaSwapQuote } from "./swap.js";
+import type { SolanaSendPlan, SolanaSendQuote } from "./send.js";
 
 /** How long a Solana quote can be approved. A fresh route is taken at run time, held to the approved minimum. */
 export const SOLANA_QUOTE_SECS = 120;
@@ -173,13 +174,107 @@ export function solanaSwapReceipt(r: SolanaSwapRow) {
   return { swap_id: r.id, chain: "solana", sold, bought, network_fee: fee, transaction: r.signature ? solscan(r.signature) : null, text };
 }
 
+// ---- sends ----
+
+export function solanaSendRow(id: string, q: SolanaSendQuote, at: number): SolanaSendRow {
+  return {
+    id,
+    mint: q.token.mint,
+    symbol: q.token.symbol || shortMint(q.token.mint),
+    decimals: q.token.decimals,
+    native: q.token.native ? 1 : 0,
+    units: q.units.toString(),
+    to_address: q.to,
+    to_account: q.toAccount ?? null,
+    opens_account: q.opensAccount ? 1 : 0,
+    rent_lamports: q.rentLamports.toString(),
+    max_fee_lamports: q.maxFeeLamports.toString(),
+    status: "quoted",
+    approval: null,
+    signature: null,
+    last_valid_block_height: null,
+    sent_units: null,
+    fee_paid: null,
+    rent_paid: null,
+    error: null,
+    created_at: at,
+    expires_at: at + SOLANA_QUOTE_SECS,
+    updated_at: at,
+    finished_at: null,
+  };
+}
+
+export function solanaSendPlan(r: SolanaSendRow): SolanaSendPlan {
+  return { mint: r.mint, native: r.native === 1, units: BigInt(r.units), to: r.to_address, rentLamports: BigInt(r.rent_lamports), maxFeeLamports: BigInt(r.max_fee_lamports) };
+}
+
+const opensText = (r: SolanaSendRow) => `${sol(BigInt(r.rent_lamports))} once, to open the recipient's ${r.symbol} account (Solana's rent), paid from this wallet`;
+
+export function solanaSendView(r: SolanaSendRow) {
+  return {
+    send_id: r.id,
+    status: r.status,
+    chain: "solana",
+    you_send: amount(r.units, r.decimals, r.symbol),
+    to: r.to_address,
+    ...(r.native ? {} : { token: r.mint }),
+    network_fee_at_most: sol(BigInt(r.max_fee_lamports)),
+    ...(r.opens_account ? { opens_account: opensText(r) } : {}),
+    ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
+    ...(r.sent_units !== null ? { sent: amount(r.sent_units, r.decimals, r.symbol) } : {}),
+    ...(r.fee_paid !== null ? { network_fee_paid: sol(BigInt(r.fee_paid)) } : {}),
+    ...(r.signature ? { transaction: solscan(r.signature) } : {}),
+    ...(r.error ? { error: r.error } : {}),
+  };
+}
+
+/** The approval screen: the amount and the whole recipient address, from Bitdrum's own record. */
+export function solanaSendPrompt(r: SolanaSendRow): Prompt {
+  return {
+    title: `Send ${r.symbol} on Solana?`,
+    rows: [
+      { label: "You send", value: amount(r.units, r.decimals, r.symbol) },
+      { label: "To", value: r.to_address },
+      ...(r.native ? [] : [{ label: "Token", value: `${r.symbol} ${r.mint}` }]),
+      { label: "Network", value: "Solana" },
+      { label: "Network fee", value: `at most ${sol(BigInt(r.max_fee_lamports))}, paid from this wallet` },
+      ...(r.opens_account ? [{ label: "New account", value: opensText(r) }] : []),
+    ],
+    detail: [
+      "Check the address with the recipient: a Solana payment can't be reversed.",
+      "Bitdrum simulates the transfer before signing it: exactly this amount leaves your wallet and reaches this address, or nothing is sent.",
+    ],
+    action: "Approve with passkey",
+    tone: "pay",
+  };
+}
+
+export function solanaSendReceipt(r: SolanaSendRow) {
+  const sent = amount(BigInt(r.sent_units ?? r.units), r.decimals, r.symbol);
+  const fee = r.fee_paid !== null ? sol(BigInt(r.fee_paid)) : `at most ${sol(BigInt(r.max_fee_lamports))}`;
+  const rent = r.rent_paid !== null && BigInt(r.rent_paid) > 0n ? sol(BigInt(r.rent_paid)) : undefined;
+  const text = receiptText("Bitdrum Solana send receipt", [
+    ["Send ID", r.id],
+    ["Network", "Solana"],
+    ["You sent", sent],
+    ["To", r.to_address],
+    !r.native && ["Token", r.mint],
+    ["Network fee", fee],
+    rent && ["Account opened", `${rent}, Solana's rent for the recipient's ${r.symbol} account`],
+    r.signature && ["Transaction", solscan(r.signature)],
+    ["Finished at", iso(r.finished_at ?? r.updated_at)],
+    ["Approved by", r.approval ? `human (${r.approval})` : "human"],
+  ]);
+  return { send_id: r.id, chain: "solana", sent, to: r.to_address, network_fee: fee, transaction: r.signature ? solscan(r.signature) : null, text };
+}
+
 export function solanaBalanceView(b: SolanaBalance) {
   return {
     address: b.address,
     sol: Number(fmtToken(b.lamports, 9, 9).replace(/,/g, "")),
     ...(b.solUsd !== undefined ? { sol_usd: Math.round(b.solUsd * 100) / 100 } : {}),
     tokens: b.tokens.map((t) => ({ symbol: t.symbol, mint: t.mint, amount: fmtToken(t.amount, t.decimals, t.decimals), ...(t.usd !== undefined ? { usd: Math.round(t.usd * 100) / 100 } : {}) })),
-    note: "On Solana, at this wallet's own Solana address. Swap with quote_solana_swap. Network fees are paid in SOL.",
+    note: "On Solana, at this wallet's own Solana address. Swap with quote_solana_swap, send to another address with quote_solana_send. Network fees are paid in SOL.",
   };
 }
 

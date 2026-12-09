@@ -19,6 +19,7 @@ import type { Jupiter, JupiterQuote } from "./jupiter.js";
 import { tokenAccountAmount, type SolanaChain } from "./rpc.js";
 import { WSOL_MINT, associatedTokenAddress, lookupTableAddresses, parseTransaction, transactionId, writableAccounts } from "./tx.js";
 import { checkSwapTransaction, UnsafeSolanaTransaction, type SwapSide } from "./verify.js";
+import { SolanaSends } from "./send.js";
 
 /** Jupiter's price may be at most this far under CoinGecko's. */
 export const MARKET_GAP_BPS = 200n;
@@ -139,6 +140,8 @@ const gapBpsOf = (got: bigint, market: bigint) => (market === 0n ? 0 : Number(((
 
 export class SolanaSwaps {
   readonly tokens: SolanaTokens;
+  /** Sends SOL or tokens from this same address to someone else's. */
+  readonly sends: SolanaSends;
   private rent?: { account: bigint; wallet: bigint };
 
   constructor(
@@ -153,6 +156,7 @@ export class SolanaSwaps {
     },
   ) {
     this.tokens = new SolanaTokens(deps.rpc, deps.gecko);
+    this.sends = new SolanaSends({ signer: deps.signer, rpc: deps.rpc, tokens: this.tokens, ...(deps.log ? { log: deps.log } : {}), ...(deps.pollMs !== undefined ? { pollMs: deps.pollMs } : {}) });
   }
 
   get address(): string {

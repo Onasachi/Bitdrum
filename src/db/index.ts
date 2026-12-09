@@ -79,6 +79,37 @@ export interface PaymentRow {
 }
 
 export type SwapStatus = "quoted" | "awaiting_approval" | "approving" | "swapping" | "completed" | "failed" | "expired";
+export type SolanaSendStatus = "quoted" | "awaiting_approval" | "approving" | "sending" | "completed" | "failed" | "expired";
+
+/** SOL or a token sent from the wallet's Solana address to someone else's. Amounts are base units as decimal strings. */
+export interface SolanaSendRow {
+  id: string;
+  mint: string;
+  symbol: string;
+  decimals: number;
+  /** 1: SOL itself. */
+  native: number;
+  units: string;
+  to_address: string;
+  /** A token's landing account: the recipient's associated token account. */
+  to_account: string | null;
+  /** 1: this wallet opens the recipient's account for the token, paying `rent_lamports`. */
+  opens_account: number;
+  rent_lamports: string;
+  max_fee_lamports: string;
+  status: SolanaSendStatus;
+  approval: string | null;
+  signature: string | null;
+  last_valid_block_height: number | null;
+  sent_units: string | null;
+  fee_paid: string | null;
+  rent_paid: string | null;
+  error: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+  finished_at: number | null;
+}
 
 /** A payout from USDT is `moving` it to BNB Smart Chain, then `swapping` it to cNGN, before it books. */
 export type NairaPayoutStatus = "quoted" | "awaiting_approval" | "moving" | "swapping" | "booking" | "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed" | "expired";
@@ -494,6 +525,32 @@ CREATE TABLE IF NOT EXISTS solana_swaps (
   finished_at             INTEGER
 );
 CREATE INDEX IF NOT EXISTS solana_swaps_status ON solana_swaps(status);
+CREATE TABLE IF NOT EXISTS solana_sends (
+  id                      TEXT PRIMARY KEY,
+  mint                    TEXT NOT NULL,
+  symbol                  TEXT NOT NULL,
+  decimals                INTEGER NOT NULL,
+  native                  INTEGER NOT NULL,
+  units                   TEXT NOT NULL,
+  to_address              TEXT NOT NULL,
+  to_account              TEXT,
+  opens_account           INTEGER NOT NULL,
+  rent_lamports           TEXT NOT NULL,
+  max_fee_lamports        TEXT NOT NULL,
+  status                  TEXT NOT NULL,
+  approval                TEXT,
+  signature               TEXT,
+  last_valid_block_height INTEGER,
+  sent_units              TEXT,
+  fee_paid                TEXT,
+  rent_paid               TEXT,
+  error                   TEXT,
+  created_at              INTEGER NOT NULL,
+  expires_at              INTEGER NOT NULL,
+  updated_at              INTEGER NOT NULL,
+  finished_at             INTEGER
+);
+CREATE INDEX IF NOT EXISTS solana_sends_status ON solana_sends(status);
 CREATE TABLE IF NOT EXISTS bridges (
   id                   TEXT PRIMARY KEY,
   from_chain           TEXT NOT NULL,
@@ -870,6 +927,31 @@ export class Store {
   }
 
   /** Solana swaps that were running when their outcome was last recorded. */
+  insertSolanaSend(s: SolanaSendRow): void {
+    const keys = Object.keys(s);
+    this.db.prepare(`INSERT INTO solana_sends (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(s);
+  }
+
+  getSolanaSend(id: string): SolanaSendRow | undefined {
+    return this.db.prepare("SELECT * FROM solana_sends WHERE id = ?").get(id) as SolanaSendRow | undefined;
+  }
+
+  /** Atomically moves a send between statuses. False if it wasn't in `from`, so two calls can't both run it. */
+  transitionSolanaSend(id: string, from: SolanaSendStatus, to: SolanaSendStatus): boolean {
+    return this.db.prepare("UPDATE solana_sends SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+  }
+
+  updateSolanaSend(id: string, fields: Partial<Omit<SolanaSendRow, "id" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at", ...finishing(fields)].join(", ");
+    this.db.prepare(`UPDATE solana_sends SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  listSolanaSends(limit: number): SolanaSendRow[] {
+    return this.db.prepare("SELECT * FROM solana_sends WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as SolanaSendRow[];
+  }
+
   unsettledSolanaSwaps(): SolanaSwapRow[] {
     return this.db.prepare("SELECT * FROM solana_swaps WHERE status IN ('awaiting_approval', 'approving', 'swapping')").all() as SolanaSwapRow[];
   }

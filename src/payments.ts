@@ -19,11 +19,11 @@ import type { Balance, BridgeApi, BridgePlan, BridgePreview, BridgeQuoteInput, B
 import { signingScope, type SigningScope } from "./signer/remote.js";
 import { bridgeSignPlan, evmPayoutSignPlan, nairaSignPlan, routeSignPlan, swapSignPlan, tronPayoutSignPlan } from "./signer/plans.js";
 import type { SignPlan } from "./signer/plan.js";
-import type { SolanaSwapRow } from "./db/index.js";
+import type { SolanaSendRow, SolanaSwapRow } from "./db/index.js";
 import { checkView, knownToken } from "./solana/check.js";
 import { isSolanaAddress } from "./solana/keys.js";
 import type { SolanaSwapNotReady, SolanaSwapPlan, SolanaSwaps } from "./solana/swap.js";
-import { solanaBalanceView, solanaNotReadyView, solanaSwapPlan, solanaSwapPrompt, solanaSwapReceipt, solanaSwapRow, solanaSwapView } from "./solana/service.js";
+import { solanaBalanceView, solanaNotReadyView, solanaSendPlan, solanaSendPrompt, solanaSendReceipt, solanaSendRow, solanaSendView, solanaSwapPlan, solanaSwapPrompt, solanaSwapReceipt, solanaSwapRow, solanaSwapView } from "./solana/service.js";
 import { WSOL_MINT } from "./solana/tx.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
@@ -192,6 +192,7 @@ export class PaymentService {
   /** Swaps this process is running right now. */
   private activeSwaps = new Set<string>();
   private activeSolanaSwaps = new Set<string>();
+  private activeSolanaSends = new Set<string>();
   /** Moves between networks this process is running right now. */
   private activeBridges = new Set<string>();
   /** Naira payouts this process is running right now. */
@@ -1053,6 +1054,99 @@ export class PaymentService {
     const onChain = await solana.settle(solanaSwapPlan(row), row.signature, row.last_valid_block_height);
     if (onChain) store.updateSolanaSwap(row.id, onChain);
     else if (!row.signature && row.updated_at < now() - SWAP_STALE_SECS) store.updateSolanaSwap(row.id, { status: "failed", error: "It was interrupted before the swap went out, so your tokens didn't move." });
+  }
+
+  // ---- sends from the Solana address ----
+
+  /** Prices sending SOL or a token from this wallet's Solana address to another one. Moves nothing. */
+  async quoteSolanaSend(input: { asset: string; amount: number; to: string }) {
+    return this.operation(async () => {
+      const solana = this.solanaOf(await this.deps.wallet());
+      const q = await solana.sends.quote(input);
+      const row = solanaSendRow(`sx_${shortId()}`, q, now());
+      this.deps.store.insertSolanaSend(row);
+      return {
+        ...solanaSendView(row),
+        needs_human_approval: true,
+        next: "Read the whole address back to the human, then call solana_send with this send_id. The human approves it, seeing the amount and the address.",
+      };
+    });
+  }
+
+  /** Runs a quoted Solana send once the human approves. Always asks: no automatic-payment setting covers it. */
+  async solanaSend(id: string, ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      const row = store.getSolanaSend(id);
+      if (!row) throw new UserError(`No Solana send ${id}. Call quote_solana_send first.`);
+      if (row.status !== "quoted") return { ...solanaSendView(row), note: "This send was already started." };
+      if (row.expires_at <= now()) {
+        store.transitionSolanaSend(id, "quoted", "expired");
+        throw new UserError("This quote expired. Call quote_solana_send again.");
+      }
+      const solana = this.solanaOf(await this.deps.wallet());
+      if (!store.transitionSolanaSend(id, "quoted", "awaiting_approval")) return { ...solanaSendView(store.getSolanaSend(id)!), note: "This send was already started." };
+      try {
+        return await this.approveThen(ctx, solanaSendPrompt(row), "call solana_send_status", (approvedBy) => this.runSolanaSend(solana, row, approvedBy));
+      } catch (err) {
+        if (store.transitionSolanaSend(id, "awaiting_approval", "failed")) store.updateSolanaSend(id, { error: "It wasn't approved, so nothing was sent." });
+        throw err;
+      }
+    });
+  }
+
+  private async runSolanaSend(solana: SolanaSwaps, row: SolanaSendRow, approvedBy: string) {
+    const { store } = this.deps;
+    if (now() > row.expires_at + APPROVAL_WINDOW_SECS) {
+      store.transitionSolanaSend(row.id, "awaiting_approval", "expired");
+      throw new UserError("This approval came too late for the quote. Nothing was sent. Quote again.");
+    }
+    if (!store.transitionSolanaSend(row.id, "awaiting_approval", "approving")) throw new UserError("This send was already started.");
+    store.updateSolanaSend(row.id, { approval: approvedBy });
+    const plan = solanaSendPlan(row);
+    this.activeSolanaSends.add(row.id);
+    try {
+      store.updateSolanaSend(row.id, await solana.sends.execute(plan, (p) => store.updateSolanaSend(row.id, p)));
+    } catch (err) {
+      const sent = store.getSolanaSend(row.id)!;
+      const onChain = sent.signature ? await solana.sends.settle(plan, sent.signature, sent.last_valid_block_height).catch(() => undefined) : undefined;
+      if (!(err instanceof UserError)) this.deps.log?.(`Solana send ${row.id}: ${errorMessage(err)}`);
+      store.updateSolanaSend(
+        row.id,
+        onChain ?? (sent.signature ? { status: "sending" } : { status: "failed", error: err instanceof UserError ? err.message : "The send stopped before it went out, so nothing was sent." }),
+      );
+    } finally {
+      this.activeSolanaSends.delete(row.id);
+    }
+    return this.solanaSendResult(store.getSolanaSend(row.id)!);
+  }
+
+  /** One Solana send's status, or the most recent ones. */
+  async solanaSendStatus(id?: string) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      if (!id) return { sends: store.listSolanaSends(20).map((r) => solanaSendView(r)) };
+      const row = store.getSolanaSend(id);
+      if (!row) throw new UserError(`No Solana send ${id}.`);
+      if (["awaiting_approval", "approving", "sending"].includes(row.status) && !this.activeSolanaSends.has(id)) {
+        const solana = (await this.deps.wallet()).solana;
+        if (row.status === "awaiting_approval") {
+          if (row.expires_at + APPROVAL_WINDOW_SECS < now()) store.transitionSolanaSend(id, "awaiting_approval", "expired");
+        } else if (solana) {
+          const onChain = await solana.sends.settle(solanaSendPlan(row), row.signature, row.last_valid_block_height).catch((err) => {
+            this.deps.log?.(`reconciling Solana send ${id}: ${errorMessage(err)}`);
+            return undefined;
+          });
+          if (onChain) store.updateSolanaSend(id, onChain);
+          else if (!row.signature && row.updated_at < now() - SWAP_STALE_SECS) store.updateSolanaSend(id, { status: "failed", error: "It was interrupted before it went out, so nothing was sent." });
+        }
+      }
+      return this.solanaSendResult(store.getSolanaSend(id)!);
+    });
+  }
+
+  private solanaSendResult(r: SolanaSendRow) {
+    return { ...solanaSendView(r), ...(r.status === "completed" ? { receipt: solanaSendReceipt(r).text } : {}) };
   }
 
   /** A Solana swap's view, with its receipt once it has completed. */
@@ -2776,6 +2870,7 @@ export class PaymentService {
     const { store } = this.deps;
     if (id.startsWith("sw_")) return this.swapReceipt(completed("swap", id, store.getSwap(id)));
     if (id.startsWith("ss_")) return solanaSwapReceipt(completed("Solana swap", id, store.getSolanaSwap(id)));
+    if (id.startsWith("sx_")) return solanaSendReceipt(completed("Solana send", id, store.getSolanaSend(id)));
     if (id.startsWith("br_")) return this.bridgeReceipt(completed("move", id, store.getBridge(id)));
     if (id.startsWith("po_")) return this.nairaReceipt(completed("payout", id, store.getNairaPayout(id)));
     // `at_`: bills from when only airtime was sold.

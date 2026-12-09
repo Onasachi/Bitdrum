@@ -79,6 +79,12 @@ const MENU: Record<string, MenuOption> = {
       "Checks any Solana token with CoinGecko's data and the chain: its price, liquidity, holders, and whether its issuer can still create more of it or freeze yours, each with its source. " +
       "Then swaps through Jupiter at your own Solana address, held to CoinGecko's market price: Bitdrum won't swap at more than 2% under it, and refuses tokens that could trap you. You approve the amount, the minimum and the token check with Face ID. Network fees on Solana are paid in SOL.",
   },
+  solana_send: {
+    option: "Send SOL or USDT on Solana",
+    say: "Send 5 USDT on Solana to <their Solana address>",
+    what_happens:
+      "Sends SOL, USDT or another Solana token from your Solana address to someone else's Solana wallet. You approve the amount and the whole address with Face ID; Bitdrum checks the transfer first, so exactly that amount arrives. If they've never held the token, opening their account for it costs about 0.0015 SOL. Network fees are paid in SOL.",
+  },
   backup: {
     option: "Back up my wallet",
     say: "How do I back up my wallet?",
@@ -114,7 +120,7 @@ export async function buildGuide(service: PaymentService, recoveryUrl?: string, 
     next = MENU.balance!;
   }
 
-  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", ...(swaps ? ["swap"] : []), ...(solana ? ["solana"] : []), ...(naira ? ["naira"] : []), ...(bills ? ["bills"] : []), "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
+  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", ...(swaps ? ["swap"] : []), ...(solana ? ["solana", "solana_send"] : []), ...(naira ? ["naira"] : []), ...(bills ? ["bills"] : []), "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
   return {
     welcome:
       "Bitdrum is your Bitcoin wallet inside Claude. Pay people in sats or Bitcoin USD over Lightning, following your approved limits and trusted-payee settings.",

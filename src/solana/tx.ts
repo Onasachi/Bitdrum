@@ -266,7 +266,8 @@ export function transactionId(bytes: Uint8Array): string {
 
 const PDA_MARKER = new TextEncoder().encode("ProgramDerivedAddress");
 
-function onCurve(bytes: Uint8Array): boolean {
+/** Whether 32 bytes are a point on ed25519: a key someone holds, not a program-derived address. */
+export function onCurve(bytes: Uint8Array): boolean {
   try {
     ed25519.Point.fromBytes(bytes, true);
     return true;

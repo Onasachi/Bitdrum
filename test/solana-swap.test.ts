@@ -110,6 +110,9 @@ class FakeChain implements SolanaChain {
   async blockHeight() {
     return this.height;
   }
+  async latestBlockhash() {
+    return { blockhash: "11111111111111111111111111111111", lastValidBlockHeight: this.height + 150 };
+  }
   async send(tx: Uint8Array) {
     this.sent.push(tx);
     if (this.landsAs === "confirmed" && !this.landedSnapshot) {

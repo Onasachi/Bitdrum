@@ -76,7 +76,7 @@ export interface LandedTransaction {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** The calls swaps and token checks make. Tests stand in a fake chain. */
-export type SolanaChain = Pick<SolanaRpc, "balance" | "tokenBalances" | "account" | "exist" | "mint" | "rentExempt" | "blockHeight" | "send" | "statuses" | "simulate" | "landed">;
+export type SolanaChain = Pick<SolanaRpc, "balance" | "tokenBalances" | "account" | "exist" | "mint" | "rentExempt" | "blockHeight" | "send" | "statuses" | "simulate" | "landed" | "latestBlockhash">;
 
 export class SolanaRpc {
   constructor(
@@ -162,6 +162,12 @@ export class SolanaRpc {
 
   async rentExempt(size: number): Promise<bigint> {
     return BigInt(await this.call<number>("getMinimumBalanceForRentExemption", [size, { commitment: "confirmed" }]));
+  }
+
+  /** A recent blockhash for a new transaction, and the last block height it's valid at. */
+  async latestBlockhash(): Promise<{ blockhash: string; lastValidBlockHeight: number }> {
+    const r = await this.call<{ value: { blockhash: string; lastValidBlockHeight: number } }>("getLatestBlockhash", [{ commitment: "confirmed" }]);
+    return r.value;
   }
 
   async blockHeight(): Promise<number> {
