@@ -244,6 +244,8 @@ export interface BridgePlan {
   feeIn: FeeChoice;
   /** Where it arrives when that isn't this same address: the wallet's own Solana address. */
   toAddress?: string;
+  /** From Stellar: base units of USDC paid back to Bitdrum's sponsor account once the deposit lands, on top of `sendUnits`. */
+  serviceFeeUnits?: bigint;
 }
 
 export interface BridgeQuoteResult extends BridgePlan {
@@ -256,6 +258,8 @@ export interface BridgeQuoteResult extends BridgePlan {
   /** With SOL bought for fees: what it's worth in dollars at CoinGecko's price, when CoinGecko answered. */
   refuelWorthUsd?: number;
   feeAsset: string;
+  /** From Stellar: the pay-back includes the reserve the sponsor locked to open the address. */
+  serviceFeeOpening?: boolean;
 }
 
 /** Fields of a move's record as it goes along. */
@@ -269,6 +273,7 @@ export interface BridgeProgress {
   received_units?: string;
   refunded_units?: string;
   fee_paid?: string;
+  service_fee_tx?: string;
   error?: string;
 }
 
@@ -333,6 +338,14 @@ export interface StellarSource {
   outcome(hash: string): Promise<"success" | "failed" | undefined>;
   /** USDC a transaction paid this address, in 7-decimal units. Undefined: not in a ledger yet. */
   received(hash: string): Promise<bigint | undefined>;
+  /**
+   * What Bitdrum's sponsor spends on one move from this address, in USDC
+   * (7-decimal units) at Stellar's own XLM price: its network fees, plus the
+   * reserve it locked to open the address until that has been paid back once.
+   */
+  sponsorCosts(): Promise<{ units: bigint; opening: boolean }>;
+  /** Pays `units` of USDC back to the sponsor account, the sponsor paying that transaction's fee too. */
+  payBack(units: bigint): Promise<{ status: "success" | "failed" | "pending"; hash: string; error?: string }>;
 }
 
 /** The wallet's own Stellar address, which Bitdrum's sponsor opens on request. */

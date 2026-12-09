@@ -20,6 +20,15 @@ const MAX_RESOURCE_FEE = 2_000_000n;
 const SPONSOR_FLOOR = 5n * 10_000_000n;
 /** A signed transaction is valid for this long, so one that never landed is certainly dead soon after. */
 const TX_SECONDS = 120;
+/** Reserves the sponsor locks for an address it opens: 1 XLM for the account, 0.5 XLM for its USDC trustline. */
+const ACCOUNT_RESERVE = 10_000_000n;
+const TRUSTLINE_RESERVE = 5_000_000n;
+/**
+ * What the sponsor pays in network fees for one move, rounded up: the
+ * deposit (about 0.0014 XLM of contract resources, plus inclusion) and the
+ * pay-back's own transaction.
+ */
+const MOVE_FEES = 60_000n;
 
 /** Cracked Studios' sponsor account: one per process, so its transactions go out one at a time. */
 export class StellarSponsor {
@@ -87,6 +96,30 @@ export class StellarSponsor {
       if (r.status === "pending" && (await this.net.outcome(r.hash)) !== "success") throw new UserError("Stellar is slow to open this address. Ask again in a minute.");
       this.opens += 1;
       return "opened";
+    });
+  }
+
+  private trusted = false;
+
+  /** Gives the sponsor account a USDC trustline, once, so pay-backs can reach it. */
+  ensureUsdc(): Promise<void> {
+    if (this.trusted) return Promise.resolve();
+    return this.serial(async () => {
+      const me = await this.net.account(this.address);
+      if (!me) throw new UserError("Bitdrum's Stellar sponsor account isn't open. Nothing was sent.");
+      if (me.usdc === null) {
+        const tx = new TransactionBuilder(new Account(this.address, me.sequence), { fee: BASE_FEE, networkPassphrase: STELLAR_PASSPHRASE })
+          .addOperation(Operation.changeTrust({ asset: USDC }))
+          .setTimeout(TX_SECONDS)
+          .build();
+        tx.sign(this.keypair);
+        const r = await this.net.submit(tx.toXDR(), tx.hash().toString("hex"));
+        if (r.status !== "success") {
+          this.log?.(`stellar: the sponsor's USDC trustline didn't go through: ${r.status === "failed" ? r.codes : "pending"}`);
+          throw new UserError("Bitdrum's Stellar sponsor account can't take USDC yet. Try again in a minute.");
+        }
+      }
+      this.trusted = true;
     });
   }
 
@@ -165,6 +198,37 @@ export class StellarAccount implements StellarSource {
     return { open: a !== undefined && a.usdc !== null, usdc: a?.usdc ?? 0n };
   }
 
+  async sponsorCosts(): Promise<{ units: bigint; opening: boolean }> {
+    const net = this.sponsor.net;
+    const me = this.key.address;
+    const sp = this.sponsor.address;
+    const [state, price] = await Promise.all([net.account(me), net.xlmPrice()]);
+    const reserve = (state?.accountSponsor === sp ? ACCOUNT_RESERVE : 0n) + (state?.usdcSponsor === sp ? TRUSTLINE_RESERVE : 0n);
+    // The reserve is paid back once: any earlier pay-back from this address to the sponsor settles it.
+    const opening = reserve > 0n && !(await net.paidUsdc(me, sp));
+    const stroops = MOVE_FEES + (opening ? reserve : 0n);
+    // Stroops and USDC units both have 7 decimals. Rounded up to whole millionths, which Layerswap's amounts can express.
+    const units = (stroops * price + 10n ** 7n - 1n) / 10n ** 7n;
+    return { units: ((units + 9n) / 10n) * 10n, opening };
+  }
+
+  async payBack(units: bigint) {
+    const net = this.sponsor.net;
+    const me = this.key.address;
+    await this.sponsor.ensureUsdc();
+    const state = await net.account(me);
+    if (!state || state.usdc === null || state.usdc < units) throw new UserError("This wallet's Stellar address doesn't hold enough USDC to pay back the sponsor.");
+    const inner = new TransactionBuilder(new Account(me, state.sequence), { fee: "100", networkPassphrase: STELLAR_PASSPHRASE })
+      .addOperation(Operation.payment({ destination: this.sponsor.address, asset: USDC, amount: unitsText(units) }))
+      .setTimeout(TX_SECONDS)
+      .build();
+    inner.sign(stellarKeypair(this.key));
+    const bump = this.sponsor.feeBump(inner);
+    const hash = bump.hash().toString("hex");
+    const r = await net.submit(bump.toXDR(), hash);
+    return r.status === "failed" ? { status: "failed" as const, hash, error: r.codes } : { status: r.status, hash };
+  }
+
   async usdc(): Promise<bigint | null> {
     return (await this.sponsor.net.account(this.key.address))?.usdc ?? null;
   }
@@ -209,4 +273,9 @@ export class StellarAccount implements StellarSource {
     const r = await net.submit(bump.toXDR(), hash);
     return r.status === "failed" ? { status: "failed" as const, hash, error: r.codes } : { status: r.status, hash };
   }
+}
+
+/** 7-decimal units as Stellar's amount text. */
+function unitsText(units: bigint): string {
+  return `${units / 10_000_000n}.${(units % 10_000_000n).toString().padStart(7, "0")}`;
 }

@@ -68,7 +68,17 @@ class FakeStellar implements StellarSource {
   result: "success" | "failed" | "pending" = "success";
   outcomes = new Map<string, "success" | "failed">();
   payments = new Map<string, bigint>();
+  /** What the sponsor spent, paid back on each move: none unless a test sets it. */
+  costs = { units: 0n, opening: false };
+  paidBack: bigint[] = [];
+  payBackResult: "success" | "failed" = "success";
   async usdc() { return this.usdcHeld; }
+  async sponsorCosts() { return this.costs; }
+  async payBack(units: bigint) {
+    this.paidBack.push(units);
+    if (this.payBackResult === "success" && this.usdcHeld !== null) this.usdcHeld -= units;
+    return this.payBackResult === "success" ? { status: "success" as const, hash: XLM_REFUND.replace(/2b/g, "3c") } : { status: "failed" as const, hash: "3d".repeat(32), error: "op_underfunded" };
+  }
   async deposit(call: StellarDepositCall, signed: (hash: string) => void) {
     this.calls.push(call);
     signed(XLM_DEPOSIT);
@@ -1546,6 +1556,68 @@ describe("moving USDC from this wallet's Stellar address to Celo", () => {
     expect((await status(s, q.bridge_id)).status).toBe("bridging");
     deliver(s, 9_933_000n);
     expect((await status(s, q.bridge_id)).status).toBe("completed");
+  });
+
+  describe("paying back what Bitdrum's sponsor spent", () => {
+    const PAY_BACK = "3c".repeat(32);
+    const opening = async (o: SetupOptions = {}) => {
+      const s = await stellarSetup(o);
+      s.xlm.costs = { units: 1_840_000n, opening: true };
+      return s;
+    };
+
+    it("takes it out of the amount and shows it, so Layerswap moves the rest", async () => {
+      const s = await opening();
+      const q = await fromStellar(s);
+      expect(q).toMatchObject({
+        you_send: "10 USDC on Stellar",
+        you_get_about: "9.749129 USDT on Celo",
+        layerswap_fee_included: "0.066871 USDC",
+        stellar_fees_paid_back: "0.184 USDC, included: pays back the XLM Bitdrum locked to open your Stellar address and Stellar's network fees",
+        network_fee_at_most: "paid by Bitdrum, and paid back in the Stellar fees",
+      });
+      expect(s.api.quotes()[0]!.query.get("amount")).toBe("9.816");
+    });
+
+    it("pays it back only after the deposit lands, and puts it on the receipt", async () => {
+      const s = await opening();
+      const q = await fromStellar(s);
+      const out = (await s.svc.bridge(q.bridge_id)) as unknown as View;
+      expect(rows(s.prompts[0]!)).toMatchObject({ "You send": "10 USDC on Stellar", "Stellar fees": "0.184 USDC, included: pays back the XLM Bitdrum locked to open your Stellar address and Stellar's network fees" });
+      expect(s.api.created()[0]!.body!.amount).toBe(9.816);
+      expect(s.xlm.calls[0]!.amount).toBe(98_160_000n);
+      expect(s.xlm.paidBack).toEqual([1_840_000n]);
+      expect(out.pay_back_tx).toBe(PAY_BACK);
+      expect(s.xlm.usdcHeld).toBe(400_000_000n);
+      deliver(s, 9_749_129n);
+      const done = await status(s, q.bridge_id);
+      expect(done.receipt).toContain("You sent    : 10 USDC on Stellar\n");
+      expect(done.receipt).toContain(`Pay-back tx : ${PAY_BACK} on Stellar\n`);
+    });
+
+    it("charges nothing when the deposit didn't go out or hasn't landed", async () => {
+      const refused = await opening();
+      refused.xlm.result = "failed";
+      await refused.svc.bridge((await fromStellar(refused)).bridge_id);
+      const slow = await opening();
+      slow.xlm.result = "pending";
+      await slow.svc.bridge((await fromStellar(slow)).bridge_id);
+      expect([refused.xlm.paidBack, slow.xlm.paidBack]).toEqual([[], []]);
+    });
+
+    it("still completes the move when the pay-back fails", async () => {
+      const s = await opening();
+      s.xlm.payBackResult = "failed";
+      const out = (await s.svc.bridge((await fromStellar(s)).bridge_id)) as unknown as View;
+      expect(out.status).toBe("bridging");
+      expect(out.pay_back_tx).toBeUndefined();
+    });
+
+    it("needs the whole amount there, and more than the pay-back", async () => {
+      await expect(fromStellar(await opening({ usdc: 99_000_000n } as never))).rejects.toThrow("Not enough USDC on Stellar: this wallet holds 9.9 USDC there. Nothing was sent.");
+      const s = await opening();
+      await expect(fromStellar(s, 0.1)).rejects.toThrow("That's no more than the 0.184 USDC this move pays back to Bitdrum for Stellar's fees and opening the address. Nothing was sent.");
+    });
   });
 
   it("checks a refund on Stellar before calling it refunded", async () => {

@@ -590,12 +590,22 @@ export class LayerswapBridge implements BridgeApi {
     return evmArrival(celo, this.evm.address);
   }
 
+  /**
+   * `amount` is all the USDC that leaves the Stellar address: what Bitdrum's
+   * sponsor spends on the move (and on opening the address, once) is paid
+   * back from it, and Layerswap moves the rest.
+   */
   private async stellarPriced(input: BridgeQuoteInput) {
     this.allowed();
     const dst = this.stellarRoute(input.to);
-    const units = moveUnits(input.amount, STELLAR_DECIMALS);
+    const total = moveUnits(input.amount, STELLAR_DECIMALS);
+    const costs = await this.stellar!.sponsorCosts();
+    if (total <= costs.units) {
+      throw new UserError(`That's no more than the ${decimalText(costs.units, STELLAR_DECIMALS)} USDC this move pays back to Bitdrum for Stellar's fees${costs.opening ? " and opening the address" : ""}. Nothing was sent.`);
+    }
+    const units = total - costs.units;
     const checked = checkStellarQuote(await this.client.quoteStellar(dst, units), dst, units);
-    return { dst, units, ...checked };
+    return { dst, total, units, costs, ...checked };
   }
 
   private async stellarHeld(): Promise<bigint> {
@@ -607,7 +617,7 @@ export class LayerswapBridge implements BridgeApi {
   private async quoteStellar(input: BridgeQuoteInput): Promise<BridgeQuoteResult> {
     const p = await this.stellarPriced(input);
     const held = await this.stellarHeld();
-    if (held < p.units) {
+    if (held < p.total) {
       throw new UserError(`Not enough USDC on Stellar: this wallet holds ${decimalText(floorMicro(held, STELLAR_DECIMALS), STELLAR_DECIMALS)} USDC there. Nothing was sent.`);
     }
     return {
@@ -618,10 +628,12 @@ export class LayerswapBridge implements BridgeApi {
       minReceiveUnits: floorMicro((p.receiveUnits * MIN_RECEIVE_BPS) / 10_000n, p.dst.decimals),
       refuel: false,
       layerswapFeeUnits: p.costUnits,
-      // Bitdrum's sponsor account pays Stellar's fee: nothing comes out of the wallet for it.
+      // Bitdrum's sponsor account pays Stellar's fee; the wallet pays it back in USDC, in serviceFeeUnits.
       maxFee: 0n,
       feeIn: "native",
       feeAsset: "XLM",
+      serviceFeeUnits: p.costs.units,
+      serviceFeeOpening: p.costs.opening,
     };
   }
 
@@ -629,7 +641,7 @@ export class LayerswapBridge implements BridgeApi {
     this.allowed();
     const dst = this.stellarRoute(plan.to);
     const from = this.stellar!.address;
-    if ((await this.stellarHeld()) < plan.sendUnits) throw new UserError("This wallet's Stellar address no longer holds enough USDC for this move. Nothing was sent. Quote again.");
+    if ((await this.stellarHeld()) < plan.sendUnits + (plan.serviceFeeUnits ?? 0n)) throw new UserError("This wallet's Stellar address no longer holds enough USDC for this move. Nothing was sent. Quote again.");
     const created = await this.client.createSwap({
       source_network: STELLAR_NETWORK,
       source_token: "USDC",
@@ -659,7 +671,32 @@ export class LayerswapBridge implements BridgeApi {
       this.log?.(`move ${id}: Stellar refused the deposit: ${r.error ?? "no reason"}`);
       return { status: "failed", deposit_tx: r.hash, error: "Stellar refused the USDC deposit, so your USDC didn't move." };
     }
-    return (await this.settle(id, plan, created.swap.id, r.hash, this.depositWaitMs)) ?? { status: "sending", deposit_tx: r.hash };
+    const progress = (await this.settle(id, plan, created.swap.id, r.hash, this.depositWaitMs)) ?? { status: "sending" as const, deposit_tx: r.hash };
+    return { ...progress, ...(await this.payBackSponsor(id, plan, r.hash)) };
+  }
+
+  /**
+   * Pays the sponsor back what it spent, only once the deposit has landed: a
+   * move that never went out costs the wallet nothing. A pay-back that fails
+   * is logged and not retried; the opening part is charged again next move.
+   */
+  private async payBackSponsor(id: string, plan: BridgePlan, depositTx: string): Promise<BridgeProgress> {
+    if (!plan.serviceFeeUnits) return {};
+    if ((await this.stellar!.outcome(depositTx).catch(() => undefined)) !== "success") {
+      this.log?.(`move ${id}: no pay-back to the Stellar sponsor: the deposit hadn't landed yet`);
+      return {};
+    }
+    try {
+      const back = await this.stellar!.payBack(plan.serviceFeeUnits);
+      if (back.status === "failed") {
+        this.log?.(`move ${id}: the pay-back to the Stellar sponsor failed: ${back.error ?? "no reason"}`);
+        return {};
+      }
+      return { service_fee_tx: back.hash };
+    } catch (err) {
+      this.log?.(`move ${id}: the pay-back to the Stellar sponsor failed: ${err instanceof Error ? err.message : String(err)}`);
+      return {};
+    }
   }
 
   private async settleStellar(plan: BridgePlan, layerswapId: string | null, depositTx: string | null | undefined, waitMs: number): Promise<BridgeProgress | undefined> {
@@ -749,7 +786,7 @@ export class LayerswapBridge implements BridgeApi {
   async preview(input: BridgeQuoteInput): Promise<BridgePreview> {
     if (input.from.trim().toLowerCase() === "stellar") {
       const s = await this.stellarPriced(input);
-      return { receiveUnits: s.receiveUnits, decimals: s.dst.decimals, refuel: false, layerswapFeeUnits: s.costUnits };
+      return { receiveUnits: s.receiveUnits, decimals: s.dst.decimals, refuel: false, layerswapFeeUnits: s.costUnits + s.costs.units };
     }
     const p = await this.priced(input);
     return { receiveUnits: p.receiveUnits, decimals: p.dst.decimals, refuel: p.refuel, layerswapFeeUnits: p.costUnits, ...(p.refuelCostUnits ? { refuelCostUnits: p.refuelCostUnits } : {}) };

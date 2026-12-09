@@ -29,6 +29,9 @@ export interface StellarAccountState {
   xlm: bigint;
   /** USDC in 7-decimal units. Null: no USDC trustline, so it can't hold USDC yet. */
   usdc: bigint | null;
+  /** Who holds the account's own reserve, and its USDC trustline's, when someone sponsors them. */
+  accountSponsor?: string;
+  usdcSponsor?: string;
 }
 
 export type Submitted =
@@ -79,12 +82,46 @@ export class StellarNet {
     if (body.account_id !== address || typeof body.sequence !== "string") throw new UserError("Stellar's network sent an answer Bitdrum couldn't read.");
     let xlm = 0n;
     let usdc: bigint | null = null;
+    let usdcSponsor: string | undefined;
     for (const b of Array.isArray(body.balances) ? body.balances : []) {
       const x = obj(b);
       if (x.asset_type === "native") xlm = stellarUnits(x.balance);
-      else if (x.asset_code === "USDC" && x.asset_issuer === USDC_ISSUER) usdc = stellarUnits(x.balance);
+      else if (x.asset_code === "USDC" && x.asset_issuer === USDC_ISSUER) {
+        usdc = stellarUnits(x.balance);
+        if (typeof x.sponsor === "string") usdcSponsor = x.sponsor;
+      }
     }
-    return { sequence: body.sequence, xlm, usdc };
+    return { sequence: body.sequence, xlm, usdc, ...(typeof body.sponsor === "string" ? { accountSponsor: body.sponsor } : {}), ...(usdcSponsor ? { usdcSponsor } : {}) };
+  }
+
+  /**
+   * What one XLM costs in USDC on Stellar's own exchange: its lowest offer
+   * to sell XLM, in USDC's 7-decimal units. Refuses a price outside 0.001 to
+   * 100 USDC, which would mean the book can't be trusted right now.
+   */
+  async xlmPrice(): Promise<bigint> {
+    const q = new URLSearchParams({ selling_asset_type: "native", buying_asset_type: "credit_alphanum4", buying_asset_code: "USDC", buying_asset_issuer: USDC_ISSUER, limit: "1" });
+    const { body } = await this.get(`/order_book?${q}`);
+    const ask = obj(Array.isArray(body.asks) ? body.asks[0] : undefined);
+    let price: bigint;
+    try {
+      price = stellarUnits(ask.price);
+    } catch {
+      throw new UserError("Couldn't read XLM's price on Stellar right now. Nothing was sent. Try again in a minute.");
+    }
+    if (price < 10_000n || price > 1_000_000_000n) throw new UserError("XLM's price on Stellar looks wrong right now. Nothing was sent. Try again later.");
+    return price;
+  }
+
+  /** Whether `from` has paid `to` any USDC, among its last 200 payments. */
+  async paidUsdc(from: string, to: string): Promise<boolean> {
+    const { status, body } = await this.get(`/accounts/${encodeURIComponent(from)}/payments?order=desc&limit=200`);
+    if (status === 404) return false;
+    const records = obj(body._embedded).records;
+    return (Array.isArray(records) ? records : []).some((r) => {
+      const x = obj(r);
+      return x.type === "payment" && x.from === from && x.to === to && x.asset_code === "USDC" && x.asset_issuer === USDC_ISSUER && x.transaction_successful !== false;
+    });
   }
 
   /** Whether a transaction is in a ledger, and whether it succeeded. Undefined: Horizon has no record of it. */

@@ -45,7 +45,12 @@ class FakeNet {
   resourceFee = 13_759n;
   simulated: string[] = [];
   auth?: (from: string) => xdr.SorobanAuthorizationEntry[];
+  /** USDC per XLM on Stellar's exchange, 7-decimal units: 0.1223219, as its order book had it on 2026-12-09. */
+  price = 1_223_219n;
+  paid = false;
   async account(a: string) { return this.accounts.get(a); }
+  async xlmPrice() { return this.price; }
+  async paidUsdc() { return this.paid; }
   async outcome() { return undefined; }
   async usdcPaid() { return undefined; }
   async submit(envelope: string, hash: string): Promise<Submitted> {
@@ -190,5 +195,51 @@ describe("the deposit", () => {
     open(s);
     s.net.answer = "failed";
     expect(await s.account.deposit(call(), () => {})).toMatchObject({ status: "failed", error: "tx_bad_seq" });
+  });
+});
+
+describe("paying back the sponsor", () => {
+  const sp = SPONSOR.publicKey();
+  const opened = (s: ReturnType<typeof setup>, o: Partial<StellarAccountState> = {}) =>
+    s.net.accounts.set(s.key.address, { sequence: "42", xlm: 0n, usdc: 500_000_000n, accountSponsor: sp, usdcSponsor: sp, ...o });
+
+  it("charges the 1.5 XLM it locked to open the address, once, plus each move's fees, at Stellar's XLM price", async () => {
+    const s = setup();
+    opened(s);
+    // (1.5 XLM + 0.006 XLM of fees) × 0.1223219, rounded up to whole millionths of a USDC.
+    expect(await s.account.sponsorCosts()).toEqual({ units: 1_842_170n, opening: true });
+    s.net.paid = true;
+    expect(await s.account.sponsorCosts()).toEqual({ units: 7_340n, opening: false });
+  });
+
+  it("charges only what this sponsor holds: a trustline on an address someone else opened", async () => {
+    const s = setup();
+    opened(s, { accountSponsor: "GA6SALXTD6P26OK2IO6WRH4TKKBIXVMK4XM6BDT274EF4E7W5VIL27GG" });
+    expect(await s.account.sponsorCosts()).toEqual({ units: 618_950n, opening: true });
+    opened(s, { accountSponsor: undefined, usdcSponsor: undefined });
+    expect(await s.account.sponsorCosts()).toEqual({ units: 7_340n, opening: false });
+  });
+
+  it("sends USDC from the address to the sponsor, the sponsor paying the fee, after giving the sponsor a USDC trustline once", async () => {
+    const s = setup();
+    opened(s);
+    const r = await s.account.payBack(1_842_170n);
+    expect(r.status).toBe("success");
+    const trust = TransactionBuilder.fromXDR(s.net.sent[0]!.envelope, Networks.PUBLIC) as Transaction;
+    expect([trust.source, trust.operations.map((op) => op.type)]).toEqual([sp, ["changeTrust"]]);
+    const bump = TransactionBuilder.fromXDR(s.net.sent[1]!.envelope, Networks.PUBLIC) as FeeBumpTransaction;
+    expect(bump.feeSource).toBe(sp);
+    expect(bump.hash().toString("hex")).toBe(r.hash);
+    const pay = bump.innerTransaction.operations[0] as unknown as { type: string; destination: string; amount: string; asset: { code: string; issuer: string } };
+    expect([bump.innerTransaction.source, pay.type, pay.destination, pay.amount, pay.asset.code, pay.asset.issuer]).toEqual([s.key.address, "payment", sp, "0.1842170", "USDC", USDC_ISSUER]);
+    s.net.accounts.set(sp, { ...s.net.accounts.get(sp)!, usdc: 0n });
+    await s.account.payBack(7_340n);
+    expect(s.net.sent).toHaveLength(3);
+  });
+
+  it("refuses to pay back more than the address holds", async () => {
+    const s = setup();
+    opened(s, { usdc: 1_000n });
+    await expect(s.account.payBack(7_340n)).rejects.toThrow(/doesn't hold enough USDC/);
   });
 });

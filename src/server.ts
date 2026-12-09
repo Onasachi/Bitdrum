@@ -355,7 +355,7 @@ export function createServer(rt: Runtime): McpServer {
           ? "It also moves USDT from either network to this wallet's own Solana address (to: solana), as Solana USDT. When the wallet holds less than 0.005 SOL, about 0.50 USDT of the amount arrives as SOL for Solana's fees, valued at CoinGecko's price. Layerswap's fee to Solana is about 0.18 USDT plus 0.2% from Celo. "
           : "") +
         (stellar
-          ? "It also moves USDC from this wallet's own Stellar address to Celo (from: stellar, to: celo), arriving as USDT; amount is then in USDC. Layerswap's fee from Stellar is about 0.06 USDC plus 0.07%, and Bitdrum pays Stellar's network fee. Then quote a Naira payout from Celo. "
+          ? "It also moves USDC from this wallet's own Stellar address to Celo (from: stellar, to: celo), arriving as USDT; amount is then in USDC. Layerswap's fee from Stellar is about 0.06 USDC plus 0.07%. Bitdrum's sponsor pays Stellar's network fees and is paid back in USDC out of the amount: the fees, and on the first move the 1.5 XLM it locked to open the address, at Stellar's XLM price. Then quote a Naira payout from Celo. "
           : "") +
         "Returns a bridge_id to start with `bridge`.",
       {
