@@ -294,6 +294,8 @@ export class WdkWallet implements WalletProvider {
         throw new UserError("The EVM USDT balance isn't enabled on this server.");
       case "solana":
         throw new UserError("Solana isn't enabled on this wallet.");
+      case "stellar":
+        throw new UserError("Stellar isn't enabled on this wallet.");
       case "onchain":
         // See listDeposits: an on-chain deposit couldn't be claimed from here yet.
         throw new UserError("On-chain funding isn't supported on the WDK backend yet. Fund over Spark (method \"spark\") instead.");

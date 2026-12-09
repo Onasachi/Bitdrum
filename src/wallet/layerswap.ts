@@ -3,8 +3,9 @@ import { UserError } from "../errors.js";
 import type { EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson } from "./market.js";
-import type { BridgeApi, BridgePlan, BridgePreview, BridgeProgress, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, SolanaArrival } from "./types.js";
-import { LAYERSWAP_DEPOSIT_ADDRESSES } from "./pins.js";
+import type { BridgeApi, BridgePlan, BridgePreview, BridgeProgress, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, SolanaArrival, StellarDepositCall, StellarSource } from "./types.js";
+import { LAYERSWAP_DEPOSIT_ADDRESSES, LAYERSWAP_STELLAR_DEPOSITORY, LAYERSWAP_STELLAR_RECEIVER } from "./pins.js";
+import { STELLAR_PASSPHRASE, USDC_CONTRACT, USDC_ISSUER } from "../stellar/network.js";
 
 /**
  * Moves this wallet's own USDT between Celo and BNB Smart Chain through
@@ -20,6 +21,10 @@ import { LAYERSWAP_DEPOSIT_ADDRESSES } from "./pins.js";
  * journal, so it happens at most once. Layerswap's word that it paid is checked
  * on the other chain, and a refund on this one.
  *
+ * With Stellar on, it also moves USDC from the wallet's own Stellar address to
+ * its address on Celo, as USDT. There the deposit is one call to Layerswap's
+ * Stellar contract, checked by simulating it before it's signed.
+ *
  * Layerswap's answers are untrusted: its free text never reaches the agent.
  */
 
@@ -30,6 +35,11 @@ const MAX_BODY = 512 * 1024;
 const NETWORKS: Readonly<Record<string, string>> = { celo: "CELO_MAINNET", bsc: "BSC_MAINNET" };
 /** Layerswap's name for Solana, where moves can also arrive: at the wallet's own Solana address. */
 const SOLANA_NETWORK = "SOLANA_MAINNET";
+const STELLAR_NETWORK = "STELLAR_MAINNET";
+/** Stellar's USDC and XLM have 7 decimals. */
+const STELLAR_DECIMALS = 7;
+/** Layerswap's fee from Stellar is about 0.06 USDC flat plus 0.07%: room for its flat part to double. */
+const MAX_COST_FLAT_STELLAR_MICRO = 150_000n;
 /**
  * Where Layerswap takes deposits, the same on Celo and BNB Smart Chain, as its
  * live answers gave it on 2026-11-26: a plain wallet with tens of thousands of
@@ -65,6 +75,8 @@ const SWAP_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
 /** A Solana transaction's signature: 64 bytes in base58. */
 const SOLANA_SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
+/** A Stellar transaction hash: 64 hex digits, no 0x. */
+const STELLAR_HASH = /^[0-9a-f]{64}$/;
 const HEX = /^0x(?:[0-9a-fA-F]{2})*$/;
 const ERC20 = new Interface(["function transfer(address to, uint256 amount) returns (bool)"]);
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
@@ -203,6 +215,8 @@ export interface LayerswapDeposit {
   chainId: string | null;
   tokenContract: string | null;
   callData: string | null;
+  /** Stellar deposits: the contract call's arguments, as Layerswap encodes them. */
+  encodedArgs: string[] | null;
 }
 
 export interface LayerswapCreated {
@@ -262,7 +276,7 @@ export function parseSwap(raw: unknown): LayerswapSwap {
     transactions: (Array.isArray(s.transactions) ? s.transactions : []).map((t) => {
       const x = obj(t);
       const hash = str(x.transaction_hash);
-      return { type: str(x.type) ?? "", status: str(x.status) ?? "", hash: hash && (TX_HASH.test(hash) || SOLANA_SIGNATURE.test(hash)) ? hash : null };
+      return { type: str(x.type) ?? "", status: str(x.status) ?? "", hash: hash && (TX_HASH.test(hash) || SOLANA_SIGNATURE.test(hash) || STELLAR_HASH.test(hash)) ? hash : null };
     }),
   };
 }
@@ -280,6 +294,7 @@ function parseDeposits(raw: unknown): LayerswapDeposit[] {
       chainId: str(obj(d.network).chain_id),
       tokenContract: str(obj(d.token).contract),
       callData: str(d.call_data),
+      encodedArgs: Array.isArray(d.encoded_args) && d.encoded_args.every((a) => typeof a === "string") ? (d.encoded_args as string[]) : null,
     };
   });
 }
@@ -333,6 +348,21 @@ export class LayerswapClient {
     });
     const d = await this.call(`/quote?${q}`);
     return { quote: parseQuote(d.quote), refuel: parseRefuel(d.refuel) };
+  }
+
+  /** What `units` of Stellar USDC would deliver at `dst` now. Creates nothing. */
+  async quoteStellar(dst: Arrival, units: bigint): Promise<LayerswapQuote> {
+    const q = new URLSearchParams({
+      source_network: STELLAR_NETWORK,
+      // Layerswap names Stellar tokens by symbol; it answers with the issuer, which is checked.
+      source_token: "USDC",
+      destination_network: dst.network,
+      destination_token: dst.usdt,
+      amount: decimalText(units, STELLAR_DECIMALS),
+      use_deposit_address: "false",
+      refuel: "false",
+    });
+    return parseQuote((await this.call(`/quote?${q}`)).quote);
   }
 
   /** One attempt: a lost answer leaves at most an unfunded swap, which expires by itself after six hours. */
@@ -454,28 +484,199 @@ export function checkCreated(created: LayerswapCreated, c: CreatedCheck): string
   return data.toLowerCase();
 }
 
+/**
+ * Refuses a quote from Stellar that isn't for this move, or costs more than
+ * Bitdrum allows, and returns what it delivers.
+ */
+export function checkStellarQuote(q: LayerswapQuote, dst: Arrival, units: bigint): { receiveUnits: bigint; costUnits: bigint } {
+  const refuse = (why: string) => new UserError(`Layerswap's quote failed Bitdrum's check (${why}). Nothing was sent.`);
+  if (q.sourceNetwork !== STELLAR_NETWORK || q.destinationNetwork !== dst.network) throw refuse("it's for other networks");
+  if (q.sourceToken.contract !== USDC_ISSUER || !same(q.destinationToken.contract, dst.usdt)) throw refuse("it's for another token");
+  if (q.sourceToken.decimals !== STELLAR_DECIMALS || q.destinationToken.decimals !== dst.decimals) throw refuse("its token details don't match");
+  const asked = toMicro(units, STELLAR_DECIMALS);
+  if (q.requestedMicro !== asked) throw refuse("it's for a different amount");
+  if (q.receiveMicro === 0n || q.receiveMicro > asked) throw refuse("its amounts don't add up");
+  if (q.refuelInSourceMicro !== 0n) throw refuse("it adds gas that wasn't asked for");
+  const cost = asked - q.receiveMicro;
+  if (cost > (asked * MAX_COST_BPS) / 10_000n + MAX_COST_FLAT_STELLAR_MICRO) throw refuse("it costs more than Bitdrum allows");
+  return { receiveUnits: toUnits(q.receiveMicro, dst.decimals), costUnits: toUnits(cost, STELLAR_DECIMALS) };
+}
+
+/**
+ * Refuses the swap Layerswap created from Stellar unless it's the move the
+ * human approved, and returns the deposit call to sign: Layerswap's known
+ * Stellar contract, paying exactly the approved USDC to Layerswap's known
+ * receiving account, tagged with this swap's sequence number.
+ */
+export function checkStellarCreated(created: LayerswapCreated, c: { dst: Arrival; units: bigint; from: string; minReceiveUnits: bigint }): StellarDepositCall {
+  const refuse = (why: string) => new UserError(`Layerswap's answer failed Bitdrum's check (${why}). Nothing was sent.`);
+  const s = created.swap;
+  if (s.status !== "user_transfer_pending") throw refuse("it isn't waiting for the deposit");
+  if (s.sourceNetwork !== STELLAR_NETWORK || s.destinationNetwork !== c.dst.network) throw refuse("it's for other networks");
+  if (s.sourceToken.contract !== USDC_ISSUER || !same(s.destinationToken.contract, c.dst.usdt)) throw refuse("it's for another token");
+  if (s.requestedMicro !== toMicro(c.units, STELLAR_DECIMALS)) throw refuse("it's for a different amount");
+  if (!same(s.destinationAddress, c.dst.address)) throw refuse("it pays a different address");
+  if (s.sourceAddress !== null && s.sourceAddress !== c.from) throw refuse("it expects the deposit from a different address");
+  const { receiveUnits } = checkStellarQuote(created.quote, c.dst, c.units);
+  if (receiveUnits < c.minReceiveUnits) throw refuse("it delivers less than you approved");
+
+  const due = created.deposits.filter((d) => d.status === "action_required");
+  if (due.length !== 1) throw refuse("its deposit steps aren't a single transfer");
+  const d = due[0]!;
+  if (d.step !== "deposit" || d.type !== "transfer") throw refuse("its deposit isn't a plain transfer");
+  if (d.chainId !== STELLAR_PASSPHRASE) throw refuse("its deposit is on another network");
+  if (d.to !== LAYERSWAP_STELLAR_DEPOSITORY) throw refuse("its deposit contract isn't the one Bitdrum knows for Layerswap");
+  if (d.tokenContract !== USDC_ISSUER) throw refuse("its deposit isn't in this USDC");
+  if (d.amountInBaseUnits !== c.units.toString()) throw refuse("its deposit is for a different amount");
+  const args = d.encodedArgs;
+  if (!args || args.length !== 4) throw refuse("its deposit isn't the call Bitdrum knows");
+  const [idHex, token, receiver, amount] = args as [string, string, string, string];
+  if (s.sequenceNumber === null || !/^[0-9a-f]{64}$/.test(idHex) || BigInt(`0x${idHex}`) !== s.sequenceNumber) throw refuse("its deposit isn't tagged for this move");
+  if (token !== USDC_CONTRACT) throw refuse("its deposit isn't in this USDC");
+  if (receiver !== LAYERSWAP_STELLAR_RECEIVER) throw refuse("its deposit account isn't the one Bitdrum knows for Layerswap");
+  if (amount !== c.units.toString()) throw refuse("its deposit is for a different amount");
+  return { depository: LAYERSWAP_STELLAR_DEPOSITORY, id: Uint8Array.from(Buffer.from(idHex, "hex")), token: USDC_CONTRACT, receiver: LAYERSWAP_STELLAR_RECEIVER, amount: c.units };
+}
+
 export class LayerswapBridge implements BridgeApi {
   private readonly pollMs: number;
   private readonly depositWaitMs: number;
   private readonly log?: (msg: string) => void;
   private readonly wallets: "all" | readonly string[];
   private readonly solana?: SolanaArrival;
+  private readonly stellar?: StellarSource;
 
   constructor(
     private readonly evm: EvmUsdt,
     private readonly client: LayerswapClient,
-    opts: { wallets: "all" | readonly string[]; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; solana?: SolanaArrival },
+    opts: { wallets: "all" | readonly string[]; pollMs?: number; depositWaitMs?: number; log?: (msg: string) => void; solana?: SolanaArrival; stellar?: StellarSource },
   ) {
     this.wallets = opts.wallets;
     this.pollMs = opts.pollMs ?? 1_500;
     this.depositWaitMs = opts.depositWaitMs ?? DEPOSIT_WAIT_MS;
     this.log = opts.log;
     this.solana = opts.solana;
+    this.stellar = opts.stellar;
+  }
+
+  private with(more: { solana?: SolanaArrival; stellar?: StellarSource }): LayerswapBridge {
+    return new LayerswapBridge(this.evm, this.client, {
+      wallets: this.wallets,
+      pollMs: this.pollMs,
+      depositWaitMs: this.depositWaitMs,
+      ...(this.log ? { log: this.log } : {}),
+      ...(this.solana ? { solana: this.solana } : {}),
+      ...(this.stellar ? { stellar: this.stellar } : {}),
+      ...more,
+    });
   }
 
   /** The same moves, plus moves to this wallet's own Solana address. */
   toSolana(arrival: SolanaArrival): LayerswapBridge {
-    return new LayerswapBridge(this.evm, this.client, { wallets: this.wallets, pollMs: this.pollMs, depositWaitMs: this.depositWaitMs, ...(this.log ? { log: this.log } : {}), solana: arrival });
+    return this.with({ solana: arrival });
+  }
+
+  /** The same moves, plus moves from this wallet's own Stellar address to Celo. */
+  fromStellar(source: StellarSource): LayerswapBridge {
+    return this.with({ stellar: source });
+  }
+
+  /** A move from Stellar arrives at this same wallet's address on Celo, where Naira payouts start. */
+  private stellarRoute(to: string): Arrival {
+    if (!this.stellar) throw new UserError("Moving USDC from Stellar isn't available on this wallet.");
+    if (to.trim().toLowerCase() !== "celo") throw new UserError("Moves from Stellar go to Celo (celo), where Naira payouts start.");
+    const celo = this.evm.chains.find((c) => c.id === "celo");
+    if (!celo) throw new UserError("Moving USDC from Stellar needs Celo, and this server doesn't have it on.");
+    return evmArrival(celo, this.evm.address);
+  }
+
+  private async stellarPriced(input: BridgeQuoteInput) {
+    this.allowed();
+    const dst = this.stellarRoute(input.to);
+    const units = moveUnits(input.amount, STELLAR_DECIMALS);
+    const checked = checkStellarQuote(await this.client.quoteStellar(dst, units), dst, units);
+    return { dst, units, ...checked };
+  }
+
+  private async stellarHeld(): Promise<bigint> {
+    const held = await this.stellar!.usdc();
+    if (held === null) throw new UserError("This wallet's Stellar address isn't open yet. Call fund_wallet with method stellar to open it, then send USDC there. Nothing was sent.");
+    return held;
+  }
+
+  private async quoteStellar(input: BridgeQuoteInput): Promise<BridgeQuoteResult> {
+    const p = await this.stellarPriced(input);
+    const held = await this.stellarHeld();
+    if (held < p.units) {
+      throw new UserError(`Not enough USDC on Stellar: this wallet holds ${decimalText(floorMicro(held, STELLAR_DECIMALS), STELLAR_DECIMALS)} USDC there. Nothing was sent.`);
+    }
+    return {
+      from: "stellar",
+      to: p.dst.id,
+      sendUnits: p.units,
+      receiveUnits: p.receiveUnits,
+      minReceiveUnits: floorMicro((p.receiveUnits * MIN_RECEIVE_BPS) / 10_000n, p.dst.decimals),
+      refuel: false,
+      layerswapFeeUnits: p.costUnits,
+      // Bitdrum's sponsor account pays Stellar's fee: nothing comes out of the wallet for it.
+      maxFee: 0n,
+      feeIn: "native",
+      feeAsset: "XLM",
+    };
+  }
+
+  private async executeStellar(id: string, plan: BridgePlan, note: (p: BridgeProgress) => void): Promise<BridgeProgress> {
+    this.allowed();
+    const dst = this.stellarRoute(plan.to);
+    const from = this.stellar!.address;
+    if ((await this.stellarHeld()) < plan.sendUnits) throw new UserError("This wallet's Stellar address no longer holds enough USDC for this move. Nothing was sent. Quote again.");
+    const created = await this.client.createSwap({
+      source_network: STELLAR_NETWORK,
+      source_token: "USDC",
+      destination_network: dst.network,
+      destination_token: dst.usdt,
+      amount: Number(decimalText(plan.sendUnits, STELLAR_DECIMALS)),
+      source_address: from,
+      destination_address: dst.address,
+      refund_address: from,
+      reference_id: id,
+      refuel: false,
+      use_deposit_address: false,
+      // Stellar deposits go through Layerswap's contract, which tags them with the swap's id.
+      use_depository: true,
+    });
+    note({ layerswap_id: created.swap.id });
+    let call: StellarDepositCall;
+    try {
+      call = checkStellarCreated(created, { dst, units: plan.sendUnits, from, minReceiveUnits: plan.minReceiveUnits });
+    } catch (err) {
+      if (err instanceof UserError) this.log?.(`refused Layerswap swap ${created.swap.id}: ${err.message}`);
+      throw err;
+    }
+    note({ status: "sending" });
+    const r = await this.stellar!.deposit(call, (hash) => note({ deposit_tx: hash }));
+    if (r.status === "failed") {
+      this.log?.(`move ${id}: Stellar refused the deposit: ${r.error ?? "no reason"}`);
+      return { status: "failed", deposit_tx: r.hash, error: "Stellar refused the USDC deposit, so your USDC didn't move." };
+    }
+    return (await this.settle(id, plan, created.swap.id, r.hash, this.depositWaitMs)) ?? { status: "sending", deposit_tx: r.hash };
+  }
+
+  private async settleStellar(plan: BridgePlan, layerswapId: string | null, depositTx: string | null | undefined, waitMs: number): Promise<BridgeProgress | undefined> {
+    if (!depositTx || !STELLAR_HASH.test(depositTx)) return undefined;
+    const until = Date.now() + waitMs;
+    let state = await this.stellar!.outcome(depositTx).catch(() => undefined);
+    while (state === undefined && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, this.pollMs));
+      state = await this.stellar!.outcome(depositTx).catch(() => undefined);
+    }
+    // Not on the ledger: it's still on its way, or it expired two minutes after it was signed and never will be.
+    if (state === undefined) return undefined;
+    const tx = { deposit_tx: depositTx };
+    if (state === "failed") return { status: "failed", ...tx, error: "The USDC deposit on Stellar didn't go through, so your USDC didn't move." };
+    const ls = layerswapId ? await this.client.swap(layerswapId).catch(() => undefined) : undefined;
+    if (!ls) return { status: "bridging", ...tx };
+    return { ...(await this.progress(ls, plan)), ...tx };
   }
 
   private allowed(): void {
@@ -546,6 +747,10 @@ export class LayerswapBridge implements BridgeApi {
   }
 
   async preview(input: BridgeQuoteInput): Promise<BridgePreview> {
+    if (input.from.trim().toLowerCase() === "stellar") {
+      const s = await this.stellarPriced(input);
+      return { receiveUnits: s.receiveUnits, decimals: s.dst.decimals, refuel: false, layerswapFeeUnits: s.costUnits };
+    }
     const p = await this.priced(input);
     return { receiveUnits: p.receiveUnits, decimals: p.dst.decimals, refuel: p.refuel, layerswapFeeUnits: p.costUnits, ...(p.refuelCostUnits ? { refuelCostUnits: p.refuelCostUnits } : {}) };
   }
@@ -587,6 +792,7 @@ export class LayerswapBridge implements BridgeApi {
   }
 
   async quote(input: BridgeQuoteInput): Promise<BridgeQuoteResult> {
+    if (input.from.trim().toLowerCase() === "stellar") return this.quoteStellar(input);
     const p = await this.priced(input);
     const fee = await this.feePlan(p.src, p.units);
     return {
@@ -612,6 +818,7 @@ export class LayerswapBridge implements BridgeApi {
    * each step as it happens.
    */
   async execute(id: string, plan: BridgePlan, note: (p: BridgeProgress) => void): Promise<BridgeProgress> {
+    if (plan.from === "stellar") return this.executeStellar(id, plan, note);
     this.allowed();
     const { src, dst } = this.route(plan.from, plan.to);
     // A move to Solana runs only to the address the human saw.
@@ -650,7 +857,7 @@ export class LayerswapBridge implements BridgeApi {
       note({ deposit_tx: sent.txHash });
       void this.client.speedUp(created.swap.id, sent.txHash).catch(() => {});
     }
-    return (await this.settle(id, plan, created.swap.id, this.depositWaitMs)) ?? { status: "sending" };
+    return (await this.settle(id, plan, created.swap.id, null, this.depositWaitMs)) ?? { status: "sending" };
   }
 
   async gasOn(chain: string): Promise<bigint> {
@@ -678,7 +885,8 @@ export class LayerswapBridge implements BridgeApi {
   }
 
   /** Where a move stands. Undefined: its deposit never had a transaction, so no USDT left. */
-  async settle(id: string, plan: BridgePlan, layerswapId: string | null, waitMs = 0): Promise<BridgeProgress | undefined> {
+  async settle(id: string, plan: BridgePlan, layerswapId: string | null, depositTx?: string | null, waitMs = 0): Promise<BridgeProgress | undefined> {
+    if (plan.from === "stellar") return this.stellar ? this.settleStellar(plan, layerswapId, depositTx, waitMs) : undefined;
     const key = `${id}-deposit`;
     if (!this.evm.has(key)) return undefined;
     const s = await this.evm.settled(key, waitMs, this.pollMs);
@@ -700,7 +908,11 @@ export class LayerswapBridge implements BridgeApi {
   }
 
   private async progress(ls: LayerswapSwap, plan: BridgePlan): Promise<BridgeProgress> {
-    const { src, dst } = this.route(plan.from, plan.to);
+    const fromStellar = plan.from === "stellar";
+    const routed = fromStellar ? undefined : this.route(plan.from, plan.to);
+    const dst = routed ? routed.dst : this.stellarRoute(plan.to);
+    const src = { name: fromStellar ? "Stellar" : routed!.src.name };
+    const coin = fromStellar ? "USDC" : "USDT";
     const hashOf = (type: string) => ls.transactions.find((t) => t.type === type && t.hash)?.hash ?? undefined;
     if (ls.status === "completed") {
       const out = hashOf("output");
@@ -721,13 +933,21 @@ export class LayerswapBridge implements BridgeApi {
     }
     if (ls.status === "refunded") {
       const back = hashOf("refund");
-      const got = back && TX_HASH.test(back) ? await this.paidHere(src, back) : undefined;
-      if (!back || got === undefined) return { status: "refund_pending", ...(back ? { refund_tx: back } : {}), error: `Layerswap couldn't deliver this and is returning the USDT to this wallet on ${src.name}.` };
-      return { status: "refunded", refund_tx: back, refunded_units: got.toString(), error: `Layerswap couldn't deliver this and returned the USDT to this wallet on ${src.name}, minus its network fee.` };
+      const got = !back
+        ? undefined
+        : fromStellar
+          ? STELLAR_HASH.test(back)
+            ? await this.stellar!.received(back).catch(() => undefined)
+            : undefined
+          : TX_HASH.test(back)
+            ? await this.paidHere(routed!.src, back)
+            : undefined;
+      if (!back || got === undefined) return { status: "refund_pending", ...(back ? { refund_tx: back } : {}), error: `Layerswap couldn't deliver this and is returning the ${coin} to this wallet on ${src.name}.` };
+      return { status: "refunded", refund_tx: back, refunded_units: got.toString(), error: `Layerswap couldn't deliver this and returned the ${coin} to this wallet on ${src.name}, minus its network fee.` };
     }
-    if (ls.status === "pending_refund") return { status: "refund_pending", error: `Layerswap couldn't deliver this and is returning the USDT to this wallet on ${src.name}.` };
+    if (ls.status === "pending_refund") return { status: "refund_pending", error: `Layerswap couldn't deliver this and is returning the ${coin} to this wallet on ${src.name}.` };
     if (ls.status === "failed" || ls.status === "expired") {
-      return { status: "stuck", error: "Layerswap has the USDT but reports this move as failed. Ask Layerswap's support to return it, with the Layerswap id and the deposit transaction." };
+      return { status: "stuck", error: `Layerswap has the ${coin} but reports this move as failed. Ask Layerswap's support to return it, with the Layerswap id and the deposit transaction.` };
     }
     return { status: "bridging" };
   }

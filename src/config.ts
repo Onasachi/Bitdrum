@@ -69,6 +69,15 @@ export interface AppConfig {
    * one); JUPITER_API_KEY uses Jupiter's keyed host.
    */
   solana?: { wallets: "all" | string[]; rpc?: string; coingeckoKey?: string; jupiterKey?: string };
+  /**
+   * The wallet's own Stellar address, for USDC on Stellar, moved to Celo
+   * through Layerswap (BITDRUM_STELLAR: on, or a comma list of EVM addresses).
+   * Mainnet, with moves on. Cracked Studios' sponsor account
+   * (STELLAR_SPONSOR_SECRET) opens each address and its USDC trustline and
+   * pays its network fees, so the wallet needs no XLM. At most
+   * STELLAR_DAILY_OPENS addresses are opened a day (default 100).
+   */
+  stellar?: { wallets: "all" | string[]; sponsorSecret: string; horizon?: string; rpc?: string; dailyOpens: number };
   /** Hosted mode: whose wallet this runtime is, so a provider's event can find their records. */
   hostedUser?: string;
   /** Cashback on deposits, paid in USDT on Celo from Bitdrum's own cashback wallet. Hosted mode only: set from `cashbackSetting`. */
@@ -141,7 +150,7 @@ const KNOWN_SETTINGS = [
   "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
   "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "BRIDGE", "SELF_CUSTODY",
-  "SOLANA", "ADMIN_KEY",
+  "SOLANA", "STELLAR", "ADMIN_KEY",
   "CASHBACK_KEY", "CASHBACK_SEED", "CASHBACK_ADDRESS", "CASHBACK_USD", "CASHBACK_MIN_DEPOSIT_USD", "CASHBACK_DAILY_USD", "CASHBACK_EVERY_HOURS",
   "BILLS", "BILLS_KEY",
   // Their names while only airtime was sold.
@@ -192,6 +201,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const paycrest = network === "mainnet" ? paycrestConfig(env, nairaOn, evmUsdt?.chains ?? []) : undefined;
   const bridge = network === "mainnet" ? bridgeConfig(env, evmUsdt?.chains ?? []) : undefined;
   const solana = network === "mainnet" ? solanaConfig(env) : undefined;
+  const stellar = network === "mainnet" && bridge ? stellarConfig(env) : undefined;
   const selfCustody = selfCustodyConfig(env);
   return {
     network,
@@ -214,7 +224,44 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ...(bridge ? { bridge } : {}),
     ...(selfCustody ? { selfCustody } : {}),
     ...(solana ? { solana } : {}),
+    ...(stellar ? { stellar } : {}),
   };
+}
+
+/** `BITDRUM_STELLAR` is `on` for every wallet, or a comma list of the EVM addresses of the wallets that get a Stellar address. */
+function stellarConfig(env: NodeJS.ProcessEnv): AppConfig["stellar"] {
+  const raw = env.BITDRUM_STELLAR?.trim();
+  if (!raw || raw.toLowerCase() === "off") return undefined;
+  let wallets: "all" | string[] = "all";
+  if (raw.toLowerCase() !== "on") {
+    try {
+      wallets = [...new Set(raw.split(",").map((a) => getAddress(a.trim())))];
+    } catch {
+      throw new Error('BITDRUM_STELLAR must be "on" or a comma list of wallet addresses.');
+    }
+  }
+  const sponsorSecret = env.STELLAR_SPONSOR_SECRET?.trim() ?? "";
+  if (!/^S[A-Z2-7]{55}$/.test(sponsorSecret)) throw new Error("BITDRUM_STELLAR needs STELLAR_SPONSOR_SECRET: the secret key (S…) of the account that opens Stellar addresses and pays their fees.");
+  const horizon = env.STELLAR_HORIZON_URL?.trim();
+  const rpc = env.STELLAR_RPC_URL?.trim();
+  for (const [name, url] of [["STELLAR_HORIZON_URL", horizon], ["STELLAR_RPC_URL", rpc]] as const) {
+    if (url && !/^https:\/\//.test(url)) throw new Error(`${name} must be an https:// address.`);
+  }
+  return {
+    wallets,
+    sponsorSecret,
+    ...(horizon ? { horizon } : {}),
+    ...(rpc ? { rpc } : {}),
+    dailyOpens: positiveInt("STELLAR_DAILY_OPENS", env.STELLAR_DAILY_OPENS, 100),
+  };
+}
+
+/** Whether the wallet with this EVM address gets a Stellar address. */
+export function stellarFor(config: Pick<AppConfig, "stellar">, evmAddress: string | undefined): boolean {
+  const s = config.stellar;
+  if (!s) return false;
+  if (s.wallets === "all") return true;
+  return evmAddress !== undefined && s.wallets.includes(getAddress(evmAddress));
 }
 
 /** `BITDRUM_SOLANA` is `on` for every wallet, or a comma list of the EVM addresses of the wallets that get Solana. */

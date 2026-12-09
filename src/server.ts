@@ -57,6 +57,7 @@ export function createServer(rt: Runtime): McpServer {
   // Bills are named only where this server pays them, so an agent never offers what it can't do.
   const bills = rt.service.hasBills();
   const solana = Boolean(rt.config.solana);
+  const stellar = Boolean(rt.config.stellar && rt.config.bridge);
   const server = new McpServer(
     { name: "bitdrum", version: "0.1.0" },
     {
@@ -69,6 +70,9 @@ export function createServer(rt: Runtime): McpServer {
         (bills ? "To pay a Nigerian bill (airtime, data, TV, electricity), use bill_options, quote_bill and pay_bill: they're paid from the wallet's USDT on Celo or BNB Smart Chain, not from sats. " : "") +
         (solana
           ? "On Solana, the wallet has its own address (fund_wallet method solana): check_solana_token checks any Solana token with CoinGecko's data before buying it, and quote_solana_swap then solana_swap swap through Jupiter, held to CoinGecko's market price. Show the human the token check, especially its warnings. "
+          : "") +
+        (stellar
+          ? "For Stellar USDC, the wallet has its own Stellar address (fund_wallet method stellar), which takes USDC from any Stellar wallet or exchange with no memo; quote_bridge from stellar to celo moves it to Celo as USDT for a Naira payout. "
           : "") +
         "get_receipt gives any finished transaction's receipt again. " +
         "If the user is new, asks for help, a menu, a tutorial, or what Bitdrum can do, call get_started and present its menu. " +
@@ -220,9 +224,12 @@ export function createServer(rt: Runtime): McpServer {
     "Get a Lightning invoice, Bitcoin address or Spark address the human can pay to top up the wallet. Lightning is mainnet only.",
     {
       method: z
-        .enum(["lightning", "onchain", "spark", "tron_usdt", "evm_usdt", "solana"])
+        .enum(["lightning", "onchain", "spark", "tron_usdt", "evm_usdt", "solana", "stellar"])
         .default("lightning")
-        .describe("tron_usdt: a Tron address for USDT (TRC-20). evm_usdt: one 0x address for USDT on the enabled EVM chains. solana: the wallet's Solana address, for SOL and any Solana token. Each when enabled"),
+        .describe(
+          "tron_usdt: a Tron address for USDT (TRC-20). evm_usdt: one 0x address for USDT on the enabled EVM chains. solana: the wallet's Solana address, for SOL and any Solana token. " +
+            "stellar: the wallet's own Stellar address for USDC, opened on first use at no cost to the human. Each when enabled",
+        ),
       amount_sats: z.number().int().positive().optional().describe("Invoice amount in sats (Lightning only)"),
       amount_usd: z.number().positive().optional().describe("Invoice amount in USD, converted at the live rate (Lightning only)"),
     },
@@ -347,11 +354,14 @@ export function createServer(rt: Runtime): McpServer {
         (solana
           ? "It also moves USDT from either network to this wallet's own Solana address (to: solana), as Solana USDT. When the wallet holds less than 0.005 SOL, about 0.50 USDT of the amount arrives as SOL for Solana's fees, valued at CoinGecko's price. Layerswap's fee to Solana is about 0.18 USDT plus 0.2% from Celo. "
           : "") +
+        (stellar
+          ? "It also moves USDC from this wallet's own Stellar address to Celo (from: stellar, to: celo), arriving as USDT; amount is then in USDC. Layerswap's fee from Stellar is about 0.06 USDC plus 0.07%, and Bitdrum pays Stellar's network fee. Then quote a Naira payout from Celo. "
+          : "") +
         "Returns a bridge_id to start with `bridge`.",
       {
-        from: z.enum(["celo", "bsc"]).describe("The network holding the USDT now"),
+        from: (stellar ? z.enum(["celo", "bsc", "stellar"]) : z.enum(["celo", "bsc"])).describe(stellar ? "The network holding the USDT now, or stellar for this wallet's Stellar USDC" : "The network holding the USDT now"),
         to: (solana ? z.enum(["celo", "bsc", "solana"]) : z.enum(["celo", "bsc"])).describe(solana ? "The network to move it to: celo, bsc, or solana (this wallet's own Solana address)" : "The network to move it to"),
-        amount: z.number().positive().describe("USDT to move, up to six decimals. Layerswap's fee comes out of this"),
+        amount: z.number().positive().describe("USDT to move (USDC from Stellar), up to six decimals. Layerswap's fee comes out of this"),
       },
       (a) => s.quoteBridge(a),
       { readOnlyHint: true },

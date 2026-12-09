@@ -100,6 +100,8 @@ export interface Balance {
   evmUsdt?: { address: string; chains: EvmUsdtChainBalance[] } | null;
   /** SOL and tokens on Solana, at the wallet's Solana address, when that layer is on. Null: Solana didn't answer. */
   solana?: SolanaBalance | null;
+  /** USDC at the wallet's Stellar address, when that layer is on. Null: Stellar didn't answer. */
+  stellar?: { address: string; open: boolean; usdc: number } | null;
   /** Opened on empty storage and hasn't finished its first sync: these amounts may be too low. */
   syncing?: boolean;
 }
@@ -216,7 +218,7 @@ export interface SwapApi {
 }
 
 export interface BridgeQuoteInput {
-  /** Bitdrum chain ids: celo or bsc. `to` may also be solana, this wallet's own Solana address, when it has one. */
+  /** Bitdrum chain ids: celo or bsc. `to` may also be solana, this wallet's own Solana address, when it has one; `from` may be stellar, this wallet's own Stellar address (USDC), to celo. */
   from: string;
   to: string;
   /** USDT leaving `from`. */
@@ -287,11 +289,13 @@ export interface BridgeApi {
   preview(input: BridgeQuoteInput): Promise<BridgePreview>;
   execute(id: string, plan: BridgePlan, note: (p: BridgeProgress) => void): Promise<BridgeProgress>;
   /** Where a move stands. Undefined: its deposit never had a transaction, so no USDT left. */
-  settle(id: string, plan: BridgePlan, layerswapId: string | null): Promise<BridgeProgress | undefined>;
+  settle(id: string, plan: BridgePlan, layerswapId: string | null, depositTx?: string | null): Promise<BridgeProgress | undefined>;
   /** This wallet's gas coin on a network moves reach, in 18-decimal units: the gas a move buys can land after its USDT. */
   gasOn(chain: string): Promise<bigint>;
   /** The same moves, plus moves to this wallet's own Solana address. */
   toSolana?(arrival: SolanaArrival): BridgeApi;
+  /** The same moves, plus moves from this wallet's own Stellar address to Celo. */
+  fromStellar?(source: StellarSource): BridgeApi;
 }
 
 /**
@@ -308,6 +312,46 @@ export interface SolanaArrival {
   received(signature: string): Promise<{ usdt: bigint; lamports: bigint } | undefined>;
   /** SOL's price in dollars at CoinGecko. Undefined when it can't be had. */
   solPrice(): Promise<number | undefined>;
+}
+
+/**
+ * This wallet's own Stellar address, as the start of a move to Celo: it holds
+ * USDC, and pays Layerswap with one contract call whose network fee Bitdrum's
+ * sponsor account pays.
+ */
+export interface StellarSource {
+  readonly address: string;
+  /** USDC held, in 7-decimal units. Null: the address isn't open yet, or has no USDC trustline. */
+  usdc(): Promise<bigint | null>;
+  /**
+   * Signs Layerswap's deposit with exactly these values, after checking on the
+   * network that it moves only `amount` USDC to `receiver`. `signed` gets its
+   * hash before it's sent, so the record knows it even if the server stops.
+   */
+  deposit(call: StellarDepositCall, signed: (hash: string) => void): Promise<{ status: "success" | "failed" | "pending"; hash: string; error?: string }>;
+  /** Whether a transaction landed, and whether it succeeded. Undefined: no record of it. */
+  outcome(hash: string): Promise<"success" | "failed" | undefined>;
+  /** USDC a transaction paid this address, in 7-decimal units. Undefined: not in a ledger yet. */
+  received(hash: string): Promise<bigint | undefined>;
+}
+
+/** The wallet's own Stellar address, which Bitdrum's sponsor opens on request. */
+export interface StellarWallet extends StellarSource {
+  /** Opens the address with a USDC trustline when it isn't yet. */
+  open(): Promise<"opened" | "already_open">;
+  state(): Promise<{ open: boolean; usdc: bigint }>;
+}
+
+/** Layerswap's Stellar deposit: its contract's `deposit(from, id, token, receiver, amount)`. */
+export interface StellarDepositCall {
+  depository: string;
+  /** Layerswap's 32-byte id for the swap: its sequence number, big-endian. */
+  id: Uint8Array;
+  /** The token's contract: USDC's Stellar Asset Contract. */
+  token: string;
+  receiver: string;
+  /** 7-decimal units. */
+  amount: bigint;
 }
 
 /** A Nigerian bank Busha can pay out to. */
@@ -530,7 +574,7 @@ export interface WalletPaymentUpdate {
   payout?: PayoutUpdate;
 }
 
-export type FundingMethod = "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt" | "solana";
+export type FundingMethod = "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt" | "solana" | "stellar";
 
 /** Money that came into the wallet from outside: a deposit, never a conversion between its own balances. */
 export interface IncomingPayment {
@@ -596,6 +640,8 @@ export interface WalletProvider {
   readonly evm?: EvmUsdt;
   /** Swaps on Solana through Jupiter, checked against CoinGecko, when enabled. */
   readonly solana?: SolanaSwaps;
+  /** The wallet's own Stellar address, when that layer is on. */
+  readonly stellar?: StellarWallet;
   /** `ownBalances: false` skips the separate USDT balances (Tron, EVM chains), which each take network calls. */
   getBalance(opts?: { ownBalances?: boolean }): Promise<Balance>;
   /** USD per BTC. */
@@ -619,6 +665,6 @@ export interface WalletProvider {
   /** Lightning, Spark and on-chain Bitcoin deposits since `since` (unix seconds), oldest first. Conversions to and from Bitcoin USD aren't deposits. */
   receivedSince?(since: number): Promise<IncomingPayment[]>;
   /** Public addresses this wallet's keys control, for its profile. Never a key. */
-  publicAddresses?(): Promise<{ evm?: string; tron?: string; solana?: string }>;
+  publicAddresses?(): Promise<{ evm?: string; tron?: string; solana?: string; stellar?: string }>;
   close(): Promise<void>;
 }

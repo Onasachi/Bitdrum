@@ -16,7 +16,45 @@ export async function createWallet(config: AppConfig, seed: WalletSeed | undefin
   if (config.tronUsdt) wallet = await withTronUsdt(wallet, config, seed, log);
   if (config.evmUsdt) wallet = await withEvmUsdt(wallet, config, { seed }, log);
   if (config.solana) wallet = await withSolana(wallet, config, seed, log);
+  if (config.stellar) wallet = await withStellar(wallet, config, seed, log);
   return wallet;
+}
+
+let sponsor: { secret: string; value: import("../stellar/account.js").StellarSponsor } | undefined;
+
+/**
+ * The wallet's Stellar address, from the same recovery phrase at SEP-0005's
+ * path, for USDC moved to Celo through Layerswap. Cracked Studios' sponsor
+ * account opens it and pays its fees; its key never signs for the wallet.
+ */
+async function withStellar(base: WalletProvider, config: AppConfig, seed: WalletSeed, log?: (msg: string) => void): Promise<WalletProvider> {
+  const s = config.stellar;
+  if (!s) return base;
+  if (seed.type !== "mnemonic" || seed.passphrase) {
+    log?.("Stellar isn't available for this wallet: it needs a plain BIP39 mnemonic seed.");
+    return base;
+  }
+  try {
+    const { stellarFor } = await import("../config.js");
+    if (s.wallets !== "all" && !stellarFor(config, (await base.publicAddresses?.())?.evm)) return base;
+    const [{ deriveStellarKey, wipeStellarKey }, { StellarAccount, StellarSponsor }, { StellarNet }, { WithStellar }] = await Promise.all([
+      import("../stellar/keys.js"),
+      import("../stellar/account.js"),
+      import("../stellar/network.js"),
+      import("../stellar/with-stellar.js"),
+    ]);
+    // One sponsor per process: its transactions take turns for its sequence number, whichever wallet asks.
+    if (sponsor?.secret !== s.sponsorSecret) {
+      const net = new StellarNet({ ...(s.horizon ? { horizon: s.horizon } : {}), ...(s.rpc ? { rpc: s.rpc } : {}) });
+      sponsor = { secret: s.sponsorSecret, value: new StellarSponsor(s.sponsorSecret, net, s.dailyOpens, log) };
+    }
+    const key = deriveStellarKey(seed.mnemonic);
+    return new WithStellar(base, new StellarAccount(key, sponsor.value), () => wipeStellarKey(key));
+  } catch (err) {
+    // The rest of the wallet must still open without it.
+    log?.(`Stellar unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    return base;
+  }
 }
 
 /**

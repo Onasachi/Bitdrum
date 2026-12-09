@@ -13,6 +13,16 @@ import { getAddress } from "ethers";
 export const LAYERSWAP_DEPOSIT_ADDRESSES: ReadonlySet<string> = new Set([getAddress("0x2fc617e933a52713247ce25730f6695920b3befe")]);
 
 /**
+ * Layerswap on Stellar: deposits are a call to its contract's
+ * `deposit(from, id, token, receiver, amount)`, which transfers the USDC
+ * straight to its receiving account. Both seen on every swap Layerswap created
+ * from Stellar, and the call simulated on mainnet, on 2026-12-09. A swap that
+ * names another contract or account is refused until it's checked here.
+ */
+export const LAYERSWAP_STELLAR_DEPOSITORY = "CBWY75BGXII7KOCWWRHKCJ5LXOZZGKIBS6SVYJODYOIMWQ5WPRFR3GGV";
+export const LAYERSWAP_STELLAR_RECEIVER = "GA6SALXTD6P26OK2IO6WRH4TKKBIXVMK4XM6BDT274EF4E7W5VIL27GG";
+
+/**
  * GasFree's controller for Tron USDT payments, from GasFree's and WDK's docs:
  * what a Tron permit's domain must name. Regtest maps to Tron's Nile testnet,
  * whose USDT GasFree lists at runtime.

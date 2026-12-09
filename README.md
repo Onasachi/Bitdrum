@@ -84,6 +84,14 @@ Solana's network fees are paid in SOL, so a wallet needs a little SOL first, eve
 
 With moves between networks on (`BITDRUM_BRIDGE`), `quote_bridge` with `to: solana` funds the Solana address from USDT on Celo or BNB Smart Chain, through [Layerswap](https://layerswap.io). The USDT arrives there as Solana USDT. When the wallet holds less than 0.005 SOL, about 0.50 USDT of the amount arrives as SOL for fees, and Bitdrum refuses that SOL if CoinGecko's price values it at under 90% of what it costs. You approve the amount, the least that arrives, the SOL and your Solana address with Face ID. Bitdrum checks the swap Layerswap creates and its deposit before sending any USDT, and reads what arrived from Solana itself. Layerswap's fee to Solana was about 0.18 USDT plus 0.2% from Celo in December 2026, and 0.11 USDT more with SOL for fees. Bitdrum doesn't move USDT away from Solana.
 
+### Stellar: USDC from any Stellar wallet or exchange, to Naira
+
+With `BITDRUM_STELLAR` on, every wallet also has its own Stellar address, from the same recovery phrase at Stellar's standard path (SEP-0005, `m/44'/148'/0'`), so the same 12 words open it in LOBSTR, Freighter or xBull. It's a plain Stellar account (G…), so people can pay USDC into it from any phone wallet or exchange app, with no memo.
+
+`fund_wallet` with method `stellar` opens the address on first use. Cracked Studios' sponsor account (`STELLAR_SPONSOR_SECRET`) creates it with a USDC trustline and holds its XLM reserve (1.5 XLM), and pays its network fees later, so the wallet needs no XLM. The sponsor never signs for the address: it only pays. `get_balance` shows its USDC.
+
+`quote_bridge` with `from: stellar, to: celo` moves that USDC to the wallet's own address on Celo as USDT, through [Layerswap](https://layerswap.io), ready for a Naira payout. On Stellar, Layerswap's deposit is one call to its contract. Bitdrum checks the swap Layerswap creates (its contract, receiving account, tag, token and amount, each pinned or matched to the approval), then simulates the call on Stellar and signs it only if it authorizes exactly one USDC transfer of the approved amount to Layerswap's receiving account. It reads the USDT that arrives from Celo itself, and a refund from Stellar. Layerswap's fee was about 0.06 USDC plus 0.07% in December 2026 (10 USDC gave 9.93 USDT). Wallets that sign only in your browser (`BITDRUM_SELF_CUSTODY`) don't get Stellar yet.
+
 With `COINGECKO_API_KEY`, Bitdrum uses CoinGecko's paid API. Without one, or once the key stops working, it uses GeckoTerminal's free API, which serves the same on-chain data. Solana is off until you set `BITDRUM_SOLANA`. Wallets that sign only in your browser (`BITDRUM_SELF_CUSTODY`) don't get Solana yet.
 
 ### Naira payouts, through Textile and Busha
@@ -223,6 +231,7 @@ On the Breez backend this uses Breez's passkey login, which needs two ceremonies
 - **USD₮ from your Tron balance** (`pay_from: "tron_usdt"`): the GasFree fee, in USD₮. No Bitdrum fee. The first payment from a new GasFree address also pays a one-time activation fee.
 - **USD₮ from your EVM balance** (`pay_from: "evm_usdt"`): the chain's gas. No Bitdrum fee. On Celo, `pay_fee_in` chooses whether gas comes out of USD₮ (CIP-64) or CELO.
 - **Swaps:** Textile's fee (0.02% on BNB Smart Chain and Celo), or Uniswap's pool fees on a Uniswap swap, already inside the quoted price, plus the chain's gas. No Bitdrum fee.
+- **Moves from Stellar:** Layerswap's fee, inside what arrives (about 0.06 USDC plus 0.07%). Bitdrum's sponsor pays Stellar's network fee (about 0.0014 XLM). No Bitdrum fee.
 - **Solana swaps:** the pools' fees, already inside Jupiter's price, plus Solana's network fee in SOL (at most 0.000105 SOL), and the rent to open your account for a token you've never held (about 0.0015 SOL, once). No Bitdrum fee.
 - **Naira payouts:** Busha's fee, already inside what the bank receives, plus BNB gas. No Textile fee. If the operator sets `BITDRUM_NAIRA_FEE_ADDRESS`, a Bitdrum fee of 0.25% of the payout, at least ₦10 and at most ₦500, is added on top in cNGN. You see it before you approve, and it's sent in its own transaction only after the bank has been paid.
 - **Naira payouts from USDT, through Paycrest:** Paycrest's fee per order (0.02 USDT on Celo and 0.04 on BNB Smart Chain in November 2026), plus gas. The same Bitdrum fee applies if the operator sets one: its USDT value at the quoted rate is inside the one deposit and comes back if the payout fails.
@@ -315,6 +324,10 @@ The cashback is paid from a wallet the server spends from without asking anyone,
 | `COINGECKO_API_KEY` | — | CoinGecko's paid API for Solana prices and token data. Without it, GeckoTerminal's free API |
 | `SOLANA_RPC_URL` | Solana's public RPC | Your own Solana RPC URL. The public one limits requests |
 | `JUPITER_API_KEY` | — | Jupiter's keyed API, with higher limits. Without it, Jupiter's free API |
+| `BITDRUM_STELLAR` | off | `on`, or a comma list of wallet addresses (EVM), gives each wallet its own Stellar address for USDC, moved to Celo through Layerswap. Mainnet, with `BITDRUM_BRIDGE` on |
+| `STELLAR_SPONSOR_SECRET` | — | Needed with `BITDRUM_STELLAR`: the secret key (S…) of the account that opens each Stellar address, holds its 1.5 XLM reserve and pays its fees. It opens none when it holds under 5 XLM |
+| `STELLAR_DAILY_OPENS` | 100 | The most Stellar addresses the sponsor opens a day |
+| `STELLAR_HORIZON_URL` / `STELLAR_RPC_URL` | Stellar's public ones | Your own Horizon and Soroban RPC URLs |
 | `BITDRUM_CASHBACK_KEY` | off | Hosted mode: the cashback wallet's private key, which turns on cashback on deposits. Needs mainnet and `celo` in `BITDRUM_EVM_CHAINS` |
 | `BITDRUM_CASHBACK_SEED` | off | Instead of the key: the cashback wallet's recovery phrase (its first account) |
 | `BITDRUM_CASHBACK_ADDRESS` | — | The address the cashback key must open. If it opens another, cashback stays off |

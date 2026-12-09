@@ -20,7 +20,7 @@ import { FakeWallet } from "../src/wallet/fake.js";
 import { createWallet } from "../src/wallet/index.js";
 import { LayerswapBridge, LayerswapClient, evmArrival } from "../src/wallet/layerswap.js";
 import { SwapNotReady } from "../src/wallet/swap.js";
-import type { NairaPayoutPlan, NairaPayoutProgress, NairaRecipient, NairaRouteInput, SolanaArrival, SwapPlan, SwapProgress } from "../src/wallet/types.js";
+import type { NairaPayoutPlan, NairaPayoutProgress, NairaRecipient, NairaRouteInput, SolanaArrival, StellarDepositCall, StellarSource, SwapPlan, SwapProgress } from "../src/wallet/types.js";
 import { WithSolana } from "../src/solana/with-solana.js";
 import type { SolanaSwaps } from "../src/solana/swap.js";
 import { bushaBankKobo } from "../src/wallet/ramp.js";
@@ -51,6 +51,34 @@ const SOL_ME = "uN9YB3KaZD1DBCe3mX6UhbdAqdtBioMn3N43fh72reJ";
 const SOL_OTHER = "7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV";
 const SOL_OUT = "4".repeat(87);
 const SOL_REFUEL = "5".repeat(87);
+/** Stellar: Circle's USDC issuer and contract, Layerswap's depository and receiver (live, 2026-12-09), and a throwaway address standing for the wallet's. */
+const XLM_USDC_ISSUER = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+const XLM_USDC_SAC = "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75";
+const LS_DEPOSITORY = "CBWY75BGXII7KOCWWRHKCJ5LXOZZGKIBS6SVYJODYOIMWQ5WPRFR3GGV";
+const LS_RECEIVER = "GA6SALXTD6P26OK2IO6WRH4TKKBIXVMK4XM6BDT274EF4E7W5VIL27GG";
+const XLM_ME = "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6";
+const XLM_DEPOSIT = "1a".repeat(32);
+const XLM_REFUND = "2b".repeat(32);
+
+/** The wallet's Stellar side: its USDC, the deposit it signs, and what the network says of each transaction. */
+class FakeStellar implements StellarSource {
+  readonly address = XLM_ME;
+  usdcHeld: bigint | null = 500_000_000n;
+  calls: StellarDepositCall[] = [];
+  result: "success" | "failed" | "pending" = "success";
+  outcomes = new Map<string, "success" | "failed">();
+  payments = new Map<string, bigint>();
+  async usdc() { return this.usdcHeld; }
+  async deposit(call: StellarDepositCall, signed: (hash: string) => void) {
+    this.calls.push(call);
+    signed(XLM_DEPOSIT);
+    if (this.result !== "pending") this.outcomes.set(XLM_DEPOSIT, this.result);
+    if (this.result === "success" && this.usdcHeld !== null) this.usdcHeld -= call.amount;
+    return this.result === "failed" ? { status: "failed" as const, hash: XLM_DEPOSIT, error: "tx_failed" } : { status: this.result, hash: XLM_DEPOSIT };
+  }
+  async outcome(hash: string) { return this.outcomes.get(hash); }
+  async received(hash: string) { return this.payments.get(hash); }
+}
 
 /** The wallet's Solana side: its SOL, what Solana shows each delivery paid it, and CoinGecko's SOL price. */
 class FakeSolana implements SolanaArrival {
@@ -126,11 +154,14 @@ function fakeLayerswap(o: LsOptions = {}) {
       ? { name: "CELO_MAINNET", display_name: "Celo", chain_id: "42220", type: "evm", token: { symbol: "CELO", contract: "0x471ece3750da237f93b8e339c536989b8978a438", decimals: 18 } }
       : id === "solana"
         ? { name: "SOLANA_MAINNET", display_name: "Solana", chain_id: null, type: "solana", token: { symbol: "SOL", contract: null, decimals: 9 } }
-        : { name: "BSC_MAINNET", display_name: "BSC", chain_id: "56", type: "evm", token: { symbol: "BNB", contract: null, decimals: 18 } };
+        : id === "stellar"
+          ? { name: "STELLAR_MAINNET", display_name: "Stellar", chain_id: "Public Global Stellar Network ; September 2015", type: "stellar", token: { symbol: "XLM", contract: null, decimals: 7 } }
+          : { name: "BSC_MAINNET", display_name: "BSC", chain_id: "56", type: "evm", token: { symbol: "BNB", contract: null, decimals: 18 } };
   // Layerswap wrote BNB Smart Chain's USDT in lowercase, and Solana's as its mint (live, 2026-12-06).
   const usdt = (id: string) =>
+    id === "stellar" ? { symbol: "USDC", contract: XLM_USDC_ISSUER, decimals: 7, precision: 6 } :
     id === "solana" ? { symbol: "USDT", contract: SOL_USDT, decimals: 6, precision: 6 } : { symbol: "USDT", contract: id === "bsc" ? BSC.usdt.toLowerCase() : CELO.usdt, decimals: EVM_CHAINS[id]!.decimals, precision: 6 };
-  const idOf = (name: unknown) => (name === "CELO_MAINNET" ? "celo" : name === "BSC_MAINNET" ? "bsc" : name === "SOLANA_MAINNET" ? "solana" : "");
+  const idOf = (name: unknown) => (name === "CELO_MAINNET" ? "celo" : name === "BSC_MAINNET" ? "bsc" : name === "SOLANA_MAINNET" ? "solana" : name === "STELLAR_MAINNET" ? "stellar" : "");
   const priced = (amount: number, refuel: boolean, src: string, dst: string) => {
     const fee = Math.round(((amount * (o.feeBps ?? 20)) / 10_000 + (o.flat ?? 0.03)) * 1e6) / 1e6;
     const refuelIn = refuel ? (o.refuelCost ?? 0.500469) : 0;
@@ -161,8 +192,8 @@ function fakeLayerswap(o: LsOptions = {}) {
     if (p === "/swaps" && init.method === "POST") {
       const src = idOf(body!.source_network);
       const dst = idOf(body!.destination_network);
-      const units = parseUnits(String(body!.amount), EVM_CHAINS[src]!.decimals);
-      const callData = ERC20.encodeFunctionData("transfer", [LS_DEPOSIT, units]) + TAG_HEAD + SEQ.toString(16).padStart(16, "0");
+      const units = parseUnits(String(body!.amount), src === "stellar" ? 7 : EVM_CHAINS[src]!.decimals);
+      const callData = src === "stellar" ? "" : ERC20.encodeFunctionData("transfer", [LS_DEPOSIT, units]) + TAG_HEAD + SEQ.toString(16).padStart(16, "0");
       const d: Data = {
         ...priced(body!.amount, body!.refuel, src, dst),
         swap: {
@@ -170,10 +201,16 @@ function fakeLayerswap(o: LsOptions = {}) {
           requested_amount: body!.amount, destination_address: dst === "solana" ? String(body!.destination_address) : String(body!.destination_address).toLowerCase(), status: "user_transfer_pending", fail_reason: hostile,
           use_deposit_address: false, metadata: { sequence_number: SEQ, reference_id: body!.reference_id }, transactions: [],
         },
-        deposit_actions: [{
-          step: "deposit", status: "action_required", type: "transfer", to_address: EVM_CHAINS[src]!.usdt, amount: 0, order: 0, amount_in_base_units: "0",
-          network: net(src), token: usdt(src), fee_token: net(src).token, call_data: callData, encoded_args: [],
-        }],
+        deposit_actions: [src === "stellar"
+          ? {
+              step: "deposit", status: "action_required", type: "transfer", to_address: LS_DEPOSITORY, amount: body!.amount, order: 0, amount_in_base_units: units.toString(),
+              network: net(src), token: usdt(src), fee_token: net(src).token, call_data: null,
+              encoded_args: [SEQ.toString(16).padStart(64, "0"), XLM_USDC_SAC, LS_RECEIVER, units.toString()],
+            }
+          : {
+              step: "deposit", status: "action_required", type: "transfer", to_address: EVM_CHAINS[src]!.usdt, amount: 0, order: 0, amount_in_base_units: "0",
+              network: net(src), token: usdt(src), fee_token: net(src).token, call_data: callData, encoded_args: [],
+            }],
       };
       o.tamper?.(d);
       swap = d.swap;
@@ -220,6 +257,8 @@ interface SetupOptions extends LsOptions {
   passkey?: ConstructorParameters<typeof PaymentService>[0]["passkey"];
   /** The wallet's Solana side, so moves can arrive there. */
   solana?: SolanaArrival;
+  /** The wallet's Stellar side, so moves can start there. */
+  stellar?: StellarSource;
 }
 
 async function setup(o: SetupOptions = {}) {
@@ -234,7 +273,8 @@ async function setup(o: SetupOptions = {}) {
   const evm = new EvmUsdt({ signer: o.signer ?? signer, chains: [BSC, CELO], rpc: (c) => (c.id === "celo" ? celo : bsc), dataDir: dir });
   const api = fakeLayerswap(o);
   const moves = new LayerswapBridge(evm, new LayerswapClient(API_KEY, api.fetchImpl), { wallets: o.wallets ?? "all", pollMs: 1, depositWaitMs: 5 });
-  const bridge = o.solana ? moves.toSolana(o.solana) : moves;
+  const withSol = o.solana ? moves.toSolana(o.solana) : moves;
+  const bridge = o.stellar ? withSol.fromStellar(o.stellar) : withSol;
   const wallet = new WithEvmUsdt(new FakeWallet({ balanceSats: 0, btcUsdRate: 100_000 }), evm, async () => ({}), o.swaps as never, o.busha as never, undefined, bridge);
   const store = new Store(path.join(dir, "bridge.db"));
   const prompts: Prompt[] = [];
@@ -1396,5 +1436,154 @@ describe("moving USDT to this wallet's Solana address", () => {
     s.api.set({ status: "refunded", transactions: [{ type: "refund", status: "completed", transaction_hash: REFUND_HASH }] });
     s.celo.paid(REFUND_HASH, CELO.usdt, ME, 4_900_000n);
     expect(await status(s, q.bridge_id)).toMatchObject({ status: "refunded", refunded: "4.9 USDT" });
+  });
+});
+
+describe("moving USDC from this wallet's Stellar address to Celo", () => {
+  /** Layerswap's fee from Stellar to Celo on 2026-12-09: about 0.07% plus 0.06 USDC. */
+  const XLM_FEES = { feeBps: 7, flat: 0.06 };
+  const stellarSetup = async (o: SetupOptions & { usdc?: bigint | null } = {}) => {
+    const xlm = new FakeStellar();
+    if (o.usdc !== undefined) xlm.usdcHeld = o.usdc;
+    return { ...(await setup({ ...XLM_FEES, ...o, stellar: xlm })), xlm };
+  };
+  type XS = Awaited<ReturnType<typeof stellarSetup>>;
+  const fromStellar = async (s: S, amount = 10) => (await s.svc.quoteBridge({ from: "stellar", to: "celo", amount })) as View;
+  const deliver = (s: XS, units: bigint) => {
+    s.celo.paid(OUT_HASH, CELO.usdt, ME, units);
+    s.api.set({ status: "completed", transactions: [{ type: "input", status: "completed", transaction_hash: XLM_DEPOSIT }, { type: "output", status: "completed", transaction_hash: OUT_HASH }] });
+  };
+
+  it("quotes USDC on Stellar to USDT at this same wallet on Celo, with no network fee for the human", async () => {
+    const s = await stellarSetup();
+    const q = await fromStellar(s);
+    expect(q).toMatchObject({
+      status: "quoted",
+      you_send: "10 USDC on Stellar",
+      you_get_about: "9.933 USDT on Celo",
+      you_get_at_least: "9.883335 USDT",
+      layerswap_fee_included: "0.067 USDC",
+      network_fee_at_most: "none for you: Bitdrum pays Stellar's network fee",
+      arrives_at: "this same wallet's address on Celo",
+    });
+    const asked = s.api.quotes()[0]!.query;
+    expect([asked.get("source_network"), asked.get("source_token"), asked.get("destination_network"), asked.get("destination_token"), asked.get("amount")]).toEqual(["STELLAR_MAINNET", "USDC", "CELO_MAINNET", CELO.usdt, "10"]);
+    expect(s.api.created()).toHaveLength(0);
+    expect(s.xlm.calls).toHaveLength(0);
+  });
+
+  it("asks for the address to be opened first, and for enough USDC", async () => {
+    await expect(fromStellar(await stellarSetup({ usdc: null }))).rejects.toThrow("This wallet's Stellar address isn't open yet. Call fund_wallet with method stellar to open it, then send USDC there. Nothing was sent.");
+    await expect(fromStellar(await stellarSetup({ usdc: 50_000_000n }))).rejects.toThrow("Not enough USDC on Stellar: this wallet holds 5 USDC there. Nothing was sent.");
+  });
+
+  it("goes only to Celo, and only for wallets with a Stellar address", async () => {
+    const s = await stellarSetup();
+    await expect(s.svc.quoteBridge({ from: "stellar", to: "bsc", amount: 10 })).rejects.toThrow("Moves from Stellar go to Celo (celo), where Naira payouts start.");
+    await expect(quote(await setup(), 10, "stellar", "celo")).rejects.toThrow("Moving USDC from Stellar isn't available on this wallet.");
+  });
+
+  it("refuses a quote for another token, or one that costs too much", async () => {
+    await expect(fromStellar(await stellarSetup({ quoteTamper: (d) => (d.quote.source_token.contract = "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6") }))).rejects.toThrow(/it's for another token/);
+    await expect(fromStellar(await stellarSetup({ flat: 0.5 }))).rejects.toThrow(/it costs more than Bitdrum allows/);
+  });
+
+  it("shows the human USDC on Stellar, then signs exactly Layerswap's tagged deposit, and checks the USDT that arrives on Celo", async () => {
+    const s = await stellarSetup();
+    const q = await fromStellar(s);
+    const pending = (await s.svc.bridge(q.bridge_id)) as unknown as View;
+    expect(pending.status).toBe("bridging");
+    expect(s.prompts[0]!.title).toBe("Move USDC from Stellar to Celo?");
+    expect(rows(s.prompts[0]!)).toMatchObject({ "You send": "10 USDC on Stellar", "You get": "at least 9.883335 USDT on Celo", "Network fee": "None for you: Bitdrum pays Stellar's network fee" });
+    const body = s.api.created()[0]!.body!;
+    expect(body).toMatchObject({ source_network: "STELLAR_MAINNET", source_token: "USDC", destination_token: CELO.usdt, amount: 10, source_address: XLM_ME, refund_address: XLM_ME, destination_address: ME, use_depository: true, use_deposit_address: false, refuel: false });
+    expect(s.xlm.calls).toHaveLength(1);
+    const call = s.xlm.calls[0]!;
+    expect(call).toMatchObject({ depository: LS_DEPOSITORY, token: XLM_USDC_SAC, receiver: LS_RECEIVER, amount: 100_000_000n });
+    expect(BigInt(`0x${Buffer.from(call.id).toString("hex")}`)).toBe(BigInt(SEQ));
+    expect(s.store.getBridge(q.bridge_id)!.deposit_tx).toBe(XLM_DEPOSIT);
+
+    deliver(s, 9_933_000n);
+    const done = await status(s, q.bridge_id);
+    expect(done).toMatchObject({ status: "completed", received: "9.933 USDT", delivery_tx: OUT_HASH, deposit_tx: XLM_DEPOSIT });
+    expect(done.receipt).toContain("You sent   : 10 USDC on Stellar\n");
+    expect(done.receipt).toContain("Move fee   : 0.067 USDC to Layerswap, included\n");
+    expect(done.receipt).toContain("Network fee: none for you: Bitdrum pays Stellar's network fee\n");
+    expect(done.receipt).toContain(`Deposit tx : ${XLM_DEPOSIT} on Stellar\n`);
+  });
+
+  it.each([
+    ["Layerswap's depository", (d: Data) => (d.deposit_actions[0].to_address = "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"), /its deposit contract isn't the one Bitdrum knows/],
+    ["the receiving account", (d: Data) => (d.deposit_actions[0].encoded_args[2] = XLM_ME), /its deposit account isn't the one Bitdrum knows/],
+    ["the swap's tag", (d: Data) => (d.deposit_actions[0].encoded_args[0] = (SEQ + 1).toString(16).padStart(64, "0")), /isn't tagged for this move/],
+    ["the amount", (d: Data) => (d.deposit_actions[0].encoded_args[3] = "1000000000"), /a different amount/],
+    ["the token", (d: Data) => (d.deposit_actions[0].encoded_args[1] = LS_DEPOSITORY), /isn't in this USDC/],
+    ["the Celo address", (d: Data) => (d.swap.destination_address = OTHER.toLowerCase()), /pays a different address/],
+    ["the source address", (d: Data) => (d.swap.source_address = LS_RECEIVER), /expects the deposit from a different address/],
+  ])("signs nothing when Layerswap changes %s", async (_what, tamper, why) => {
+    const s = await stellarSetup({ tamper });
+    const q = await fromStellar(s);
+    const out = (await s.svc.bridge(q.bridge_id)) as unknown as View;
+    expect(out.status).toBe("failed");
+    expect(out.error).toMatch(why);
+    expect(s.xlm.calls).toHaveLength(0);
+  });
+
+  it("records a deposit Stellar refused as failed, with nothing moved", async () => {
+    const s = await stellarSetup();
+    s.xlm.result = "failed";
+    const out = (await s.svc.bridge((await fromStellar(s)).bridge_id)) as unknown as View;
+    expect(out).toMatchObject({ status: "failed", error: "Stellar refused the USDC deposit, so your USDC didn't move.", deposit_tx: XLM_DEPOSIT });
+  });
+
+  it("keeps following a deposit the network hasn't shown yet, then picks it up", async () => {
+    const s = await stellarSetup();
+    s.xlm.result = "pending";
+    const q = await fromStellar(s);
+    expect(((await s.svc.bridge(q.bridge_id)) as unknown as View).status).toBe("sending");
+    expect((await status(s, q.bridge_id)).status).toBe("sending");
+    s.xlm.outcomes.set(XLM_DEPOSIT, "success");
+    expect((await status(s, q.bridge_id)).status).toBe("bridging");
+    deliver(s, 9_933_000n);
+    expect((await status(s, q.bridge_id)).status).toBe("completed");
+  });
+
+  it("checks a refund on Stellar before calling it refunded", async () => {
+    const s = await stellarSetup();
+    const q = await fromStellar(s);
+    await s.svc.bridge(q.bridge_id);
+    s.api.set({ status: "refunded", transactions: [{ type: "refund", status: "completed", transaction_hash: XLM_REFUND }] });
+    expect(await status(s, q.bridge_id)).toMatchObject({ status: "refund_pending", error: "Layerswap couldn't deliver this and is returning the USDC to this wallet on Stellar." });
+    s.xlm.payments.set(XLM_REFUND, 99_000_000n);
+    expect(await status(s, q.bridge_id)).toMatchObject({ status: "refunded", refunded: "9.9 USDC", refund_tx: XLM_REFUND });
+  });
+});
+
+describe("the Stellar setting", () => {
+  const SPONSOR_KEY = "SBGWSG6BTNCKCOB3DIFBGCVMUPQFYPA2G4O34RMTB343OYPXU5DJDVMN";
+  const on = { BITDRUM_NETWORK: "mainnet", BITDRUM_WALLET: "fake", BITDRUM_EVM_CHAINS: "bsc,celo", BITDRUM_HOME: os.tmpdir(), BITDRUM_DESKTOP_NOTIFY: "0", BITDRUM_BRIDGE: "on", LAYERSWAP_API_KEY: API_KEY, BITDRUM_STELLAR: "on", STELLAR_SPONSOR_SECRET: SPONSOR_KEY };
+
+  it("needs moves on, mainnet and the sponsor's key", () => {
+    expect(() => checkEnvNames(on)).not.toThrow();
+    expect(loadConfig(on).stellar).toEqual({ wallets: "all", sponsorSecret: SPONSOR_KEY, dailyOpens: 100 });
+    expect(loadConfig({ ...on, BITDRUM_BRIDGE: "" }).stellar).toBeUndefined();
+    expect(loadConfig({ ...on, BITDRUM_NETWORK: "regtest" }).stellar).toBeUndefined();
+    expect(() => loadConfig({ ...on, STELLAR_SPONSOR_SECRET: "" })).toThrow(/STELLAR_SPONSOR_SECRET/);
+    expect(() => loadConfig({ ...on, BITDRUM_STELLAR: "yes" })).toThrow(/comma list/);
+    expect(() => loadConfig({ ...on, STELLAR_RPC_URL: "http://rpc.example" })).toThrow(/https/);
+    expect(loadConfig({ ...on, BITDRUM_STELLAR: ME.toLowerCase(), STELLAR_DAILY_OPENS: "5" }).stellar).toMatchObject({ wallets: [ME], dailyOpens: 5 });
+  });
+
+  it("gives the wallet its SEP-0005 Stellar address and moves from it, and only to listed wallets", async () => {
+    const home = tempDir();
+    const wallet = await createWallet(loadConfig({ ...on, BITDRUM_HOME: home }), { type: "mnemonic", mnemonic: MNEMONIC });
+    expect(wallet.stellar?.address).toMatch(/^G[A-Z2-7]{55}$/);
+    expect((await wallet.publicAddresses!()).stellar).toBe(wallet.stellar!.address);
+    expect((await wallet.receive("stellar")).paymentRequest).toBe(wallet.stellar!.address);
+    expect(wallet.bridges).toBeDefined();
+    await wallet.close();
+    const other = await createWallet(loadConfig({ ...on, BITDRUM_HOME: home, BITDRUM_STELLAR: OTHER }), { type: "mnemonic", mnemonic: MNEMONIC });
+    expect(other.stellar).toBeUndefined();
+    await other.close();
   });
 });

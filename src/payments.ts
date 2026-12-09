@@ -543,6 +543,16 @@ export class PaymentService {
         ...(bal.tronUsdt !== undefined ? { tron_usdt: bal.tronUsdt } : {}),
         ...(bal.evmUsdt !== undefined ? { evm_usdt: evmBalanceView(bal.evmUsdt) } : {}),
         ...(bal.solana !== undefined ? { solana: bal.solana === null ? null : solanaBalanceView(bal.solana) } : {}),
+        ...(bal.stellar !== undefined
+          ? {
+              stellar:
+                bal.stellar === null
+                  ? null
+                  : bal.stellar.open
+                    ? { address: bal.stellar.address, usdc: bal.stellar.usdc }
+                    : { address: bal.stellar.address, usdc: 0, note: "Not opened yet: fund_wallet with method stellar opens it." },
+            }
+          : {}),
         ...(this.cashbackView(wallet)),
       };
     });
@@ -555,9 +565,28 @@ export class PaymentService {
     return { cashback: this.deps.cashback.view() };
   }
 
-  async fund(method: "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt" | "solana", amountSats?: number, amountUsd?: number) {
+  async fund(method: "lightning" | "onchain" | "spark" | "tron_usdt" | "evm_usdt" | "solana" | "stellar", amountSats?: number, amountUsd?: number) {
     return this.operation(async () => {
       const wallet = await this.deps.wallet();
+      if (method === "stellar") {
+        if (amountSats !== undefined || amountUsd !== undefined) throw new UserError("A Stellar address takes no amount.");
+        if (!wallet.stellar) throw new UserError("Stellar isn't available on this wallet.");
+        // Opening it is free for the human: Bitdrum's sponsor account holds its XLM reserve.
+        const opened = await wallet.stellar.open();
+        return {
+          method,
+          payment_request: wallet.stellar.address,
+          ...(opened === "opened" ? { just_opened: true } : {}),
+          instructions:
+            "Send USDC on Stellar to this address, from any Stellar wallet or exchange app. No memo is needed: it's this wallet's own address. " +
+            "Only send USDC (Circle's, the usual one) on the Stellar network: other assets aren't shown in Bitdrum. " +
+            "No XLM is needed either: Bitdrum opened the address and pays its network fees. " +
+            (wallet.bridges
+              ? "Once it arrives (get_balance shows it under stellar), move it to Celo with quote_bridge (from: stellar, to: celo): it arrives as USDT, usually within a minute, ready for a Naira payout (quote_naira_payout or quote_usdt_naira_payout on Celo). "
+              : "") +
+            "The address comes from the same recovery phrase, so the human can also open it in LOBSTR, Freighter or xBull by restoring that phrase.",
+        };
+      }
       if (method === "solana") {
         if (amountSats !== undefined || amountUsd !== undefined) throw new UserError("A Solana address takes no amount.");
         const solana = this.solanaOf(wallet);
@@ -1117,7 +1146,8 @@ export class PaymentService {
       store.updateBridge(row.id, await bridges.execute(row.id, plan, (p) => store.updateBridge(row.id, p)));
     } catch (err) {
       // If the deposit exists its outcome is on-chain, whatever went wrong around it.
-      const onChain = await bridges.settle(row.id, plan, store.getBridge(row.id)?.layerswap_id ?? null).catch(() => undefined);
+      const now_ = store.getBridge(row.id);
+      const onChain = await bridges.settle(row.id, plan, now_?.layerswap_id ?? null, now_?.deposit_tx ?? null).catch(() => undefined);
       if (!(err instanceof UserError)) this.deps.log?.(`move ${row.id}: ${errorMessage(err)}`);
       store.updateBridge(row.id, onChain ?? { status: "failed", error: err instanceof UserError ? err.message : "The move stopped before any USDT went out, so it didn't move." });
     } finally {
@@ -1146,15 +1176,15 @@ export class PaymentService {
       if (row.expires_at + APPROVAL_WINDOW_SECS < now()) store.transitionBridge(row.id, "awaiting_approval", "expired");
       return;
     }
-    const onChain = await bridges.settle(row.id, bridgePlan(row), row.layerswap_id);
+    const onChain = await bridges.settle(row.id, bridgePlan(row), row.layerswap_id, row.deposit_tx);
     if (onChain) store.updateBridge(row.id, onChain);
     else if (row.updated_at < now() - BRIDGE_STALE_SECS) store.updateBridge(row.id, { status: "failed", error: "It was interrupted before any USDT went out, so it didn't move." });
   }
 
   private bridgeView(r: BridgeRow) {
-    const from = EVM_CHAINS[r.from_chain];
+    const from = bridgeStart(r.from_chain);
     const to = bridgeEnd(r.to_chain);
-    const sent = (units: string) => `${fmtToken(BigInt(units), from?.decimals ?? 6)} USDT`;
+    const sent = (units: string) => `${fmtToken(BigInt(units), from.decimals)} ${from.coin}`;
     const got = (units: string) => `${fmtToken(BigInt(units), to?.decimals ?? 6)} USDT`;
     return {
       bridge_id: r.id,
@@ -1165,12 +1195,12 @@ export class PaymentService {
       you_get_at_least: got(r.min_receive_units),
       layerswap_fee_included: sent(r.layerswap_fee_units),
       ...(r.refuel ? { gas_for_fees_there: bridgeRefuelText(r) } : {}),
-      network_fee_at_most: `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}`,
+      network_fee_at_most: r.from_chain === "stellar" ? bridgeFeeText(r) : `${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}`,
       arrives_at: r.to_address ? `this wallet's own ${chainName(r.to_chain)} address, ${r.to_address}` : `this same wallet's address on ${chainName(r.to_chain)}`,
       ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
       ...(r.received_units !== null ? { received: got(r.received_units) } : {}),
       ...(r.refunded_units !== null ? { refunded: sent(r.refunded_units) } : {}),
-      ...(r.fee_paid !== null ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${bridgeFeeAsset(r)}` } : {}),
+      ...(r.fee_paid !== null && r.from_chain !== "stellar" ? { network_fee_paid: `${fmtGas(Number(BigInt(r.fee_paid)) / 1e18)} ${bridgeFeeAsset(r)}` } : {}),
       ...(r.layerswap_id ? { layerswap_id: r.layerswap_id } : {}),
       ...(r.deposit_tx ? { deposit_tx: r.deposit_tx } : {}),
       ...(r.output_tx ? { delivery_tx: r.output_tx } : {}),
@@ -2872,17 +2902,18 @@ export class PaymentService {
 
   /** A completed move: what left one network, what arrived on the other, the fees and the transactions. */
   private bridgeReceipt(r: BridgeRow) {
-    const sentDecimals = EVM_CHAINS[r.from_chain]?.decimals ?? 6;
+    const start = bridgeStart(r.from_chain);
+    const sentDecimals = start.decimals;
     const gotDecimals = bridgeEnd(r.to_chain).decimals;
-    const sent = `${fmtToken(BigInt(r.send_units), sentDecimals)} USDT`;
+    const sent = `${fmtToken(BigInt(r.send_units), sentDecimals)} ${start.coin}`;
     const got = r.received_units !== null ? `${fmtToken(BigInt(r.received_units), gotDecimals)} USDT` : `about ${fmtToken(BigInt(r.quoted_receive_units), gotDecimals)} USDT`;
-    const fee = `${r.fee_paid !== null ? "" : "at most "}${fmtGas(Number(BigInt(r.fee_paid ?? r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}`;
+    const fee = bridgeFeeText(r);
     const text = receiptText("Bitdrum move receipt", [
       ["Move ID", r.id],
       ["Through", "Layerswap"],
       ["You sent", `${sent} on ${chainName(r.from_chain)}`],
       ["You got", `${got} on ${chainName(r.to_chain)}, at ${r.to_address ? `this wallet's own ${chainName(r.to_chain)} address, ${r.to_address}` : "this same wallet's address"}`],
-      ["Move fee", `${fmtToken(BigInt(r.layerswap_fee_units), sentDecimals)} USDT to Layerswap, included`],
+      ["Move fee", `${fmtToken(BigInt(r.layerswap_fee_units), sentDecimals)} ${start.coin} to Layerswap, included`],
       r.refuel === 1 && ["Gas bought", bridgeRefuelText(r)],
       ["Network fee", fee],
       r.layerswap_id && ["Reference", `Layerswap ${r.layerswap_id}`],
@@ -3792,6 +3823,16 @@ function bridgePlan(r: BridgeRow): BridgePlan {
   };
 }
 
+/** Where a move starts: an EVM chain's USDT, or the wallet's Stellar address, whose USDC has 7 decimals and whose fee Bitdrum's sponsor pays. */
+const bridgeStart = (id: string): { name: string; decimals: number; coin: string } =>
+  id === "stellar" ? { name: "Stellar", decimals: 7, coin: "USDC" } : { name: EVM_CHAINS[id]?.name ?? id, decimals: EVM_CHAINS[id]?.decimals ?? 6, coin: "USDT" };
+
+/** A move's network fee on its first network, paid or at most. From Stellar, Bitdrum pays it. */
+function bridgeFeeText(r: BridgeRow): string {
+  if (r.from_chain === "stellar") return "none for you: Bitdrum pays Stellar's network fee";
+  return `${r.fee_paid !== null ? "" : "at most "}${fmtGas(Number(BigInt(r.fee_paid ?? r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}`;
+}
+
 /** Where a move arrives: another EVM chain, or Solana, where USDT has 6 decimals and SOL pays the fees. */
 const bridgeEnd = (id: string): { name: string; decimals: number; gas: string } =>
   id === "solana" ? { name: "Solana", decimals: 6, gas: "SOL" } : (EVM_CHAINS[id] ?? { name: id, decimals: 6, gas: "gas coin" });
@@ -3810,22 +3851,25 @@ function bridgeRefuelText(r: BridgeRow): string {
 
 /** Every value here is computed by Bitdrum. */
 function bridgePrompt(r: BridgeRow): Prompt {
-  const from = EVM_CHAINS[r.from_chain]!;
+  const from = bridgeStart(r.from_chain);
   const to = bridgeEnd(r.to_chain);
+  const stellar = r.from_chain === "stellar";
   return {
-    title: `Move USDT to ${to.name}?`,
+    title: stellar ? `Move USDC from Stellar to ${to.name}?` : `Move USDT to ${to.name}?`,
     rows: [
-      { label: "You send", value: `${fmtToken(BigInt(r.send_units), from.decimals)} USDT on ${from.name}` },
+      { label: "You send", value: `${fmtToken(BigInt(r.send_units), from.decimals)} ${from.coin} on ${from.name}` },
       { label: "You get", value: `at least ${fmtToken(BigInt(r.min_receive_units), to.decimals)} USDT on ${to.name}` },
       { label: "Expected", value: `about ${fmtToken(BigInt(r.quoted_receive_units), to.decimals)} USDT` },
       ...(r.refuel ? [{ label: `${to.gas} for fees`, value: bridgeRefuelText(r) }] : []),
       ...(r.to_address ? [{ label: "Arrives at", value: r.to_address }] : []),
-      { label: "Layerswap fee", value: `${fmtToken(BigInt(r.layerswap_fee_units), from.decimals)} USDT, included` },
-      { label: "Network fee", value: `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}, paid from this wallet on ${from.name}` },
-      { label: "Through", value: "Layerswap, which holds the USDT for the seconds it takes to move" },
+      { label: "Layerswap fee", value: `${fmtToken(BigInt(r.layerswap_fee_units), from.decimals)} ${from.coin}, included` },
+      { label: "Network fee", value: stellar ? "None for you: Bitdrum pays Stellar's network fee" : `at most ${fmtGas(Number(BigInt(r.max_fee)) / 1e18)} ${bridgeFeeAsset(r)}, paid from this wallet on ${from.name}` },
+      { label: "Through", value: `Layerswap, which holds the ${from.coin} for the seconds it takes to move` },
     ],
     detail: [
-      r.to_address
+      stellar
+        ? `It arrives as USDT at this same wallet's address on ${to.name}, where Naira payouts start. If Layerswap can't deliver it, it returns the USDC to this wallet's Stellar address, minus a network fee.`
+        : r.to_address
         ? `It arrives at this wallet's own ${to.name} address, made from the same recovery phrase. If Layerswap can't deliver it, it returns the USDT to this wallet on ${from.name}, minus a network fee.`
         : `It arrives at this same wallet on ${to.name}. If Layerswap can't deliver it, it returns the USDT to this wallet on ${from.name}, minus a network fee.`,
     ],
@@ -4255,7 +4299,7 @@ function identityPrompt(method: "passkey" | "passphrase", state: NairaIdentitySt
   };
 }
 
-const chainName = (id: string | null) => (id ? (id === "solana" ? "Solana" : (EVM_CHAINS[id]?.name ?? id)) : "the chain");
+const chainName = (id: string | null) => (id ? (id === "solana" ? "Solana" : id === "stellar" ? "Stellar" : (EVM_CHAINS[id]?.name ?? id)) : "the chain");
 
 /** A gas-coin amount in plain decimals (no exponent), to 3 significant digits. */
 const fmtGas = (n: number | null) =>
