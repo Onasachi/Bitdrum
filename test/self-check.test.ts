@@ -126,14 +126,14 @@ describe("Self's ID check for the Paycrest route", () => {
     expect(s.self.created).toHaveLength(1);
   });
 
-  it("offers a new link once a check has sat unfinished at Self for 10 minutes, and still takes the old one's result", async () => {
+  it("offers a new link once a check has sat unfinished at Self for 3 minutes, and still takes the old one's result", async () => {
     let now = NOW;
     const s = setup({ now: () => now });
     const first = await opened(s, "u1");
-    now += 9 * 60_000;
+    now += 150_000;
     expect(await s.checks.state("u1")).toEqual({ state: "pending" });
     expect(await s.checks.link("u1")).toBe("https://verify.self.xyz/s/1");
-    now += 2 * 60_000;
+    now += 60_000;
     expect(await s.checks.state("u1")).toEqual({ state: "stalled" });
     expect(await s.checks.link("u1")).toBe("https://verify.self.xyz/s/2");
     expect(await s.checks.state("u1")).toEqual({ state: "pending" });

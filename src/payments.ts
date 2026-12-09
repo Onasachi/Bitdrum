@@ -1574,7 +1574,7 @@ export class PaymentService {
       const state = await self.state();
       if (state.state === "verified") return { verified: true, next: "The sender has passed Self's ID check. Call quote_usdt_naira_payout or compare_naira_routes." };
       if (state.state === "pending" && !this.selfPromptOpen) {
-        return { verified: false, status: "in_progress", message: "A Self check is open or finishing. If the human has scanned their document, wait a minute and call paycrest_verify_identity again. If it hasn't finished 10 minutes after the link was made, call it again: the human gets a new link." };
+        return { verified: false, status: "in_progress", message: "A Self check is open or finishing. If the human has scanned their document, wait a minute and call paycrest_verify_identity again. If it hasn't finished 3 minutes after the link was made, call it again: the human gets a new link." };
       }
       if (this.selfPromptOpen) return waiting;
       this.selfPromptOpen = true;

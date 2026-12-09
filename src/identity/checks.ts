@@ -25,10 +25,11 @@ const REUSE_MIN_LEFT_MS = 10 * 60_000;
  * A link older than this that Self still calls pending is given up on: a new
  * one is offered. On 2026-12-09 a sender's scan showed as approved in the Self
  * app, but Self's session stayed pending and its retries failed, so Bitdrum
- * said "in progress" for the link's whole hour. A late result for the old
- * session still counts.
+ * said "in progress" for the link's whole hour. A check that worked on
+ * 2026-12-08 took 90 seconds from link to result, scan included. A late
+ * result for the old session still counts.
  */
-const STALL_MS = 10 * 60_000;
+const STALL_MS = 3 * 60_000;
 const MAX_BODY = 256 * 1024;
 
 /**
@@ -99,7 +100,7 @@ export type SelfCheckState =
   | { state: "verified" }
   | { state: "expired" }
   | { state: "pending" }
-  /** The last link has sat unfinished at Self for over 10 minutes: offer a new one. */
+  /** The last link has sat unfinished at Self for over 3 minutes: offer a new one. */
   | { state: "stalled" }
   | { state: "refused"; reason: string }
   | { state: "none" };
