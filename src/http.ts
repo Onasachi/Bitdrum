@@ -215,7 +215,7 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
     : undefined;
 
   // Bitdrum's BNB account: checked once at start, so the log warns of a low balance before any move needs it.
-  const bnbGas = config.bridge ? await (await import("./wallet/index.js")).bnbGasSponsor(config, log) : undefined;
+  const bnbGas = await (await import("./wallet/index.js")).bnbGasSponsor(config, log);
   void bnbGas?.status().catch(() => {});
 
   const admin = opts.adminKey

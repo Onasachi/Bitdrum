@@ -85,14 +85,14 @@ export interface AppConfig {
     dailyOpens: number;
     /** Bitdrum's fee on each move from Stellar, collected by the sponsor account. */
     feePct: number;
-    /**
-     * Bitdrum's own BNB account (BSC_GAS_SPONSOR_KEY), which sends a wallet the
-     * BNB its Busha payout needs after a move from Stellar to BNB Smart Chain,
-     * at most BSC_GAS_DAILY_SENDS times a day (default 100). Without it, those
-     * moves run only for wallets that already hold enough BNB.
-     */
-    bscGas?: { privateKey: string; dailySends: number };
   };
+  /**
+   * Bitdrum's own BNB account (BSC_GAS_SPONSOR_KEY), which sends a wallet the
+   * BNB a transaction on BNB Smart Chain needs when it holds too little, paid
+   * back in USDT or USDC by the wallet, at most BSC_GAS_DAILY_SENDS times a day
+   * (default 100). Mainnet, with BNB Smart Chain in BITDRUM_EVM_CHAINS.
+   */
+  bscGas?: { privateKey: string; dailySends: number };
   /** Hosted mode: whose wallet this runtime is, so a provider's event can find their records. */
   hostedUser?: string;
   /** Cashback on deposits, paid in USDT on Celo from Bitdrum's own cashback wallet. Hosted mode only: set from `cashbackSetting`. */
@@ -218,6 +218,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const solana = network === "mainnet" ? solanaConfig(env) : undefined;
   const stellar = network === "mainnet" && bridge ? stellarConfig(env) : undefined;
   const selfCustody = selfCustodyConfig(env);
+  const bscGas = network === "mainnet" && evmUsdt?.chains.includes("bsc") ? bscGasConfig(env).bscGas : undefined;
   return {
     network,
     walletBackend,
@@ -240,6 +241,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ...(selfCustody ? { selfCustody } : {}),
     ...(solana ? { solana } : {}),
     ...(stellar ? { stellar } : {}),
+    ...(bscGas ? { bscGas } : {}),
   };
 }
 
@@ -269,12 +271,11 @@ function stellarConfig(env: NodeJS.ProcessEnv): AppConfig["stellar"] {
     ...(rpc ? { rpc } : {}),
     dailyOpens: positiveInt("STELLAR_DAILY_OPENS", env.STELLAR_DAILY_OPENS, 100),
     feePct: percent("STELLAR_FEE_PCT", env.STELLAR_FEE_PCT, 0.5),
-    ...bscGasConfig(env),
   };
 }
 
 /** BSC_GAS_SPONSOR_KEY: the private key of Bitdrum's BNB account. Never repeated in a message. */
-function bscGasConfig(env: NodeJS.ProcessEnv): { bscGas?: NonNullable<AppConfig["stellar"]>["bscGas"] } {
+function bscGasConfig(env: NodeJS.ProcessEnv): { bscGas?: AppConfig["bscGas"] } {
   const raw = env.BSC_GAS_SPONSOR_KEY?.trim();
   if (!raw) return {};
   const hex = raw.replace(/^0x/i, "");

@@ -98,12 +98,18 @@ class FakeGas implements GasSponsor {
   price: number | undefined = 900;
   result: "success" | "failed" = "success";
   sent: Array<{ to: string; wei: bigint }> = [];
+  /** Where its BNB lands, when a test follows it there. */
+  chain?: Chain;
   async usdPrice() { return this.price; }
   /** 21,000 gas at 1.1 gwei. */
   async sendCost() { return 23_100_000_000_000n; }
   async send(to: string, wei: bigint, signed: (hash: string) => void) {
     this.sent.push({ to, wei });
     signed(GAS_TX);
+    if (this.chain && this.result === "success") {
+      this.chain.coins.set(getAddress(to), (await this.chain.balance(to)) + wei);
+      this.chain.receipts.set(GAS_TX, { status: 1, gasUsed: 21_000n, effectiveGasPrice: GWEI, l1Fee: 0n, logs: [] });
+    }
     return this.result === "success" ? { status: "success" as const, hash: GAS_TX } : { status: "failed" as const, hash: GAS_TX, error: "too low" };
   }
 }
@@ -314,6 +320,7 @@ async function setup(o: SetupOptions = {}) {
     store, wallet: async () => wallet, approvalMode: "passkey", quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [], autoApprove: true,
     passkey: o.passkey ?? { approve: async (p: Prompt) => { prompts.push(p); await o.hold; if (o.decline) throw new UserError("The human declined."); } },
     routeTiming: { pollMs: 2, moveWaitMs: o.moveWaitMs ?? 5_000, swapWaitMs: o.swapWaitMs ?? 5_000, gasWaitMs: o.gasWaitMs ?? 5_000 },
+    ...(o.bscGas ? { bscGas: o.bscGas } : {}),
   });
   return { celo, bsc, evm, api, bridge, wallet, store, prompts, svc, dir };
 }
@@ -717,7 +724,7 @@ describe("a Naira payout from USDT, with one approval", () => {
   const FUNDED = { bscHeld: "20", bscCoin: 10n ** 16n };
 
   /** Textile's swaps on BNB Smart Chain as the payout uses them: a fixed price, and a swap that moves the balance. */
-  function fakeSwaps(o: { fail?: string; pays?: number; pending?: boolean } = {}) {
+  function fakeSwaps(o: { fail?: string; pays?: number; pending?: boolean; checksGas?: boolean } = {}) {
     let chain: Chain | undefined;
     const plans: SwapPlan[] = [];
     const priced: number[] = [];
@@ -731,7 +738,14 @@ describe("a Naira payout from USDT, with one approval", () => {
       quote: async ({ amount }: { amount: number }) => {
         const q = result(amount);
         const held = chain!.bal(ME);
-        if (held < q.sellUnits) throw new SwapNotReady({ chain: "bsc", chainName: "BNB Smart Chain", sell: "USDT", buy: "cNGN", sellUnits: q.sellUnits, sellDecimals: 18, buyUnits: q.buyUnits, buyDecimals: 6, venue: "textile", heldUnits: held, address: ME });
+        const coins = await chain!.balance(ME);
+        const noGas = o.checksGas && coins < q.maxFee;
+        if (held < q.sellUnits || noGas) {
+          throw new SwapNotReady({
+            chain: "bsc", chainName: "BNB Smart Chain", sell: "USDT", buy: "cNGN", sellUnits: q.sellUnits, sellDecimals: 18, buyUnits: q.buyUnits, buyDecimals: 6, venue: "textile", heldUnits: held, address: ME,
+            ...(noGas ? { fee: { gasCoin: "BNB", inGasCoin: q.maxFee } } : {}),
+          });
+        }
         return q;
       },
       plan: async ({ amount }: { amount: number }) => {
@@ -894,6 +908,86 @@ describe("a Naira payout from USDT, with one approval", () => {
     expect(r.sw.plans[0]!.sellUnits).toBe(parseUnits("10", 18));
     expect(r.bu.books[0]!.plan.sendUnits).toBe((buyFor(parseUnits("10", 18)) / 10_000n) * 10_000n);
     expect(r.prompts).toHaveLength(1);
+  });
+
+  describe("from BNB Smart Chain without BNB", () => {
+    const UNFUNDED = { bscHeld: "20", bscCoin: 0n };
+    const sponsored = async (o: SetupOptions = {}) => {
+      const gas = new FakeGas();
+      const r = await routeSetup({ ...UNFUNDED, bscGas: gas, ...o });
+      gas.chain = r.bsc;
+      return { ...r, gas };
+    };
+    /** At the fake chain's 2.1 gwei: the swap's 0.000072 BNB cap, 240,000 gas for the payout's transfers and 100,000 for the pay-back; at $900, sent for 21,000 gas at 1.1 gwei. */
+    const TOP_UP = 786_000_000_000_000n;
+    const COST = parseUnits("0.729", 18);
+
+    it("gets BNB from Bitdrum, pays for it in USDT first, then swaps and pays the bank", async () => {
+      const r = await sponsored();
+      const q = await quoteRoute(r, 10, "bsc");
+      expect(q).toMatchObject({ you_send: "10 USDT on BNB Smart Chain", bnb_for_fees: "0.000786 BNB from Bitdrum for the swap's and the payout's network fees, paid for first with 0.729 USDT of the amount" });
+      // The swap sells what's left after the pay-back; Busha counts the BNB on its way.
+      expect(r.sw.priced.at(-1)).toBe(9.271);
+      expect(r.bu.routes[0]!.gasArriving).toBe(TOP_UP);
+      expect(r.gas.sent).toHaveLength(0);
+
+      await r.svc.nairaPayout(q.payout_id);
+      expect(rows(r.prompts[0]!)["BNB for fees"]).toBe(q.bnb_for_fees);
+      const done = await reaches(r, q.payout_id, "processing", "failed");
+      expect(done).toMatchObject({ status: "processing", bnb_tx: GAS_TX, bnb_payback_tx: expect.stringMatching(/^0x/) });
+      expect(r.gas.sent).toEqual([{ to: getAddress(ME), wei: TOP_UP }]);
+      // First on BNB Smart Chain: the USDT to Bitdrum's BNB account, before the swap.
+      const payback = ERC20.decodeFunctionData("transfer", r.bsc.sent[0]!.data);
+      expect([getAddress(payback[0] as string), payback[1]]).toEqual([getAddress(r.gas.address), COST]);
+      expect(r.sw.plans[0]!.sellUnits).toBe(parseUnits("9.271", 18));
+      expect(r.bsc.bal(ME)).toBe(parseUnits("20", 18) - COST - parseUnits("9.271", 18));
+    });
+
+    it("stops before the swap, with the USDT in the wallet, when Bitdrum's BNB doesn't go out", async () => {
+      const r = await sponsored();
+      r.gas.result = "failed";
+      const q = await quoteRoute(r, 10, "bsc");
+      await r.svc.nairaPayout(q.payout_id);
+      const done = await reaches(r, q.payout_id, "failed");
+      expect(done.error).toBe("Bitdrum couldn't send the BNB for the network fees, so nothing else was sent. Your 10 USDT is in this wallet on BNB Smart Chain. The bank wasn't paid.");
+      expect(r.bsc.sent).toHaveLength(0);
+      expect(r.sw.plans).toHaveLength(0);
+    });
+
+    it("asks for nothing when the wallet already holds enough BNB, or Bitdrum can't send any", async () => {
+      const funded = await sponsored({ bscCoin: 10n ** 16n });
+      expect((await quoteRoute(funded, 10, "bsc")).bnb_for_fees).toBeUndefined();
+      const without = await routeSetup(UNFUNDED);
+      // The fakes here don't check BNB: the real swap and Busha quotes refuse without it, as before.
+      expect((await quoteRoute(without, 10, "bsc")).bnb_for_fees).toBeUndefined();
+    });
+
+    it("covers a swap on its own too: BNB from Bitdrum, paid for in USDT first, then the swap", async () => {
+      const r = await sponsored({ swapOpts: { checksGas: true } });
+      const q = (await r.svc.quoteSwap({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 10 })) as unknown as View;
+      // Only the swap's own 0.000072 BNB cap and the pay-back's 100,000 gas: 0.000282 BNB, sent for 21,000 gas, at $900.
+      expect(q).toMatchObject({ you_sell: "9.725 USDT", bnb_for_fees: "0.000282 BNB from Bitdrum for the network fee, paid for first with 0.275 USDT on top of what's swapped", needs_human_approval: true });
+      const out = (await r.svc.swap(q.swap_id)) as unknown as View;
+      expect(rows(r.prompts[0]!)["BNB for fees"]).toBe(q.bnb_for_fees);
+      expect(out).toMatchObject({ status: "completed", bnb_tx: GAS_TX, bnb_payback_tx: expect.stringMatching(/^0x/) });
+      expect(r.gas.sent).toEqual([{ to: getAddress(ME), wei: 282_000_000_000_000n }]);
+      const payback = ERC20.decodeFunctionData("transfer", r.bsc.sent[0]!.data);
+      expect(payback[1]).toBe(parseUnits("0.275", 18));
+      expect(r.sw.plans[0]!.sellUnits).toBe(parseUnits("9.725", 18));
+      expect(out.receipt).toContain("BNB for fees: 0.000282 BNB from Bitdrum");
+    });
+
+    it("still says what's missing without Bitdrum's BNB account", async () => {
+      const r = await routeSetup({ ...UNFUNDED, swapOpts: { checksGas: true } });
+      const q = (await r.svc.quoteSwap({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 10 })) as unknown as View;
+      expect(q.swap_id).toBeUndefined();
+      expect(JSON.stringify(q)).toMatch(/network fee/);
+    });
+
+    it("needs the whole amount in USDT there", async () => {
+      const r = await sponsored({ bscHeld: "5" });
+      await expect(quoteRoute(r, 10, "bsc")).rejects.toThrow("Not enough USDT on BNB Smart Chain: this wallet holds 5 USDT there. Nothing was sent.");
+    });
   });
 
   it("says what's missing on BNB Smart Chain, and looks up no name, before quoting anything", async () => {
@@ -1766,10 +1860,13 @@ describe("the Stellar setting", () => {
 
   it("takes Bitdrum's BNB account for moves to BNB Smart Chain, and never repeats its key", () => {
     const key = "ab".repeat(32);
-    expect(loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: `0x${key.toUpperCase()}` }).stellar?.bscGas).toEqual({ privateKey: `0x${key}`, dailySends: 100 });
-    expect(loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: key, BSC_GAS_DAILY_SENDS: "7" }).stellar?.bscGas?.dailySends).toBe(7);
+    expect(loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: `0x${key.toUpperCase()}` }).bscGas).toEqual({ privateKey: `0x${key}`, dailySends: 100 });
+    expect(loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: key, BSC_GAS_DAILY_SENDS: "7" }).bscGas?.dailySends).toBe(7);
     expect(() => loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: "zz12" })).toThrow("BSC_GAS_SPONSOR_KEY must be a private key: 64 hexadecimal characters, with or without 0x.");
     expect(() => loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: `${key}00` })).toThrow(/^(?!.*abab)/);
+    // BNB Smart Chain's own: off without it, or off mainnet, whatever Stellar's setting.
+    expect(loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: key, BITDRUM_EVM_CHAINS: "celo", BITDRUM_BRIDGE: "", BITDRUM_STELLAR: "" }).bscGas).toBeUndefined();
+    expect(loadConfig({ ...on, BSC_GAS_SPONSOR_KEY: key, BITDRUM_STELLAR: "" }).bscGas).toBeDefined();
   });
 
   it("gives the wallet its SEP-0005 Stellar address and moves from it, and only to listed wallets", async () => {

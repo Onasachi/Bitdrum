@@ -22,9 +22,9 @@ export async function createWallet(config: AppConfig, seed: WalletSeed | undefin
 
 let sponsor: { secret: string; value: import("../stellar/account.js").StellarSponsor } | undefined;
 
-/** Bitdrum's BNB account, one per process, for moves from Stellar to BNB Smart Chain and the totals page. Undefined when it isn't set. */
+/** Bitdrum's BNB account, one per process: BNB for transactions on BNB Smart Chain, and the totals page. Undefined when it isn't set. */
 export async function bnbGasSponsor(config: AppConfig, log?: (msg: string) => void): Promise<import("./gas-sponsor.js").BnbGasSponsor | undefined> {
-  const gas = config.stellar?.bscGas;
+  const gas = config.bscGas;
   if (!gas) return undefined;
   const [{ sharedBnbSponsor }, { coingeckoPrices }] = await Promise.all([import("./gas-sponsor.js"), import("./evm.js")]);
   const rpc = config.evmUsdt?.rpc?.bsc;
@@ -57,7 +57,7 @@ async function withStellar(base: WalletProvider, config: AppConfig, seed: Wallet
       const net = new StellarNet({ ...(s.horizon ? { horizon: s.horizon } : {}), ...(s.rpc ? { rpc: s.rpc } : {}) });
       sponsor = { secret: s.sponsorSecret, value: new StellarSponsor(s.sponsorSecret, net, s.dailyOpens, log) };
     }
-    const gas = s.bscGas ? await bnbGasSponsor(config, log) : undefined;
+    const gas = await bnbGasSponsor(config, log);
     const key = deriveStellarKey(seed.mnemonic);
     return new WithStellar(base, new StellarAccount(key, sponsor.value), () => wipeStellarKey(key), gas);
   } catch (err) {

@@ -4,7 +4,7 @@ import type { EvmChain } from "./evm-chains.js";
 import type { EvmUsdt } from "./evm.js";
 import { cappedJson } from "./market.js";
 import type { BridgeApi, BridgePlan, BridgePreview, BridgeProgress, BridgeQuoteInput, BridgeQuoteResult, FeeChoice, GasSponsor, SolanaArrival, StellarDepositCall, StellarSource } from "./types.js";
-import { MAX_TOPUP_WEI } from "./gas-sponsor.js";
+import { priceTopUp } from "./gas-sponsor.js";
 import { LAYERSWAP_DEPOSIT_ADDRESSES, LAYERSWAP_STELLAR_DEPOSITORY, LAYERSWAP_STELLAR_RECEIVER } from "./pins.js";
 import { STELLAR_PASSPHRASE, USDC_CONTRACT, USDC_ISSUER } from "../stellar/network.js";
 
@@ -543,8 +543,6 @@ export function checkStellarCreated(created: LayerswapCreated, c: { dst: Arrival
 }
 
 const ceilTo = (n: bigint, step: bigint) => ((n + step - 1n) / step) * step;
-/** BNB sent after a move from Stellar is rounded up to a millionth of a BNB. */
-const TOPUP_STEP_WEI = 1_000_000_000_000n;
 /** Its price in USDC is rounded up to a thousandth of a USDC (Stellar units). */
 const TOPUP_PRICE_STEP = 10_000n;
 
@@ -629,14 +627,10 @@ export class LayerswapBridge implements BridgeApi {
     if (!gas) {
       throw new UserError(`This wallet holds too little ${dst.evm.gas} on ${dst.name} for the payout's network fees, and Bitdrum can't send it any on this server. Send a little ${dst.evm.gas} to ${this.evm.address} there, or move to Celo (celo) instead. Nothing was sent.`);
     }
-    const wei = ceilTo(budget.maxFee - held, TOPUP_STEP_WEI);
-    if (wei > MAX_TOPUP_WEI) throw new UserError(`${dst.name}'s network fees are unusually high right now. Nothing was sent. Try again later.`);
-    const [price, cost] = await Promise.all([gas.usdPrice().catch(() => undefined), gas.sendCost()]);
-    if (price === undefined) throw new UserError(`Bitdrum can't price ${dst.evm.gas} right now, so it can't charge for the network fees on ${dst.name}. Nothing was sent. Try again in a few minutes.`);
-    // Stellar USDC has 7 decimals: units = BNB × price × 10^7, rounded up.
-    const microUsd = BigInt(Math.ceil(price * 1e6));
-    const units = ceilTo(((wei + cost) * microUsd * 10n + 10n ** 18n - 1n) / 10n ** 18n, TOPUP_PRICE_STEP);
-    return { wei, units };
+    const top = await priceTopUp(gas, held, budget.maxFee);
+    if (!top) return { wei: 0n, units: 0n };
+    // Stellar USDC has 7 decimals: ten units a micro-dollar, rounded up to a thousandth of a USDC.
+    return { wei: top.wei, units: ceilTo(top.microUsd * 10n, TOPUP_PRICE_STEP) };
   }
 
   /**

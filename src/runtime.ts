@@ -200,6 +200,8 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     await passphrases.bridge.start();
   }
 
+  // Bitdrum's BNB account, shared by every wallet on this server.
+  const bscGas = await (await import("./wallet/index.js")).bnbGasSponsor(config, log);
   let service: PaymentService;
   /**
    * A hosted wallet BITDRUM_SELF_CUSTODY covers, by the public addresses it
@@ -340,6 +342,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
           } satisfies PagePrompts)
         : undefined,
     log,
+    ...(bscGas ? { bscGas } : {}),
     runOperation: (work) => activity.run(work),
     ...(opts.cashback && config.hostedUser ? { cashback: opts.cashback.forUser(config.hostedUser) } : {}),
     ...(opts.bills && config.hostedUser ? { bills: opts.bills.forUser(config.hostedUser) } : {}),

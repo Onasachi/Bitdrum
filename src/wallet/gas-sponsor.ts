@@ -1,5 +1,5 @@
 import { Transaction, getAddress } from "ethers";
-import { errorMessage } from "../errors.js";
+import { UserError, errorMessage } from "../errors.js";
 import { EVM_CHAINS } from "./evm-chains.js";
 import { type EvmRpc, type EvmSigner, type GasUsdPrices, jsonRpc, keySigner } from "./evm.js";
 import type { GasSponsor } from "./types.js";
@@ -154,6 +154,25 @@ export class BnbGasSponsor implements GasSponsor {
       await new Promise((res) => setTimeout(res, this.opts.pollMs ?? 1_500));
     }
   }
+}
+
+/** BNB sent is rounded up to a millionth of a BNB. */
+const TOPUP_STEP_WEI = 1_000_000_000_000n;
+
+/**
+ * The BNB to send a wallet that holds `held` so it has `need`, rounded up,
+ * and what that and its sending cost in micro-dollars at CoinGecko's price,
+ * rounded up. Undefined when the wallet already has enough. Refuses an
+ * unusually large top-up, and one it can't price.
+ */
+export async function priceTopUp(gas: GasSponsor, held: bigint, need: bigint): Promise<{ wei: bigint; microUsd: bigint } | undefined> {
+  if (held >= need) return undefined;
+  const wei = ((need - held + TOPUP_STEP_WEI - 1n) / TOPUP_STEP_WEI) * TOPUP_STEP_WEI;
+  if (wei > MAX_TOPUP_WEI) throw new UserError("BNB Smart Chain's network fees are unusually high right now. Nothing was sent. Try again later.");
+  const [price, cost] = await Promise.all([gas.usdPrice().catch(() => undefined), gas.sendCost()]);
+  if (price === undefined) throw new UserError("Bitdrum can't price BNB right now, so it can't charge for the network fees on BNB Smart Chain. Nothing was sent. Try again in a few minutes.");
+  const perBnb = BigInt(Math.ceil(price * 1e6));
+  return { wei, microUsd: ((wei + cost) * perBnb + 10n ** 18n - 1n) / 10n ** 18n };
 }
 
 let shared: { key: string; value: BnbGasSponsor } | undefined;

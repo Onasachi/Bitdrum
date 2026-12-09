@@ -161,6 +161,9 @@ export interface NairaPayoutRow {
   /** From USDT: the move and the swap it ran, once each started. */
   bridge_id?: string | null;
   swap_id?: string | null;
+  /** From USDT on BNB Smart Chain without enough BNB: Bitdrum's BNB transfer to the wallet, and the wallet's USDT pay-back for it. */
+  gas_topup_tx?: string | null;
+  gas_payback_tx?: string | null;
   /** When the bank was paid, for its receipt. Null until then. Bitdrum's fee may go out later. */
   finished_at?: number | null;
 }
@@ -265,6 +268,11 @@ export interface SwapRow {
   venue?: string;
   /** Uniswap only: the packed route the human approved. */
   route?: string | null;
+  /** On BNB Smart Chain without enough BNB: what Bitdrum sends (wei), the USDT the wallet pays for it first (18-decimal units), and both transactions. */
+  gas_topup_wei?: string | null;
+  gas_topup_units?: string | null;
+  gas_topup_tx?: string | null;
+  gas_payback_tx?: string | null;
   /** When it completed, for its receipt. Null until then. */
   finished_at?: number | null;
 }
@@ -715,6 +723,8 @@ export class Store {
       ["route_plan", "TEXT"],
       ["bridge_id", "TEXT"],
       ["swap_id", "TEXT"],
+      ["gas_topup_tx", "TEXT"],
+      ["gas_payback_tx", "TEXT"],
     ] as const) {
       if (!nairaColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE naira_payouts ADD COLUMN ${name} ${type}`);
     }
@@ -755,6 +765,9 @@ export class Store {
     const swapColumns = this.db.prepare("PRAGMA table_info(swaps)").all() as Array<{ name: string }>;
     if (!swapColumns.some((c) => c.name === "venue")) this.db.exec("ALTER TABLE swaps ADD COLUMN venue TEXT NOT NULL DEFAULT 'textile'");
     if (!swapColumns.some((c) => c.name === "route")) this.db.exec("ALTER TABLE swaps ADD COLUMN route TEXT");
+    for (const name of ["gas_topup_wei", "gas_topup_units", "gas_topup_tx", "gas_payback_tx"]) {
+      if (!swapColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE swaps ADD COLUMN ${name} TEXT`);
+    }
     const bridgeColumns = this.db.prepare("PRAGMA table_info(bridges)").all() as Array<{ name: string }>;
     if (!bridgeColumns.some((c) => c.name === "refuel_worth_usd")) this.db.exec("ALTER TABLE bridges ADD COLUMN refuel_worth_usd REAL");
     if (!bridgeColumns.some((c) => c.name === "to_address")) this.db.exec("ALTER TABLE bridges ADD COLUMN to_address TEXT");
