@@ -1,5 +1,6 @@
 import { CHART_DAYS, OLD_BUSHA_NAIRA_PER_USD, PERIODS, type DayTotals, type PeriodTotals, type Totals } from "../totals.js";
 import { EVM_CHAINS } from "../wallet/evm-chains.js";
+import type { BnbGasStatus } from "../wallet/gas-sponsor.js";
 
 /**
  * The private totals page. It is built only from numbers and fixed labels, and
@@ -275,7 +276,24 @@ function cashbackSection(c: CashbackTotals): string {
   </section>`;
 }
 
-export function renderTotals(t: Totals, cashback?: CashbackTotals): string {
+/** Bitdrum's BNB account, which pays the Busha route's fees after moves from Stellar. */
+function bnbGasSection(g: BnbGasStatus): string {
+  const bnb = (n: number) => `${Number(n.toFixed(6))} BNB`;
+  const worth = g.bnb !== null && g.usdPrice !== null ? ` (about $${(g.bnb * g.usdPrice).toFixed(2)})` : "";
+  const left = g.topUpsLeft === null ? "an unknown number of" : count(g.topUpsLeft);
+  return `
+  <section aria-labelledby="bnb-gas">
+    <h2 id="bnb-gas">BNB for Busha fees</h2>
+    ${g.low ? `<p class="warn" role="status"><strong>Low: about ${left} top-ups left. Send BNB to <code>${g.address}</code> on BNB Smart Chain.</strong> When it runs out, moves from Stellar to BNB Smart Chain still arrive, but without BNB for the payout's fees.</p>` : ""}
+    <ul class="notes">
+      <li>The BNB account <code>${g.address}</code> holds ${g.bnb === null ? "an unknown amount of BNB" : bnb(g.bnb) + worth} on BNB Smart Chain.</li>
+      <li>That covers ${left} top-ups at today's gas price${g.perTopUpBnb === null ? "" : `, at most ${bnb(g.perTopUpBnb)} each`}. Wallets that kept BNB from an earlier payout need less, so it usually goes further.</li>
+      <li>${plural(g.sent24h, "top-up")} sent in the last 24 hours, of at most ${count(g.dailySends)}. Each one is paid back in USDC to the Stellar sponsor account, with the move's other fees.</li>
+    </ul>
+  </section>`;
+}
+
+export function renderTotals(t: Totals, cashback?: CashbackTotals, bnbGas?: BnbGasStatus): string {
   const all = t.periods.all;
   const stamp = new Intl.DateTimeFormat("en-GB", { timeZone: "Africa/Lagos", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(t.at * 1000));
   const problems = [
@@ -366,6 +384,7 @@ export function renderTotals(t: Totals, cashback?: CashbackTotals): string {
   </section>
 
   ${cashback ? cashbackSection(cashback) : ""}
+  ${bnbGas ? bnbGasSection(bnbGas) : ""}
 
   <section aria-labelledby="reading">
     <h2 id="reading">How to read this</h2>

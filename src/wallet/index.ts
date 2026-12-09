@@ -21,7 +21,15 @@ export async function createWallet(config: AppConfig, seed: WalletSeed | undefin
 }
 
 let sponsor: { secret: string; value: import("../stellar/account.js").StellarSponsor } | undefined;
-let bnbSponsor: { key: string; value: import("./gas-sponsor.js").BnbGasSponsor } | undefined;
+
+/** Bitdrum's BNB account, one per process, for moves from Stellar to BNB Smart Chain and the totals page. Undefined when it isn't set. */
+export async function bnbGasSponsor(config: AppConfig, log?: (msg: string) => void): Promise<import("./gas-sponsor.js").BnbGasSponsor | undefined> {
+  const gas = config.stellar?.bscGas;
+  if (!gas) return undefined;
+  const [{ sharedBnbSponsor }, { coingeckoPrices }] = await Promise.all([import("./gas-sponsor.js"), import("./evm.js")]);
+  const rpc = config.evmUsdt?.rpc?.bsc;
+  return sharedBnbSponsor(gas.privateKey, coingeckoPrices(), { dailySends: gas.dailySends, ...(rpc ? { rpc } : {}), ...(log ? { log } : {}) });
+}
 
 /**
  * The wallet's Stellar address, from the same recovery phrase at SEP-0005's
@@ -49,14 +57,9 @@ async function withStellar(base: WalletProvider, config: AppConfig, seed: Wallet
       const net = new StellarNet({ ...(s.horizon ? { horizon: s.horizon } : {}), ...(s.rpc ? { rpc: s.rpc } : {}) });
       sponsor = { secret: s.sponsorSecret, value: new StellarSponsor(s.sponsorSecret, net, s.dailyOpens, log) };
     }
-    // One BNB account per process too: its sends take turns for its nonce.
-    if (s.bscGas && bnbSponsor?.key !== s.bscGas.privateKey) {
-      const [{ BnbGasSponsor }, { coingeckoPrices }] = await Promise.all([import("./gas-sponsor.js"), import("./evm.js")]);
-      const rpc = config.evmUsdt?.rpc?.bsc;
-      bnbSponsor = { key: s.bscGas.privateKey, value: BnbGasSponsor.fromKey(s.bscGas.privateKey, coingeckoPrices(), { dailySends: s.bscGas.dailySends, ...(rpc ? { rpc } : {}), ...(log ? { log } : {}) }) };
-    }
+    const gas = s.bscGas ? await bnbGasSponsor(config, log) : undefined;
     const key = deriveStellarKey(seed.mnemonic);
-    return new WithStellar(base, new StellarAccount(key, sponsor.value), () => wipeStellarKey(key), s.bscGas ? bnbSponsor?.value : undefined);
+    return new WithStellar(base, new StellarAccount(key, sponsor.value), () => wipeStellarKey(key), gas);
   } catch (err) {
     // The rest of the wallet must still open without it.
     log?.(`Stellar unavailable: ${err instanceof Error ? err.message : String(err)}`);

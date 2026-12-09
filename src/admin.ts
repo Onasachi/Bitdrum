@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type http from "node:http";
 import { addUpWallets, type WalletSource } from "./totals.js";
+import type { BnbGasStatus } from "./wallet/gas-sponsor.js";
 import { renderTotals, type CashbackTotals } from "./web/admin-page.js";
 import { pageHeaders, sendNotice } from "./web/static.js";
 
@@ -36,15 +37,15 @@ const digest = (value: string) => crypto.createHash("sha256").update(value).dige
  * The private totals page at /admin/. The key travels in the Authorization
  * header, never the address, so it stays out of logs and browser history.
  */
-export function adminPage(opts: { key: string; wallets: () => Iterable<WalletSource>; cashback?: () => Promise<CashbackTotals> }): (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void> {
+export function adminPage(opts: { key: string; wallets: () => Iterable<WalletSource>; cashback?: () => Promise<CashbackTotals>; bnbGas?: () => Promise<BnbGasStatus> }): (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void> {
   const expected = digest(opts.key);
   let latest: { html: string; until: number } | undefined;
   let building: Promise<string> | undefined;
 
   const page = (): Promise<string> => {
     if (latest && Date.now() < latest.until) return Promise.resolve(latest.html);
-    building ??= Promise.all([addUpWallets(opts.wallets()), opts.cashback?.().catch(() => undefined)])
-      .then(([totals, cashback]) => renderTotals(totals, cashback))
+    building ??= Promise.all([addUpWallets(opts.wallets()), opts.cashback?.().catch(() => undefined), opts.bnbGas?.().catch(() => undefined)])
+      .then(([totals, cashback, bnbGas]) => renderTotals(totals, cashback, bnbGas))
       .then((html) => {
         const entry = { html, until: Date.now() + FRESH_MS };
         latest = entry;

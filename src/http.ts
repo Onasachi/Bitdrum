@@ -214,7 +214,13 @@ export async function serveHttp(config: AppConfig, opts: HttpOptions): Promise<{
       })
     : undefined;
 
-  const admin = opts.adminKey ? adminPage({ key: opts.adminKey, wallets: () => hub.walletRecords(), ...(cashback ? { cashback: () => cashback.totals() } : {}) }) : undefined;
+  // Bitdrum's BNB account: checked once at start, so the log warns of a low balance before any move needs it.
+  const bnbGas = config.bridge ? await (await import("./wallet/index.js")).bnbGasSponsor(config, log) : undefined;
+  void bnbGas?.status().catch(() => {});
+
+  const admin = opts.adminKey
+    ? adminPage({ key: opts.adminKey, wallets: () => hub.walletRecords(), ...(cashback ? { cashback: () => cashback.totals() } : {}), ...(bnbGas ? { bnbGas: () => bnbGas.status() } : {}) })
+    : undefined;
 
   const handleMcp = async (userId: string, req: http.IncomingMessage, res: http.ServerResponse, authorized: () => boolean, deny: () => void): Promise<void> => {
     // Reading a request body and opening a wallet can both wait on another

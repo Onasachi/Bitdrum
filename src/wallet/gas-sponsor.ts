@@ -19,13 +19,35 @@ const TRANSFER_GAS = 21_000n;
 /** No one send above 0.005 BNB (about $4.50 in December 2026). The Busha route's 1M gas cost about 0.0001 BNB then. */
 export const MAX_TOPUP_WEI = 5_000_000_000_000_000n;
 const RECEIPT_WAIT_MS = 30_000;
+/** The most a top-up after a move gives: the Busha route's swap and payout (layerswap.ts ARRIVAL_GAS). */
+const TOPUP_GAS = 1_000_000n;
+/** Under this many top-ups left, the account is low: the totals page says so and the server log warns, once. */
+export const LOW_TOPUPS = 20;
 const DAY_SECS = 86_400;
+
+/** Where Bitdrum's BNB account stands, for the totals page. */
+export interface BnbGasStatus {
+  address: string;
+  /** BNB held. Null: BNB Smart Chain didn't answer. */
+  bnb: number | null;
+  /** The most one top-up costs now, gas to send it included, in BNB. */
+  perTopUpBnb: number | null;
+  /** How many full top-ups the balance covers at today's gas price. */
+  topUpsLeft: number | null;
+  usdPrice: number | null;
+  low: boolean;
+  /** Sends in the last 24 hours, and the daily limit. */
+  sent24h: number;
+  dailySends: number;
+}
 
 export class BnbGasSponsor implements GasSponsor {
   readonly address: string;
   /** One send at a time, so two never read the same nonce. */
   private turn: Promise<unknown> = Promise.resolve();
   private readonly sentAt: number[] = [];
+  /** Whether the low warning has been logged since the balance was last fine. */
+  private warned = false;
 
   constructor(
     private readonly signer: EvmSigner,
@@ -58,6 +80,35 @@ export class BnbGasSponsor implements GasSponsor {
     const run = this.turn.then(() => this.sendNow(to, wei, signed));
     this.turn = run.catch(() => {});
     return run;
+  }
+
+  /** The balance, and how many top-ups it covers at today's gas price. Logs a warning once when it runs low. */
+  async status(): Promise<BnbGasStatus> {
+    const t = this.now();
+    const sent24h = this.sentAt.filter((at) => at > t - DAY_SECS).length;
+    const [held, fees, price] = await Promise.all([
+      this.rpc.balance(this.address).catch(() => null),
+      this.rpc.fees().catch(() => null),
+      this.usdPrice().catch(() => undefined),
+    ]);
+    // A top-up's budget, as the move prices it: base fee doubled plus the tip, else the gas price; and the send at 120% of the gas price.
+    const per = fees ? TOPUP_GAS * (fees.baseFee !== undefined ? fees.baseFee * 2n + (fees.tip ?? 0n) : fees.gasPrice) + TRANSFER_GAS * ((fees.gasPrice * 12n + 9n) / 10n) : null;
+    const left = held !== null && per !== null && per > 0n ? Number(held / per) : null;
+    const low = left !== null && left < LOW_TOPUPS;
+    if (low && !this.warned) {
+      this.warned = true;
+      this.opts.log?.(`Bitdrum's BNB account ${this.address} is low: about ${left} top-ups left. Send BNB to it on BNB Smart Chain, or moves from Stellar to BNB Smart Chain will stop sending BNB for fees.`);
+    } else if (left !== null && !low) this.warned = false;
+    return {
+      address: this.address,
+      bnb: held === null ? null : Number(held) / 1e18,
+      perTopUpBnb: per === null ? null : Number(per) / 1e18,
+      topUpsLeft: left,
+      usdPrice: price ?? null,
+      low,
+      sent24h,
+      dailySends: this.opts.dailySends,
+    };
   }
 
   private now(): number {
@@ -93,6 +144,8 @@ export class BnbGasSponsor implements GasSponsor {
       this.opts.log?.(`BNB sponsor: sending ${tx.hash} failed: ${errorMessage(err)}`);
       // It may still be in a mempool: whether it landed is read from its receipt.
     }
+    // Each send rechecks the balance, so the log warns as soon as it runs low.
+    void this.status().catch(() => {});
     const until = Date.now() + RECEIPT_WAIT_MS;
     for (;;) {
       const r = await this.rpc.receipt(tx.hash).catch(() => null);
@@ -101,4 +154,12 @@ export class BnbGasSponsor implements GasSponsor {
       await new Promise((res) => setTimeout(res, this.opts.pollMs ?? 1_500));
     }
   }
+}
+
+let shared: { key: string; value: BnbGasSponsor } | undefined;
+
+/** One per process, whichever wallet or page asks: its sends take turns for its nonce. */
+export function sharedBnbSponsor(privateKey: string, prices: GasUsdPrices, opts: { dailySends: number; rpc?: string; log?: (msg: string) => void }): BnbGasSponsor {
+  if (shared?.key !== privateKey) shared = { key: privateKey, value: BnbGasSponsor.fromKey(privateKey, prices, opts) };
+  return shared.value;
 }
