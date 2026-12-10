@@ -180,6 +180,37 @@ export interface RemessoAskRow {
   created_at: number;
 }
 
+/** An x402 price paid from Celo USDT: quoted from the service's 402, approved, signed, then the request sent again. */
+export type X402Status = "quoted" | "awaiting_approval" | "paying" | "paid" | "failed" | "expired";
+
+export interface X402Row {
+  id: string;
+  url: string;
+  method: string;
+  body: string | null;
+  version: number;
+  /** The 402's chosen entry and resource, as JSON, echoed back in a v2 payment. */
+  requirement: string;
+  pay_to: string;
+  amount_units: string;
+  timeout_secs: number;
+  description: string | null;
+  amount_sats: number;
+  amount_usd: number;
+  status: X402Status;
+  approval: string | null;
+  /** The authorization's nonce: USDT's authorizationState says whether it was used. */
+  nonce: string | null;
+  valid_before: number | null;
+  response_status: number | null;
+  settlement_tx: string | null;
+  error: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+  finished_at: number | null;
+}
+
 /** A payout from USDT is `moving` it to BNB Smart Chain, then `swapping` it to cNGN, before it books. */
 export type NairaPayoutStatus = "quoted" | "awaiting_approval" | "moving" | "swapping" | "booking" | "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed" | "expired";
 
@@ -696,6 +727,31 @@ CREATE TABLE IF NOT EXISTS remesso_asks (
   invoice       TEXT,
   created_at    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS x402_payments (
+  id              TEXT PRIMARY KEY,
+  url             TEXT NOT NULL,
+  method          TEXT NOT NULL,
+  body            TEXT,
+  version         INTEGER NOT NULL,
+  requirement     TEXT NOT NULL,
+  pay_to          TEXT NOT NULL,
+  amount_units    TEXT NOT NULL,
+  timeout_secs    INTEGER NOT NULL,
+  description     TEXT,
+  amount_sats     INTEGER NOT NULL,
+  amount_usd      REAL NOT NULL,
+  status          TEXT NOT NULL,
+  approval        TEXT,
+  nonce           TEXT,
+  valid_before    INTEGER,
+  response_status INTEGER,
+  settlement_tx   TEXT,
+  error           TEXT,
+  created_at      INTEGER NOT NULL,
+  expires_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  finished_at     INTEGER
+);
 CREATE TABLE IF NOT EXISTS bridges (
   id                   TEXT PRIMARY KEY,
   from_chain           TEXT NOT NULL,
@@ -1091,6 +1147,31 @@ export class Store {
     return this.db.prepare("SELECT * FROM solana_swaps WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as SolanaSwapRow[];
   }
 
+  insertX402(r: X402Row): void {
+    const keys = Object.keys(r);
+    this.db.prepare(`INSERT INTO x402_payments (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(r);
+  }
+
+  getX402(id: string): X402Row | undefined {
+    return this.db.prepare("SELECT * FROM x402_payments WHERE id = ?").get(id) as X402Row | undefined;
+  }
+
+  transitionX402(id: string, from: X402Status, to: X402Status): boolean {
+    return this.db.prepare("UPDATE x402_payments SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+  }
+
+  updateX402(id: string, fields: Partial<Omit<X402Row, "id" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const done = fields.status === "paid" || fields.status === "failed" ? ["finished_at = COALESCE(finished_at, @updated_at)"] : [];
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at", ...done].join(", ");
+    this.db.prepare(`UPDATE x402_payments SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  listX402(limit: number): X402Row[] {
+    return this.db.prepare("SELECT * FROM x402_payments WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as X402Row[];
+  }
+
   insertRemessoAsk(r: RemessoAskRow): void {
     const keys = Object.keys(r);
     this.db.prepare(`INSERT INTO remesso_asks (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(r);
@@ -1417,7 +1498,11 @@ export class Store {
          WHERE status IN ('paying', 'paid', 'buying', 'processing', 'completed', 'refund_pending') AND created_at >= ? AND id != ?`,
       )
       .get(since, excludePaymentId) as { total: number };
-    return row.total + payouts.total + bills.total;
+    // And x402 prices, once signed: the service can settle them until they expire.
+    const x402 = this.db
+      .prepare(`SELECT COALESCE(SUM(amount_sats), 0) AS total FROM x402_payments WHERE status IN ('paying', 'paid') AND created_at >= ? AND id != ?`)
+      .get(since, excludePaymentId) as { total: number };
+    return row.total + payouts.total + bills.total + x402.total;
   }
 
   // limits

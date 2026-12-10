@@ -836,6 +836,31 @@ export class EvmUsdt {
     return { ...invoice, signature: signature as `0x${string}` };
   }
 
+  /**
+   * Signs an EIP-3009 transfer of this wallet's USDT on Celo, for an x402
+   * price the human approved. The domain is fixed here: Tether's USDT on
+   * Celo, whatever a service suggests.
+   */
+  async signCeloUsdtAuthorization(auth: { to: string; value: bigint; validAfter: number; validBefore: number; nonce: string }): Promise<string> {
+    const c = this.chains.find((x) => x.id === "celo");
+    if (!c) throw new Error("Celo isn't on for this wallet.");
+    if (auth.value <= 0n || auth.validBefore <= auth.validAfter || !/^0x[0-9a-fA-F]{64}$/.test(auth.nonce)) throw new Error("Invalid transfer authorization.");
+    return this.signer.signTypedData({
+      domain: { name: "Tether USD", version: "1", chainId: c.chainId, verifyingContract: getAddress(c.usdt) },
+      types: {
+        TransferWithAuthorization: [
+          { name: "from", type: "address" },
+          { name: "to", type: "address" },
+          { name: "value", type: "uint256" },
+          { name: "validAfter", type: "uint256" },
+          { name: "validBefore", type: "uint256" },
+          { name: "nonce", type: "bytes32" },
+        ],
+      },
+      message: { from: this.address, to: getAddress(auth.to), value: auth.value, validAfter: BigInt(auth.validAfter), validBefore: BigInt(auth.validBefore), nonce: auth.nonce },
+    });
+  }
+
   /** The calldata of a journaled transaction. */
   signedData(key: string): string | undefined {
     const e = this.read(key);

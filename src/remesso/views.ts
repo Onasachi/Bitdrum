@@ -1,5 +1,5 @@
 /** What the agent and the human see of Remesso schedules: views, the approval screen and the receipt. */
-import type { RemessoScheduleRow } from "../db/index.js";
+import type { RemessoScheduleRow, X402Row } from "../db/index.js";
 import type { Prompt } from "../passkey/bridge.js";
 import { gasText } from "../wallet/evm.js";
 import type { RemessoRequest } from "./requests.js";
@@ -163,5 +163,46 @@ export function requestView(r: RemessoRequest) {
     ...(oneOff ? { cadence: "once" } : { cadence: r.intervalSecs ? cadenceOf(r.intervalSecs) : "unspecified", payments: r.runs ?? "unspecified" }),
     ...(r.from ? { asked_by: r.from } : {}),
     ...(r.note ? { their_note: r.note } : {}),
+  };
+}
+
+export function x402View(r: X402Row) {
+  const u = new URL(r.url);
+  return {
+    x402_id: r.id,
+    status: r.status,
+    service: u.host,
+    request: `${r.method} ${u.pathname}${u.search}`,
+    price: usdt(r.amount_units),
+    pay_to: r.pay_to,
+    ...(r.description ? { what_for: r.description } : {}),
+    chain: "celo",
+    network_fee: "none: the service's facilitator pays the gas",
+    bitdrum_fee: "none",
+    ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
+    ...(r.settlement_tx ? { transaction: celoscan(r.settlement_tx) } : {}),
+    ...(r.response_status !== null ? { service_answered: r.response_status } : {}),
+    ...(r.error ? { error: r.error } : {}),
+  };
+}
+
+export function x402Prompt(r: X402Row): Prompt {
+  const u = new URL(r.url);
+  return {
+    title: "Pay for this request?",
+    rows: [
+      { label: "Price", value: usdt(r.amount_units) },
+      { label: "Service", value: u.host },
+      { label: "Request", value: `${r.method} ${u.pathname}`.slice(0, 120) },
+      ...(r.description ? [{ label: "What for (their words)", value: r.description }] : []),
+      { label: "Paid to", value: r.pay_to },
+      { label: "Network", value: "Celo, no network fee" },
+    ],
+    detail: [
+      "You sign a transfer of exactly this USDT to this address, usable once and for a few minutes. The service's facilitator submits it.",
+      "Bitdrum takes no fee. Payments can't be reversed: approve only a service you trust.",
+    ],
+    action: "Approve with passkey",
+    tone: "pay",
   };
 }
