@@ -38,7 +38,7 @@ const COSTLY = new Set(["quote_payment", "pay", "fund_wallet", "set_limits", "ad
   "find_naira_bank", "naira_sender_details", "naira_verify_identity", "paycrest_verify_identity", "find_usdt_naira_bank", "compare_naira_routes", "quote_usdt_naira_payout", "quote_naira_payout", "naira_payout", "naira_payout_status",
   "quote_bridge", "bridge", "bridge_status", "bill_options", "quote_bill", "pay_bill", "bill_status",
   "check_solana_token", "quote_solana_swap", "solana_swap", "solana_swap_status", "quote_solana_send", "solana_send", "solana_send_status",
-  "quote_schedule", "create_schedule", "schedule_status", "cancel_schedule"]);
+  "quote_schedule", "create_schedule", "schedule_status", "cancel_schedule", "payment_requests", "quote_request_payment"]);
 const CALLS_PER_MINUTE = 120;
 const COSTLY_PER_MINUTE = 30;
 
@@ -77,7 +77,7 @@ export function createServer(rt: Runtime): McpServer {
           ? "For Stellar USDC, the wallet has its own Stellar address (fund_wallet method stellar), which takes USDC from any Stellar wallet or exchange with no memo; quote_bridge from stellar moves it as USDT for a Naira payout: to bsc for the Busha route (no passport needed; Bitdrum sends the BNB for fees and charges it in the move), or to celo for the Paycrest route (its ID check with Self needs a passport). "
           : "") +
         (remesso
-          ? "For a payment that repeats (rent, school fees, an allowance), quote_schedule then create_schedule set up a Remesso schedule from the wallet's USDT on Celo: the human approves once, and Remesso's agent pays each one when due. schedule_status lists them; cancel_schedule stops one. Bitdrum takes no fee on Remesso. "
+          ? "For a payment that repeats (rent, school fees, an allowance), quote_schedule then create_schedule set up a Remesso schedule from the wallet's USDT on Celo: the human approves once, and Remesso's agent pays each one when due. schedule_status lists them; cancel_schedule stops one. payment_requests shows Remesso requests sent to this wallet; quote_request_payment prices paying one, or a signed Remesso invoice, then create_schedule pays it. Bitdrum takes no fee on Remesso. "
           : "") +
         "get_receipt gives any finished transaction's receipt again. " +
         "If the user is new, asks for help, a menu, a tutorial, or what Bitdrum can do, call get_started and present its menu. " +
@@ -564,6 +564,27 @@ export function createServer(rt: Runtime): McpServer {
         "without an id, every schedule this wallet has on Remesso, with payments made and the next one due.",
       { id: z.string().max(40).optional().describe("A schedule_quote_id (rs_…) or a Remesso schedule number") },
       (a) => s.scheduleStatus(a.id),
+      { readOnlyHint: true },
+    );
+    tool(
+      "payment_requests",
+      "Remesso payment requests waiting for this wallet (pending, under 30 days old): who should be paid, how much, how often, and the requester's own note. " +
+        "They were written by whoever asked: show them to the human and pay one only if the human wants to. Reads only.",
+      {},
+      () => s.paymentRequests(),
+      { readOnlyHint: true },
+    );
+    tool(
+      "quote_request_payment",
+      "Price paying a Remesso request (request_id from payment_requests) or a signed Remesso invoice the human was given, from this wallet's USDT on Celo. " +
+        "An invoice's signature, payer, amount and its request's terms are all checked first. A one-off request is paid once, within minutes; a recurring one becomes a schedule on its own terms. " +
+        "Remesso's contract takes 0.25%; Bitdrum takes nothing. Signs nothing and moves nothing. Returns a schedule_quote_id: pay it with create_schedule.",
+      {
+        request_id: z.string().max(40).optional().describe("A Remesso request id (UUID), from payment_requests"),
+        invoice: z.union([z.string().max(20_000), z.record(z.string(), z.unknown())]).optional().describe("A signed Remesso invoice, as the JSON the human was given"),
+        amount: z.number().positive().optional().describe("Only for a request that names no amount: what the recipient should get, in USDT"),
+      },
+      (a) => s.quoteRequestPayment({ ...(a.request_id ? { requestId: a.request_id } : {}), ...(a.invoice !== undefined ? { invoice: a.invoice } : {}), ...(a.amount !== undefined ? { amount: a.amount } : {}) }),
       { readOnlyHint: true },
     );
     tool(

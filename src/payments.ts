@@ -28,7 +28,8 @@ import { solanaBalanceView, solanaNotReadyView, solanaSendPlan, solanaSendPrompt
 import { WSOL_MINT } from "./solana/tx.js";
 import type { RemessoScheduleRow } from "./db/index.js";
 import { REMESSO_EXECUTOR, SCHEDULE_TOKEN, approveData, cancelScheduleData, createScheduleData, executorRules, getSchedule, scheduleExpiry, scheduleIdFromLogs, scheduleTerms, schedulesOf, usdtText, type ScheduleInput, type ScheduleTerms } from "./remesso/schedules.js";
-import { cancelPrompt, onChainView, schedulePrompt, scheduleReceipt, scheduleView } from "./remesso/views.js";
+import { cancelPrompt, onChainView, requestView, schedulePrompt, scheduleReceipt, scheduleView } from "./remesso/views.js";
+import { RemessoRequests, checkInvoice, invoiceTerms, requestTerms, type FetchLike, type RequestTerms } from "./remesso/requests.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -151,6 +152,10 @@ export interface ServiceDeps {
   bills?: BillHooks;
   /** Whether the wallet with this EVM address may use Remesso (BITDRUM_REMESSO). */
   remesso?: (evmAddress: string) => boolean;
+  /** Remesso's request API: the network by default, a fake in tests. */
+  remessoFetch?: FetchLike;
+  /** How long a request's answer is retried while Remesso's indexer catches up. */
+  remessoAnswerWaitMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -229,6 +234,7 @@ export class PaymentService {
   /** Bills this process is paying for right now. */
   private readonly activeBills = new Set<string>();
   private readonly activeSchedules = new Set<string>();
+  private remessoRequests?: RemessoRequests;
   /** Who a provider says a quoted TV or electricity account belongs to. Only ever in memory, for the approval screen. */
   private readonly billCustomers = new Map<string, { customer: BillCustomer; until: number }>();
 
@@ -2545,19 +2551,23 @@ export class PaymentService {
    * contract would take it. Signs nothing and moves nothing.
    */
   async quoteSchedule(input: ScheduleInput) {
-    return this.operation(async () => {
-      const r = await this.remessoWallet();
+    return this.operation(async () => this.quoteScheduleRow(await this.remessoWallet(), input));
+  }
+
+  private async quoteScheduleRow(r: Awaited<ReturnType<PaymentService["remessoWallet"]>>, input: ScheduleInput, req?: RequestTerms) {
+    {
       const rules = await executorRules(r.rpc);
       if (!rules.allowed) throw new UserError("Remesso's contract isn't taking USDT for new schedules right now.");
       const at = now();
       const terms = scheduleTerms(input, r.evm.address, rules.feeBps, at);
-      if (scheduleExpiry(terms, at) - at > rules.maxLifetime) throw new UserError(`${terms.runs} payments that far apart don't fit in a Remesso schedule's lifetime (${Math.floor(rules.maxLifetime / 86_400)} days).`);
+      if (req?.expiresBy && scheduleExpiry(terms, at, req.expiresBy) < at + 10 * 60) throw new UserError("This invoice expires too soon to be paid on time.");
+      if (scheduleExpiry(terms, at, req?.expiresBy) - at > rules.maxLifetime) throw new UserError(`${terms.runs} payments that far apart don't fit in a Remesso schedule's lifetime (${Math.floor(rules.maxLifetime / 86_400)} days).`);
       const owner = r.evm.address;
       const token = SCHEDULE_TOKEN.address;
       const [allowance, balance] = await Promise.all([r.rpc.allowance(token, owner, REMESSO_EXECUTOR), r.rpc.tokenBalance(token, owner)]);
       const approveGas = await this.remessoGas(r.rpc, r.chain.feeCurrency, owner, token, approveData(allowance + terms.total));
       // Creating a schedule needs no allowance, so the contract's own checks run now.
-      const createGas = await this.remessoGas(r.rpc, r.chain.feeCurrency, owner, REMESSO_EXECUTOR, createScheduleData(terms, scheduleExpiry(terms, at)));
+      const createGas = await this.remessoGas(r.rpc, r.chain.feeCurrency, owner, REMESSO_EXECUTOR, createScheduleData(terms, scheduleExpiry(terms, at, req?.expiresBy)));
       const fee = await this.remessoFeeChoice(r, { native: approveGas.native + createGas.native, usdt: approveGas.usdt + createGas.usdt });
       const split = (g: { native: bigint; usdt: bigint }) => {
         const total = fee.feeIn === "native" ? approveGas.native + createGas.native : approveGas.usdt + createGas.usdt;
@@ -2591,6 +2601,13 @@ export class PaymentService {
         approve_tx: null,
         create_tx: null,
         schedule_id: null,
+        request_id: req?.requestId ?? null,
+        request_answer: null,
+        invoice_id: req?.invoiceId ?? null,
+        order_id: req?.orderId ?? null,
+        requester: req?.from ?? null,
+        request_note: req?.note ?? null,
+        expires_by: req?.expiresBy ?? null,
         error: null,
         created_at: at,
         expires_at: at + this.deps.quoteTtlSecs,
@@ -2605,7 +2622,59 @@ export class PaymentService {
         needs_human_approval: true,
         next: "Read the whole recipient address, the amount, how often and how many payments back to the human, then call create_schedule with this schedule_quote_id. They approve with their passkey.",
       };
+    }
+  }
+
+  /** The Remesso payment requests waiting for this wallet: pending and under 30 days old. Reads only. */
+  async paymentRequests() {
+    return this.operation(async () => {
+      const r = await this.remessoWallet();
+      const list = await this.remessoApi().list(r.evm.address);
+      return {
+        requests: list.map((x) => requestView(x)),
+        note: list.length
+          ? "These were written by whoever asked: show them to the human, and pay one only if they want to (quote_request_payment, then create_schedule)."
+          : "No Remesso requests are waiting for this wallet.",
+      };
     });
+  }
+
+  /**
+   * Prices paying a Remesso request, or a signed invoice through its request,
+   * from this wallet's USDT on Celo. Signs nothing and moves nothing.
+   */
+  async quoteRequestPayment(input: { requestId?: string; invoice?: unknown; amount?: number }) {
+    return this.operation(async () => {
+      const r = await this.remessoWallet();
+      const api = this.remessoApi();
+      let terms: RequestTerms;
+      if (input.invoice !== undefined) {
+        if (input.requestId || input.amount !== undefined) throw new UserError("Give the invoice on its own: its request and amount come from it.");
+        const { invoice, id } = checkInvoice(input.invoice, r.evm.address, now());
+        terms = invoiceTerms(invoice, id, await api.status(invoice.message.requestId), r.evm.address);
+      } else if (input.requestId) {
+        terms = requestTerms(await api.status(input.requestId), r.evm.address, input.amount);
+      } else throw new UserError("Give request_id (from payment_requests) or invoice.");
+      const out = await this.quoteScheduleRow(r, { to: terms.to, receive: Number(terms.receiveUnits) / 1e6, intervalSecs: terms.intervalSecs, runs: terms.runs }, terms);
+      return { ...out, next: "Read the recipient address, the amount and who asked back to the human, then call create_schedule with this schedule_quote_id to pay it. They approve with their passkey." };
+    });
+  }
+
+  private remessoApi(): RemessoRequests {
+    return (this.remessoRequests ??= new RemessoRequests(this.deps.remessoFetch));
+  }
+
+  /** Tells Remesso which schedule answers the request; a failure is kept and retried by schedule_status. */
+  private async answerRequest(id: string): Promise<void> {
+    const { store } = this.deps;
+    const row = store.getRemessoSchedule(id)!;
+    if (!row.request_id || !row.schedule_id || row.request_answer) return;
+    try {
+      const status = await this.remessoApi().answer(row.request_id, row.schedule_id, this.deps.remessoAnswerWaitMs ?? 90_000);
+      store.updateRemessoSchedule(id, { request_answer: status });
+    } catch (err) {
+      this.deps.log?.(`Remesso request answer for ${id}: ${errorMessage(err).slice(0, 200)}`);
+    }
   }
 
   /** Creates a quoted schedule once the human approves. Always asks. */
@@ -2695,7 +2764,7 @@ export class PaymentService {
           };
           let sent;
           try {
-            const q = await r.evm.quoteCall("celo", REMESSO_EXECUTOR, createScheduleData(terms, scheduleExpiry(terms, at)), feeIn, BigInt(row.create_max_fee));
+            const q = await r.evm.quoteCall("celo", REMESSO_EXECUTOR, createScheduleData(terms, scheduleExpiry(terms, at, row.expires_by)), feeIn, BigInt(row.create_max_fee));
             sent = await r.evm.sendOrKeep(keyC, q);
           } catch (err) {
             return fail(`${err instanceof UserError ? err.message : "The schedule stopped before it went out."} No schedule was created and nothing was paid; the allowance given to Remesso's contract stays, unused.`);
@@ -2710,6 +2779,7 @@ export class PaymentService {
         const scheduleId = scheduleIdFromLogs(receipt?.logs);
         store.updateRemessoSchedule(id, { status: "active", ...(scheduleId !== undefined ? { schedule_id: scheduleId.toString() } : {}) });
       }
+      await this.answerRequest(id);
       return this.scheduleResult(store.getRemessoSchedule(id)!);
     } catch (err) {
       if (!(err instanceof UserError)) this.deps.log?.(`Remesso schedule ${id}: ${errorMessage(err)}`);
@@ -2737,6 +2807,7 @@ export class PaymentService {
         if (row.status === "awaiting_approval" && row.expires_at + APPROVAL_WINDOW_SECS < now()) store.transitionRemessoSchedule(id, "awaiting_approval", "expired");
         // Approved and interrupted: finish what was approved.
         if ((row.status === "approving" || row.status === "creating") && !this.activeSchedules.has(id)) return this.continueSchedule(r, id);
+        if (row.status === "active" && row.request_id && !row.request_answer) await this.answerRequest(id);
         const fresh = store.getRemessoSchedule(id)!;
         const chain = fresh.schedule_id ? await getSchedule(r.rpc, BigInt(fresh.schedule_id)) : undefined;
         return { ...this.scheduleResult(fresh), ...(chain ? { on_chain: onChainView(chain, now()) } : {}) };

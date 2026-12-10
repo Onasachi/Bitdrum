@@ -2,6 +2,7 @@
 import type { RemessoScheduleRow } from "../db/index.js";
 import type { Prompt } from "../passkey/bridge.js";
 import { gasText } from "../wallet/evm.js";
+import type { RemessoRequest } from "./requests.js";
 import { cadenceOf, usdtText, type OnChainSchedule } from "./schedules.js";
 
 const iso = (ts: number) => new Date(ts * 1000).toISOString();
@@ -11,6 +12,18 @@ const pct = (bps: number) => `${bps / 100}%`;
 
 function firstText(r: Pick<RemessoScheduleRow, "first_run_at">): string {
   return r.first_run_at ? iso(r.first_run_at) : "as soon as the schedule is created (within minutes)";
+}
+
+const oneOff = (r: Pick<RemessoScheduleRow, "runs" | "request_id">) => r.runs === 1 && r.request_id !== null;
+const howOften = (r: RemessoScheduleRow) => (oneOff(r) ? "once" : cadenceOf(r.interval_secs));
+
+/** Who asked and why, in their own words, marked as theirs. */
+function askedRows(r: RemessoScheduleRow): Array<{ label: string; value: string }> {
+  return [
+    ...(r.requester ? [{ label: "Asked by (their words)", value: r.requester }] : []),
+    ...(r.request_note ? [{ label: "Their note", value: r.request_note }] : []),
+    ...(r.order_id ? [{ label: "Invoice order (their words)", value: r.order_id }] : []),
+  ];
 }
 
 const feeText = (r: RemessoScheduleRow) => `at most ${gasText(BigInt(r.approve_max_fee) + BigInt(r.create_max_fee))} ${r.fee_asset} for the two transactions, paid from this wallet`;
@@ -25,8 +38,13 @@ export function scheduleView(r: RemessoScheduleRow) {
     recipient_gets_each: usdt(r.receive_units),
     remesso_fee: `${pct(r.fee_bps)} of each payment, taken by Remesso's contract`,
     bitdrum_fee: "none",
-    cadence: cadenceOf(r.interval_secs),
+    cadence: howOften(r),
     payments: r.runs,
+    ...(r.request_id ? { request_id: r.request_id } : {}),
+    ...(r.invoice_id ? { invoice_id: r.invoice_id } : {}),
+    ...(r.requester ? { asked_by: r.requester } : {}),
+    ...(r.request_note ? { their_note: r.request_note } : {}),
+    ...(r.request_answer ? { request: `answered on Remesso (${r.request_answer})` } : r.request_id && r.status === "active" ? { request: "not yet linked on Remesso: schedule_status retries" } : {}),
     total_at_most: usdt(r.total_units),
     first_payment: firstText(r),
     network_fee: feeText(r),
@@ -40,20 +58,28 @@ export function scheduleView(r: RemessoScheduleRow) {
 
 /** The approval screen, from Bitdrum's own record. */
 export function schedulePrompt(r: RemessoScheduleRow): Prompt {
+  const once = oneOff(r);
   return {
-    title: "Set up a scheduled payment with Remesso?",
+    title: r.invoice_id ? "Pay this Remesso invoice?" : r.request_id ? "Pay this Remesso request?" : "Set up a scheduled payment with Remesso?",
     rows: [
-      { label: "Each payment", value: `${usdt(r.amount_units)} (the recipient gets ${usdt(r.receive_units)})` },
-      { label: "How often", value: cadenceOf(r.interval_secs) },
-      { label: "Payments", value: `${r.runs}, ${usdt(r.total_units)} in all` },
-      { label: "First payment", value: firstText(r) },
+      ...askedRows(r),
+      { label: once ? "You pay" : "Each payment", value: `${usdt(r.amount_units)} (the recipient gets ${usdt(r.receive_units)})` },
+      ...(once
+        ? [{ label: "When", value: "once, within minutes, sent by Remesso's agent" }]
+        : [
+            { label: "How often", value: cadenceOf(r.interval_secs) },
+            { label: "Payments", value: `${r.runs}, ${usdt(r.total_units)} in all` },
+            { label: "First payment", value: firstText(r) },
+          ]),
       { label: "To", value: r.recipient },
       { label: "Network", value: "Celo" },
       { label: "Fees", value: `Remesso ${pct(r.fee_bps)} of each payment; Bitdrum none` },
       { label: "Network fee", value: feeText(r) },
     ],
     detail: [
-      `You sign two transactions now: an allowance of ${usdt(r.total_units)} to Remesso's contract, and the schedule. Remesso's agent then sends each payment when it's due, without asking again.`,
+      once
+        ? `You sign two transactions now: an allowance of ${usdt(r.total_units)} to Remesso's contract, and a one-payment schedule that Remesso's agent sends within minutes.`
+        : `You sign two transactions now: an allowance of ${usdt(r.total_units)} to Remesso's contract, and the schedule. Remesso's agent then sends each payment when it's due, without asking again.`,
       "The contract fixes the recipient, the amount and how often: nobody, Remesso included, can change them. You can cancel at any time with cancel_schedule.",
       "Remesso's contracts are live on Celo and have not been audited by a person. Check the address with the recipient: payments can't be reversed.",
     ],
@@ -109,7 +135,9 @@ export function scheduleReceipt(r: RemessoScheduleRow) {
       r.schedule_id && ["Remesso schedule", `#${r.schedule_id}`],
       ["Network", "Celo"],
       ["Each payment", `${usdt(r.amount_units)}, recipient gets ${usdt(r.receive_units)}`],
-      ["How often", cadenceOf(r.interval_secs)],
+      ["How often", howOften(r)],
+      r.request_id && ["Remesso request", r.request_id],
+      r.invoice_id && ["Invoice", r.invoice_id],
       ["Payments", `${r.runs}, ${usdt(r.total_units)} in all`],
       ["First payment", firstText(r)],
       ["To", r.recipient],
@@ -122,4 +150,18 @@ export function scheduleReceipt(r: RemessoScheduleRow) {
     ["Remesso's agent sends each payment when it's due. Cancel with cancel_schedule."],
   );
   return { schedule_id: r.schedule_id, text };
+}
+
+export function requestView(r: RemessoRequest) {
+  const oneOff = r.intervalSecs === null && (r.runs === null || r.runs === 1);
+  return {
+    request_id: r.id,
+    status: r.status,
+    pay_to: r.to,
+    amount: r.receiveUnits !== undefined ? `${usdt(r.receiveUnits)}${oneOff ? "" : " each payment"}` : "not named: the human chooses",
+    ...(r.token ? { token: r.token } : {}),
+    ...(oneOff ? { cadence: "once" } : { cadence: r.intervalSecs ? cadenceOf(r.intervalSecs) : "unspecified", payments: r.runs ?? "unspecified" }),
+    ...(r.from ? { asked_by: r.from } : {}),
+    ...(r.note ? { their_note: r.note } : {}),
+  };
 }

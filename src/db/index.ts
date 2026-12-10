@@ -146,6 +146,17 @@ export interface RemessoScheduleRow {
   create_tx: string | null;
   /** The on-chain schedule id, once created. */
   schedule_id: string | null;
+  /** The Remesso payment request this schedule answers, and how Remesso took the answer. */
+  request_id: string | null;
+  request_answer: string | null;
+  /** A signed invoice paid through its request: its id (EIP-712 hash) and order. */
+  invoice_id: string | null;
+  order_id: string | null;
+  /** Who asked, and why: the requester's own words. */
+  requester: string | null;
+  request_note: string | null;
+  /** The schedule must expire before this (an invoice's expiry); null: no such limit. */
+  expires_by: number | null;
   error: string | null;
   created_at: number;
   expires_at: number;
@@ -644,6 +655,13 @@ CREATE TABLE IF NOT EXISTS remesso_schedules (
   approve_tx      TEXT,
   create_tx       TEXT,
   schedule_id     TEXT,
+  request_id      TEXT,
+  request_answer  TEXT,
+  invoice_id      TEXT,
+  order_id        TEXT,
+  requester       TEXT,
+  request_note    TEXT,
+  expires_by      INTEGER,
   error           TEXT,
   created_at      INTEGER NOT NULL,
   expires_at      INTEGER NOT NULL,

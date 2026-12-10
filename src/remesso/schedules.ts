@@ -33,7 +33,9 @@ export interface ScheduleInput {
   amount?: number;
   /** Per payment: what the recipient gets after Remesso's fee, in USDT. */
   receive?: number;
-  every: Cadence;
+  every?: Cadence;
+  /** Instead of `every`: seconds between payments, at least an hour (a request's own cadence). */
+  intervalSecs?: number;
   runs: number;
   /** Unix seconds. Default: now, so the first payment goes out within minutes. */
   firstRunAt?: number;
@@ -78,8 +80,8 @@ export function scheduleTerms(input: ScheduleInput, owner: string, feeBps: numbe
   }
   if (to === getAddress(owner)) throw new UserError("That's this wallet's own address: a schedule paying itself only loses Remesso's fee.");
   if (BigInt(to) < 0x10000n || to === REMESSO_EXECUTOR) throw new UserError("That address can't receive scheduled payments.");
-  const intervalSecs = CADENCES[input.every];
-  if (!intervalSecs) throw new UserError(`every must be one of ${CADENCE_NAMES.join(", ")}.`);
+  const intervalSecs = input.intervalSecs ?? (input.every ? CADENCES[input.every] : undefined);
+  if (!intervalSecs || !Number.isSafeInteger(intervalSecs) || intervalSecs < HOUR) throw new UserError(`every must be one of ${CADENCE_NAMES.join(", ")}.`);
   if (!Number.isSafeInteger(input.runs) || input.runs < 1 || input.runs > 520) throw new UserError("runs must be a whole number of payments, from 1 to 520.");
   if ((input.amount === undefined) === (input.receive === undefined)) throw new UserError("Give amount (what leaves the wallet each time) or receive (what arrives each time), not both.");
   const amountIn = input.receive !== undefined ? grossFor(usdtUnitsOf(input.receive), feeBps) : usdtUnitsOf(input.amount!);
@@ -97,8 +99,10 @@ export function scheduleTerms(input: ScheduleInput, owner: string, feeBps: numbe
 }
 
 /** When the schedule stops being valid on-chain: an interval and an hour past the last slot, as Remesso's SDK sets it. */
-export function scheduleExpiry(t: Pick<ScheduleTerms, "firstRunAt" | "runs" | "intervalSecs">, nowSecs: number): number {
-  return (t.firstRunAt || nowSecs) + t.runs * t.intervalSecs + HOUR;
+export function scheduleExpiry(t: Pick<ScheduleTerms, "firstRunAt" | "runs" | "intervalSecs">, nowSecs: number, expiresBy?: number | null): number {
+  const natural = (t.firstRunAt || nowSecs) + t.runs * t.intervalSecs + HOUR;
+  // An invoice's payment must land before the invoice expires.
+  return expiresBy ? Math.min(natural, expiresBy - 60) : natural;
 }
 
 export function approveData(newAllowance: bigint): string {
