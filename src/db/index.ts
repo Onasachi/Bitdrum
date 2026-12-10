@@ -117,6 +117,42 @@ export interface SolanaSendRow {
   finished_at: number | null;
 }
 
+/** A Remesso schedule: quoted, then the owner's approve and createSchedule transactions, then `active` on-chain. */
+export type RemessoScheduleStatus = "quoted" | "awaiting_approval" | "approving" | "creating" | "active" | "failed" | "expired";
+
+export interface RemessoScheduleRow {
+  id: string;
+  recipient: string;
+  token: string;
+  /** Per payment, what leaves the wallet (USDT units). */
+  amount_units: string;
+  /** Per payment, what the recipient gets after Remesso's fee. */
+  receive_units: string;
+  fee_bps: number;
+  interval_secs: number;
+  runs: number;
+  /** 0: the first payment is due as soon as the schedule exists. */
+  first_run_at: number;
+  total_units: string;
+  /** What pays the two transactions' network fees: "native" (CELO) or "usdt". */
+  fee_in: string;
+  fee_asset: string;
+  approve_max_fee: string;
+  create_max_fee: string;
+  amount_usd: number;
+  status: RemessoScheduleStatus;
+  approval: string | null;
+  approve_tx: string | null;
+  create_tx: string | null;
+  /** The on-chain schedule id, once created. */
+  schedule_id: string | null;
+  error: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+  finished_at: number | null;
+}
+
 /** A payout from USDT is `moving` it to BNB Smart Chain, then `swapping` it to cNGN, before it books. */
 export type NairaPayoutStatus = "quoted" | "awaiting_approval" | "moving" | "swapping" | "booking" | "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed" | "expired";
 
@@ -587,6 +623,34 @@ CREATE TABLE IF NOT EXISTS solana_sends (
   finished_at             INTEGER
 );
 CREATE INDEX IF NOT EXISTS solana_sends_status ON solana_sends(status);
+CREATE TABLE IF NOT EXISTS remesso_schedules (
+  id              TEXT PRIMARY KEY,
+  recipient       TEXT NOT NULL,
+  token           TEXT NOT NULL,
+  amount_units    TEXT NOT NULL,
+  receive_units   TEXT NOT NULL,
+  fee_bps         INTEGER NOT NULL,
+  interval_secs   INTEGER NOT NULL,
+  runs            INTEGER NOT NULL,
+  first_run_at    INTEGER NOT NULL,
+  total_units     TEXT NOT NULL,
+  fee_in          TEXT NOT NULL,
+  fee_asset       TEXT NOT NULL,
+  approve_max_fee TEXT NOT NULL,
+  create_max_fee  TEXT NOT NULL,
+  amount_usd      REAL NOT NULL,
+  status          TEXT NOT NULL,
+  approval        TEXT,
+  approve_tx      TEXT,
+  create_tx       TEXT,
+  schedule_id     TEXT,
+  error           TEXT,
+  created_at      INTEGER NOT NULL,
+  expires_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  finished_at     INTEGER
+);
+CREATE INDEX IF NOT EXISTS remesso_schedules_status ON remesso_schedules(status);
 CREATE TABLE IF NOT EXISTS bridges (
   id                   TEXT PRIMARY KEY,
   from_chain           TEXT NOT NULL,
@@ -980,6 +1044,32 @@ export class Store {
 
   listSolanaSwaps(limit: number): SolanaSwapRow[] {
     return this.db.prepare("SELECT * FROM solana_swaps WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as SolanaSwapRow[];
+  }
+
+  insertRemessoSchedule(r: RemessoScheduleRow): void {
+    const keys = Object.keys(r);
+    this.db.prepare(`INSERT INTO remesso_schedules (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(r);
+  }
+
+  getRemessoSchedule(id: string): RemessoScheduleRow | undefined {
+    return this.db.prepare("SELECT * FROM remesso_schedules WHERE id = ?").get(id) as RemessoScheduleRow | undefined;
+  }
+
+  /** Atomically moves a schedule between statuses. False if it wasn't in `from`. */
+  transitionRemessoSchedule(id: string, from: RemessoScheduleStatus, to: RemessoScheduleStatus): boolean {
+    return this.db.prepare("UPDATE remesso_schedules SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+  }
+
+  updateRemessoSchedule(id: string, fields: Partial<Omit<RemessoScheduleRow, "id" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const done = fields.status === "active" || fields.status === "failed" ? ["finished_at = COALESCE(finished_at, @updated_at)"] : [];
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at", ...done].join(", ");
+    this.db.prepare(`UPDATE remesso_schedules SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  listRemessoSchedules(limit: number): RemessoScheduleRow[] {
+    return this.db.prepare("SELECT * FROM remesso_schedules WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as RemessoScheduleRow[];
   }
 
   /** Solana swaps that were running when their outcome was last recorded. */

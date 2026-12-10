@@ -11,7 +11,7 @@ import { Store } from "./db/index.js";
 import { UserError, errorMessage } from "./errors.js";
 import { PasskeyKeys } from "./passkey/index.js";
 import type { Prompt } from "./passkey/bridge.js";
-import { selfCustodyFor } from "./config.js";
+import { remessoFor, selfCustodyFor } from "./config.js";
 import type { WalletProfile } from "./db/index.js";
 import type { SignPlan } from "./signer/plan.js";
 import { PaymentService, type PasskeyApprover } from "./payments.js";
@@ -346,6 +346,7 @@ export async function createRuntime(config: AppConfig, opts: RuntimeOptions = {}
     runOperation: (work) => activity.run(work),
     ...(opts.cashback && config.hostedUser ? { cashback: opts.cashback.forUser(config.hostedUser) } : {}),
     ...(opts.bills && config.hostedUser ? { bills: opts.bills.forUser(config.hostedUser) } : {}),
+    ...(config.remesso ? { remesso: (address: string) => remessoFor(config, address) } : {}),
     ...(opts.selfChecks && config.hostedUser ? { paycrestIdentity: opts.selfChecks.forUser(config.hostedUser) } : {}),
   });
 

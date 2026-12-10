@@ -26,6 +26,9 @@ import { isSolanaAddress } from "./solana/keys.js";
 import type { SolanaSwapNotReady, SolanaSwapPlan, SolanaSwaps } from "./solana/swap.js";
 import { solanaBalanceView, solanaNotReadyView, solanaSendPlan, solanaSendPrompt, solanaSendReceipt, solanaSendRow, solanaSendView, solanaSwapPlan, solanaSwapPrompt, solanaSwapReceipt, solanaSwapRow, solanaSwapView } from "./solana/service.js";
 import { WSOL_MINT } from "./solana/tx.js";
+import type { RemessoScheduleRow } from "./db/index.js";
+import { REMESSO_EXECUTOR, SCHEDULE_TOKEN, approveData, cancelScheduleData, createScheduleData, executorRules, getSchedule, scheduleExpiry, scheduleIdFromLogs, scheduleTerms, schedulesOf, usdtText, type ScheduleInput, type ScheduleTerms } from "./remesso/schedules.js";
+import { cancelPrompt, onChainView, schedulePrompt, scheduleReceipt, scheduleView } from "./remesso/views.js";
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
@@ -44,6 +47,9 @@ const PAYOUT_TOLERANCE = 0.01;
 const SWAP_QUOTE_SECS = 120;
 /** A swap still marked as running this long after its last step, with no transaction, was interrupted. */
 const SWAP_STALE_SECS = 300;
+/** How long a Remesso transaction is waited for before the call returns and schedule_status finishes it. */
+const REMESSO_TX_WAIT_MS = 90_000;
+type EvmRpcLike = import("./wallet/evm.js").EvmRpc;
 /** A move's quote: Layerswap's rate between the two USDTs is fixed, so only its fee can drift, and the approval allows for that. */
 const BRIDGE_QUOTE_SECS = 300;
 /** A move still marked as starting this long after its last step, with no deposit, was interrupted. */
@@ -143,6 +149,8 @@ export interface ServiceDeps {
   paycrestIdentity?: SelfCheckHooks;
   /** Hosted: bills that Cracked Studios pays for USDT through FalconPay (airtime, data, TV, electricity). */
   bills?: BillHooks;
+  /** Whether the wallet with this EVM address may use Remesso (BITDRUM_REMESSO). */
+  remesso?: (evmAddress: string) => boolean;
   log?: (msg: string) => void;
 }
 
@@ -220,6 +228,7 @@ export class PaymentService {
   private selfPromptOpen = false;
   /** Bills this process is paying for right now. */
   private readonly activeBills = new Set<string>();
+  private readonly activeSchedules = new Set<string>();
   /** Who a provider says a quoted TV or electricity account belongs to. Only ever in memory, for the approval screen. */
   private readonly billCustomers = new Map<string, { customer: BillCustomer; until: number }>();
 
@@ -2488,6 +2497,295 @@ export class PaymentService {
       ...(r.textile_id ? { [r.provider === "paycrest" ? "paycrest_order_id" : "textile_transfer_id"]: r.textile_id } : {}),
       ...(r.error ? { error: r.error } : {}),
     };
+  }
+
+  // ---- Remesso: scheduled payments ----
+
+  /** Whether this wallet can use Remesso. */
+  hasRemesso(): boolean {
+    return this.deps.remesso !== undefined;
+  }
+
+  /** This wallet's Celo side, when Remesso is on for it. */
+  private async remessoWallet() {
+    if (!this.deps.remesso) throw new UserError("Remesso isn't available on this Bitdrum server.");
+    const wallet = await this.deps.wallet();
+    const evm = wallet.evm;
+    if (!evm || !evm.chains.some((c) => c.id === "celo")) throw new UserError("Remesso runs on Celo, which isn't on for this wallet.");
+    if (!this.deps.remesso(evm.address)) throw new UserError("Remesso isn't available on this wallet yet.");
+    // Its page can only sign plans Bitdrum knows how to check, and a Remesso schedule isn't one of them yet.
+    if (this.deps.passkey?.selfCustodial) throw new UserError("Remesso isn't available yet on wallets that sign only in your browser.");
+    const chain = evm.chain("celo");
+    return { wallet, evm, chain, rpc: evm.rpcFor(chain) };
+  }
+
+  /** Gas for a call from this wallet, with headroom, priced in CELO and in USDT. Refuses a call that would revert. */
+  private async remessoGas(rpc: EvmRpcLike, chainFee: string | undefined, from: string, to: string, data: string): Promise<{ native: bigint; usdt: bigint }> {
+    const estimate = async (feeCurrency?: string) => {
+      try {
+        return ((await rpc.estimateGas({ from, to, data, ...(feeCurrency ? { feeCurrency } : {}) })) * 13n + 9n) / 10n;
+      } catch (err) {
+        this.deps.log?.(`Remesso call would revert: ${JSON.stringify(errorMessage(err)).slice(0, 300)}`);
+        throw new UserError("Remesso's contract on Celo would refuse this. Nothing was sent.");
+      }
+    };
+    const [native, usdt] = await Promise.all([estimate(), chainFee ? estimate(chainFee) : Promise.resolve(0n)]);
+    return { native, usdt };
+  }
+
+  /** CELO when the wallet holds enough for every fee, else USDT through Celo's fee adapter. */
+  private async remessoFeeChoice(r: Awaited<ReturnType<PaymentService["remessoWallet"]>>, gas: { native: bigint; usdt: bigint }) {
+    const native = await r.evm.gasBudget("celo", gas.native, "native");
+    if ((await r.rpc.balance(r.evm.address)) >= native.maxFee) return { feeIn: "native" as const, ...native };
+    return { feeIn: "usdt" as const, ...(await r.evm.gasBudget("celo", gas.usdt, "usdt")) };
+  }
+
+  /**
+   * Prices a Remesso schedule from this wallet's USDT on Celo and checks the
+   * contract would take it. Signs nothing and moves nothing.
+   */
+  async quoteSchedule(input: ScheduleInput) {
+    return this.operation(async () => {
+      const r = await this.remessoWallet();
+      const rules = await executorRules(r.rpc);
+      if (!rules.allowed) throw new UserError("Remesso's contract isn't taking USDT for new schedules right now.");
+      const at = now();
+      const terms = scheduleTerms(input, r.evm.address, rules.feeBps, at);
+      if (scheduleExpiry(terms, at) - at > rules.maxLifetime) throw new UserError(`${terms.runs} payments that far apart don't fit in a Remesso schedule's lifetime (${Math.floor(rules.maxLifetime / 86_400)} days).`);
+      const owner = r.evm.address;
+      const token = SCHEDULE_TOKEN.address;
+      const [allowance, balance] = await Promise.all([r.rpc.allowance(token, owner, REMESSO_EXECUTOR), r.rpc.tokenBalance(token, owner)]);
+      const approveGas = await this.remessoGas(r.rpc, r.chain.feeCurrency, owner, token, approveData(allowance + terms.total));
+      // Creating a schedule needs no allowance, so the contract's own checks run now.
+      const createGas = await this.remessoGas(r.rpc, r.chain.feeCurrency, owner, REMESSO_EXECUTOR, createScheduleData(terms, scheduleExpiry(terms, at)));
+      const fee = await this.remessoFeeChoice(r, { native: approveGas.native + createGas.native, usdt: approveGas.usdt + createGas.usdt });
+      const split = (g: { native: bigint; usdt: bigint }) => {
+        const total = fee.feeIn === "native" ? approveGas.native + createGas.native : approveGas.usdt + createGas.usdt;
+        const mine = fee.feeIn === "native" ? g.native : g.usdt;
+        return (fee.maxFee * mine + total - 1n) / total;
+      };
+      if (fee.feeIn === "usdt" && balance * 10n ** 12n < fee.maxFee) {
+        throw new UserError(`Not enough USDT on Celo for the network fee: need about ${usdtText(fee.maxFee / 10n ** 12n + 1n)} USDT. Or send a little CELO to ${owner}.`);
+      }
+      const amountUsd = Number(terms.amountIn) / 1e6;
+      // One payment against this wallet's limits: each one is that size.
+      await this.nairaAmountSats(r.wallet, amountUsd);
+      const row: RemessoScheduleRow = {
+        id: `rs_${shortId()}`,
+        recipient: terms.to,
+        token: terms.token,
+        amount_units: terms.amountIn.toString(),
+        receive_units: terms.recipientGets.toString(),
+        fee_bps: terms.feeBps,
+        interval_secs: terms.intervalSecs,
+        runs: terms.runs,
+        first_run_at: terms.firstRunAt,
+        total_units: terms.total.toString(),
+        fee_in: fee.feeIn,
+        fee_asset: fee.feeAsset,
+        approve_max_fee: split(approveGas).toString(),
+        create_max_fee: split(createGas).toString(),
+        amount_usd: amountUsd,
+        status: "quoted",
+        approval: null,
+        approve_tx: null,
+        create_tx: null,
+        schedule_id: null,
+        error: null,
+        created_at: at,
+        expires_at: at + this.deps.quoteTtlSecs,
+        updated_at: at,
+        finished_at: null,
+      };
+      this.deps.store.insertRemessoSchedule(row);
+      const warnings = balance < terms.amountIn ? [`This wallet holds ${usdtText(balance)} USDT on Celo, less than one payment: payments are skipped until it's topped up.`] : [];
+      return {
+        ...scheduleView(row),
+        ...(warnings.length ? { warnings } : {}),
+        needs_human_approval: true,
+        next: "Read the whole recipient address, the amount, how often and how many payments back to the human, then call create_schedule with this schedule_quote_id. They approve with their passkey.",
+      };
+    });
+  }
+
+  /** Creates a quoted schedule once the human approves. Always asks. */
+  async createSchedule(id: string, ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      const row = store.getRemessoSchedule(id);
+      if (!row) throw new UserError(`No schedule quote ${id}. Call quote_schedule first.`);
+      if (row.status !== "quoted") return { ...scheduleView(row), note: "This schedule was already started." };
+      if (row.expires_at <= now()) {
+        store.transitionRemessoSchedule(id, "quoted", "expired");
+        throw new UserError("This quote expired. Call quote_schedule again.");
+      }
+      const r = await this.remessoWallet();
+      if (!store.transitionRemessoSchedule(id, "quoted", "awaiting_approval")) return { ...scheduleView(store.getRemessoSchedule(id)!), note: "This schedule was already started." };
+      try {
+        return await this.approveThen(ctx, schedulePrompt(row), "call schedule_status", (approvedBy) => this.runSchedule(r, row, approvedBy));
+      } catch (err) {
+        if (store.transitionRemessoSchedule(id, "awaiting_approval", "failed")) store.updateRemessoSchedule(id, { error: "It wasn't approved, so nothing was sent." });
+        throw err;
+      }
+    });
+  }
+
+  private async runSchedule(r: Awaited<ReturnType<PaymentService["remessoWallet"]>>, row: RemessoScheduleRow, approvedBy: string) {
+    const { store } = this.deps;
+    if (now() > row.expires_at + APPROVAL_WINDOW_SECS) {
+      store.transitionRemessoSchedule(row.id, "awaiting_approval", "expired");
+      throw new UserError("This approval came too late for the quote. Nothing was sent. Quote again.");
+    }
+    if (!store.transitionRemessoSchedule(row.id, "awaiting_approval", "approving")) throw new UserError("This schedule was already started.");
+    store.updateRemessoSchedule(row.id, { approval: approvedBy });
+    // Limits again at send time: other payments may have gone out while this one waited.
+    try {
+      await this.nairaAmountSats(r.wallet, row.amount_usd);
+    } catch (err) {
+      store.updateRemessoSchedule(row.id, { status: "failed", error: err instanceof UserError ? err.message : "Nothing was sent." });
+      return this.scheduleResult(store.getRemessoSchedule(row.id)!);
+    }
+    return this.continueSchedule(r, row.id);
+  }
+
+  /**
+   * Sends the approved schedule's transactions in order, each at most once:
+   * the allowance, then the schedule. Picks up where it stopped after a
+   * restart: every transaction is journaled under the quote's id.
+   */
+  private async continueSchedule(r: Awaited<ReturnType<PaymentService["remessoWallet"]>>, id: string) {
+    const { store } = this.deps;
+    if (this.activeSchedules.has(id)) return this.scheduleResult(store.getRemessoSchedule(id)!);
+    this.activeSchedules.add(id);
+    const fail = (error: string) => {
+      store.updateRemessoSchedule(id, { status: "failed", error });
+      return this.scheduleResult(store.getRemessoSchedule(id)!);
+    };
+    try {
+      let row = store.getRemessoSchedule(id)!;
+      const feeIn = row.fee_in === "usdt" ? ("usdt" as const) : ("native" as const);
+      const keyA = `${id}-approve`;
+      const keyC = `${id}-create`;
+      if (row.status === "approving") {
+        if (!r.evm.has(keyA)) {
+          // On top of what's approved already: `approve` replaces, and another schedule may rely on it.
+          const current = await r.rpc.allowance(row.token, r.evm.address, REMESSO_EXECUTOR);
+          const q = await r.evm.quoteCall("celo", row.token, approveData(current + BigInt(row.total_units)), feeIn, BigInt(row.approve_max_fee));
+          let sent;
+          try {
+            sent = await r.evm.sendOrKeep(keyA, q);
+          } catch (err) {
+            return fail(err instanceof UserError ? err.message : "The allowance stopped before it went out, so nothing was sent.");
+          }
+          if (sent?.txHash) store.updateRemessoSchedule(id, { approve_tx: sent.txHash });
+        }
+        const a = await r.evm.settled(keyA, REMESSO_TX_WAIT_MS);
+        if (a.txHash) store.updateRemessoSchedule(id, { approve_tx: a.txHash });
+        if (a.status === "failed") return fail("The allowance transaction failed on Celo, so no schedule was created and nothing was paid.");
+        if (a.status === "pending") return { ...this.scheduleResult(store.getRemessoSchedule(id)!), note: "The allowance is still confirming on Celo. Call schedule_status to finish." };
+        store.transitionRemessoSchedule(id, "approving", "creating");
+        row = store.getRemessoSchedule(id)!;
+      }
+      if (row.status === "creating") {
+        if (!r.evm.has(keyC)) {
+          const at = now();
+          const terms: ScheduleTerms = {
+            to: row.recipient, token: row.token, amountIn: BigInt(row.amount_units), recipientGets: BigInt(row.receive_units), feeBps: row.fee_bps,
+            intervalSecs: row.interval_secs, runs: row.runs, firstRunAt: row.first_run_at > at + 60 ? row.first_run_at : 0, total: BigInt(row.total_units),
+          };
+          let sent;
+          try {
+            const q = await r.evm.quoteCall("celo", REMESSO_EXECUTOR, createScheduleData(terms, scheduleExpiry(terms, at)), feeIn, BigInt(row.create_max_fee));
+            sent = await r.evm.sendOrKeep(keyC, q);
+          } catch (err) {
+            return fail(`${err instanceof UserError ? err.message : "The schedule stopped before it went out."} No schedule was created and nothing was paid; the allowance given to Remesso's contract stays, unused.`);
+          }
+          if (sent?.txHash) store.updateRemessoSchedule(id, { create_tx: sent.txHash });
+        }
+        const c = await r.evm.settled(keyC, REMESSO_TX_WAIT_MS);
+        if (c.txHash) store.updateRemessoSchedule(id, { create_tx: c.txHash });
+        if (c.status === "failed") return fail("Creating the schedule failed on Celo, so nothing will be paid. The allowance given to Remesso's contract stays, unused.");
+        if (c.status === "pending") return { ...this.scheduleResult(store.getRemessoSchedule(id)!), note: "The schedule is still confirming on Celo. Call schedule_status to finish." };
+        const receipt = c.txHash ? await r.rpc.receipt(c.txHash) : null;
+        const scheduleId = scheduleIdFromLogs(receipt?.logs);
+        store.updateRemessoSchedule(id, { status: "active", ...(scheduleId !== undefined ? { schedule_id: scheduleId.toString() } : {}) });
+      }
+      return this.scheduleResult(store.getRemessoSchedule(id)!);
+    } catch (err) {
+      if (!(err instanceof UserError)) this.deps.log?.(`Remesso schedule ${id}: ${errorMessage(err)}`);
+      throw err;
+    } finally {
+      this.activeSchedules.delete(id);
+    }
+  }
+
+  private scheduleResult(row: RemessoScheduleRow) {
+    return { ...scheduleView(row), ...(row.status === "active" ? { receipt: scheduleReceipt(row).text } : {}) };
+  }
+
+  /**
+   * A schedule quote's progress (rs_…), one on-chain schedule by its number,
+   * or, without an id, every schedule this wallet has on Remesso.
+   */
+  async scheduleStatus(id?: string) {
+    return this.operation(async () => {
+      const r = await this.remessoWallet();
+      const { store } = this.deps;
+      if (id?.startsWith("rs_")) {
+        const row = store.getRemessoSchedule(id);
+        if (!row) throw new UserError(`No schedule quote ${id}.`);
+        if (row.status === "awaiting_approval" && row.expires_at + APPROVAL_WINDOW_SECS < now()) store.transitionRemessoSchedule(id, "awaiting_approval", "expired");
+        // Approved and interrupted: finish what was approved.
+        if ((row.status === "approving" || row.status === "creating") && !this.activeSchedules.has(id)) return this.continueSchedule(r, id);
+        const fresh = store.getRemessoSchedule(id)!;
+        const chain = fresh.schedule_id ? await getSchedule(r.rpc, BigInt(fresh.schedule_id)) : undefined;
+        return { ...this.scheduleResult(fresh), ...(chain ? { on_chain: onChainView(chain, now()) } : {}) };
+      }
+      if (id !== undefined) {
+        if (!/^\d{1,12}$/.test(id)) throw new UserError("Give a schedule quote id (rs_…) or a Remesso schedule number.");
+        const s = await getSchedule(r.rpc, BigInt(id));
+        if (!s) throw new UserError(`There's no Remesso schedule #${id}.`);
+        if (s.sender !== r.evm.address) throw new UserError(`Schedule #${id} isn't this wallet's.`);
+        return onChainView(s, now());
+      }
+      const ids = (await schedulesOf(r.rpc, r.evm.address)).slice(-20).reverse();
+      const schedules = await Promise.all(ids.map((x) => getSchedule(r.rpc, x)));
+      const pending = store.listRemessoSchedules(20).filter((x) => x.status !== "active" && x.status !== "expired");
+      return {
+        schedules: schedules.filter((s): s is NonNullable<typeof s> => !!s).map((s) => onChainView(s, now())),
+        ...(pending.length ? { in_progress_or_failed: pending.map((x) => scheduleView(x)) } : {}),
+      };
+    });
+  }
+
+  /** Cancels one of this wallet's Remesso schedules once the human approves. */
+  async cancelSchedule(scheduleId: string, ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const r = await this.remessoWallet();
+      if (!/^\d{1,12}$/.test(scheduleId)) throw new UserError("Give the Remesso schedule number from schedule_status.");
+      const id = BigInt(scheduleId);
+      const s = await getSchedule(r.rpc, id);
+      if (!s) throw new UserError(`There's no Remesso schedule #${scheduleId}.`);
+      if (s.sender !== r.evm.address) throw new UserError(`Schedule #${scheduleId} isn't this wallet's.`);
+      if (s.cancelled) return { ...onChainView(s, now()), note: "This schedule is already cancelled." };
+      const data = cancelScheduleData(id);
+      const fee = await this.remessoFeeChoice(r, await this.remessoGas(r.rpc, r.chain.feeCurrency, r.evm.address, REMESSO_EXECUTOR, data));
+      const key = `rc-${scheduleId}`;
+      return this.approveThen(ctx, cancelPrompt(s, fee.maxFee, fee.feeAsset), "call schedule_status", async () => {
+        if (!r.evm.has(key) || r.evm.notSent(key)) {
+          const q = await r.evm.quoteCall("celo", REMESSO_EXECUTOR, data, fee.feeIn, fee.maxFee);
+          await r.evm.sendOrKeep(key, q);
+        }
+        const done = await r.evm.settled(key, REMESSO_TX_WAIT_MS);
+        const after = await getSchedule(r.rpc, id);
+        return {
+          ...(after ? onChainView(after, now()) : {}),
+          ...(done.txHash ? { cancel_transaction: `https://celoscan.io/tx/${done.txHash}` } : {}),
+          ...(done.status === "failed" ? { error: "The cancel transaction failed on Celo. The schedule is unchanged." } : {}),
+          ...(done.status === "pending" ? { note: "The cancel is still confirming on Celo. Call schedule_status to check." } : {}),
+        };
+      });
+    });
   }
 
   // ---- bills ----

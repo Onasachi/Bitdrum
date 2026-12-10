@@ -70,6 +70,12 @@ export interface AppConfig {
    */
   solana?: { wallets: "all" | string[]; rpc?: string; coingeckoKey?: string; jupiterKey?: string };
   /**
+   * Remesso on Celo (BITDRUM_REMESSO: on, or a comma list of EVM addresses):
+   * scheduled payments, payment requests and invoices, and x402. Mainnet,
+   * with Celo among the EVM chains. Bitdrum takes no fee on any of it.
+   */
+  remesso?: { wallets: "all" | string[] };
+  /**
    * The wallet's own Stellar address, for USDC on Stellar, moved to Celo or
    * BNB Smart Chain through Layerswap (BITDRUM_STELLAR: on, or a comma list of EVM addresses).
    * Mainnet, with moves on. Cracked Studios' sponsor account
@@ -165,7 +171,7 @@ const KNOWN_SETTINGS = [
   "NETWORK", "HOME", "WALLET", "KEYS", "PASSPHRASE", "APPROVAL", "NTFY_TOPIC", "DESKTOP_NOTIFY",
   "QUOTE_TTL_SECS", "APPROVAL_TTL_SECS", "PARTNER_FEE_PCT", "SECRET", "PUBLIC_URL", "MAX_ACTIVE_WALLETS", "IDLE_MINUTES", "TRUSTED_PROXY_IPS",
   "EVM_CHAINS", "NAIRA_PAYOUTS", "NAIRA_FEE_NGN", "NAIRA_FEE_RATE", "NAIRA_FEE_MAX_NGN", "NAIRA_FEE_PCT", "NAIRA_FEE_ADDRESS", "PAYCREST", "BRIDGE", "SELF_CUSTODY",
-  "SOLANA", "STELLAR", "ADMIN_KEY",
+  "SOLANA", "STELLAR", "REMESSO", "ADMIN_KEY",
   "CASHBACK_KEY", "CASHBACK_SEED", "CASHBACK_ADDRESS", "CASHBACK_USD", "CASHBACK_MIN_DEPOSIT_USD", "CASHBACK_DAILY_USD", "CASHBACK_EVERY_HOURS",
   "BILLS", "BILLS_KEY",
   // Their names while only airtime was sold.
@@ -217,6 +223,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const bridge = network === "mainnet" ? bridgeConfig(env, evmUsdt?.chains ?? []) : undefined;
   const solana = network === "mainnet" ? solanaConfig(env) : undefined;
   const stellar = network === "mainnet" && bridge ? stellarConfig(env) : undefined;
+  const remesso = network === "mainnet" && evmUsdt?.chains.includes("celo") ? walletList("BITDRUM_REMESSO", env.BITDRUM_REMESSO) : undefined;
   const selfCustody = selfCustodyConfig(env);
   const bscGas = network === "mainnet" && evmUsdt?.chains.includes("bsc") ? bscGasConfig(env).bscGas : undefined;
   return {
@@ -241,6 +248,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ...(selfCustody ? { selfCustody } : {}),
     ...(solana ? { solana } : {}),
     ...(stellar ? { stellar } : {}),
+    ...(remesso ? { remesso: { wallets: remesso } } : {}),
     ...(bscGas ? { bscGas } : {}),
   };
 }
@@ -308,6 +316,26 @@ function solanaConfig(env: NodeJS.ProcessEnv): AppConfig["solana"] {
   const coingeckoKey = env.COINGECKO_API_KEY?.trim();
   const jupiterKey = env.JUPITER_API_KEY?.trim();
   return { wallets, ...(rpc ? { rpc } : {}), ...(coingeckoKey ? { coingeckoKey } : {}), ...(jupiterKey ? { jupiterKey } : {}) };
+}
+
+/** `on` for every wallet, a comma list of EVM addresses, or unset/`off` for none. */
+function walletList(name: string, value: string | undefined): "all" | string[] | undefined {
+  const raw = value?.trim();
+  if (!raw || raw.toLowerCase() === "off") return undefined;
+  if (raw.toLowerCase() === "on") return "all";
+  try {
+    return [...new Set(raw.split(",").map((a) => getAddress(a.trim())))];
+  } catch {
+    throw new Error(`${name} must be "on" or a comma list of wallet addresses.`);
+  }
+}
+
+/** Whether the wallet with this EVM address gets Remesso. */
+export function remessoFor(config: Pick<AppConfig, "remesso">, evmAddress: string | undefined): boolean {
+  const r = config.remesso;
+  if (!r) return false;
+  if (r.wallets === "all") return true;
+  return evmAddress !== undefined && r.wallets.includes(getAddress(evmAddress));
 }
 
 /** Whether the wallet with this EVM address gets Solana. */

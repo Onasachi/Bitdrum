@@ -37,7 +37,8 @@ const COSTLY = new Set(["quote_payment", "pay", "fund_wallet", "set_limits", "ad
   "get_balance", "list_deposits", "payment_status", "get_receipt", "confirm_payment", "confirm_action", "confirm_limits", "quote_swap", "swap", "swap_status",
   "find_naira_bank", "naira_sender_details", "naira_verify_identity", "paycrest_verify_identity", "find_usdt_naira_bank", "compare_naira_routes", "quote_usdt_naira_payout", "quote_naira_payout", "naira_payout", "naira_payout_status",
   "quote_bridge", "bridge", "bridge_status", "bill_options", "quote_bill", "pay_bill", "bill_status",
-  "check_solana_token", "quote_solana_swap", "solana_swap", "solana_swap_status", "quote_solana_send", "solana_send", "solana_send_status"]);
+  "check_solana_token", "quote_solana_swap", "solana_swap", "solana_swap_status", "quote_solana_send", "solana_send", "solana_send_status",
+  "quote_schedule", "create_schedule", "schedule_status", "cancel_schedule"]);
 const CALLS_PER_MINUTE = 120;
 const COSTLY_PER_MINUTE = 30;
 
@@ -58,6 +59,7 @@ export function createServer(rt: Runtime): McpServer {
   const bills = rt.service.hasBills();
   const solana = Boolean(rt.config.solana);
   const stellar = Boolean(rt.config.stellar && rt.config.bridge);
+  const remesso = rt.service.hasRemesso();
   const server = new McpServer(
     { name: "bitdrum", version: "0.1.0" },
     {
@@ -73,6 +75,9 @@ export function createServer(rt: Runtime): McpServer {
           : "") +
         (stellar
           ? "For Stellar USDC, the wallet has its own Stellar address (fund_wallet method stellar), which takes USDC from any Stellar wallet or exchange with no memo; quote_bridge from stellar moves it as USDT for a Naira payout: to bsc for the Busha route (no passport needed; Bitdrum sends the BNB for fees and charges it in the move), or to celo for the Paycrest route (its ID check with Self needs a passport). "
+          : "") +
+        (remesso
+          ? "For a payment that repeats (rent, school fees, an allowance), quote_schedule then create_schedule set up a Remesso schedule from the wallet's USDT on Celo: the human approves once, and Remesso's agent pays each one when due. schedule_status lists them; cancel_schedule stops one. Bitdrum takes no fee on Remesso. "
           : "") +
         "get_receipt gives any finished transaction's receipt again. " +
         "If the user is new, asks for help, a menu, a tutorial, or what Bitdrum can do, call get_started and present its menu. " +
@@ -516,6 +521,57 @@ export function createServer(rt: Runtime): McpServer {
       { payout_id: z.string().optional() },
       (a) => s.nairaPayoutStatus(a.payout_id),
       { readOnlyHint: true },
+    );
+  }
+
+  if (s.hasRemesso()) {
+    tool(
+      "quote_schedule",
+      "Price a scheduled payment through Remesso, paid from this wallet's USDT on Celo: a fixed amount to one Celo address, every week, fortnight, month or quarter, for a set number of payments (rent, school fees, an allowance). " +
+        "Remesso's contract takes 0.25% of each payment; Bitdrum takes nothing. Each payment is 1 to 1,000 USDT. Checks the contract would accept it. Signs nothing and moves nothing. " +
+        "Returns a schedule_quote_id for create_schedule.",
+      {
+        to: z.string().min(42).max(42).describe("The recipient's Celo address (0x…)"),
+        amount: z.number().positive().optional().describe("USDT that leaves this wallet each payment. Give this or receive"),
+        receive: z.number().positive().optional().describe("USDT the recipient gets each payment, after Remesso's fee. Give this or amount"),
+        every: z.enum(["week", "fortnight", "month", "quarter"]).describe("How often: a month is 30 days, a quarter 90"),
+        payments: z.number().int().min(1).max(520).describe("How many payments in all"),
+        first_payment_at: z.string().datetime().optional().describe("When the first payment is due, ISO 8601. Default: within minutes of creating it"),
+      },
+      (a) =>
+        s.quoteSchedule({
+          to: a.to,
+          ...(a.amount !== undefined ? { amount: a.amount } : {}),
+          ...(a.receive !== undefined ? { receive: a.receive } : {}),
+          every: a.every,
+          runs: a.payments,
+          ...(a.first_payment_at ? { firstRunAt: Math.floor(Date.parse(a.first_payment_at) / 1000) } : {}),
+        }),
+      { readOnlyHint: true },
+    );
+    tool(
+      "create_schedule",
+      "Create a quoted Remesso schedule. The human always approves it, seeing the recipient, the amount, how often and how many payments. " +
+        "It signs two Celo transactions: an allowance of the total to Remesso's contract, then the schedule. After that Remesso's agent sends each payment when due, without asking again; the contract fixes the recipient, amount and cadence. " +
+        `Its result includes \`receipt\` once the schedule exists: show it to the human. ${SAFETY}`,
+      { schedule_quote_id: z.string().describe("From quote_schedule") },
+      (a) => s.createSchedule(a.schedule_quote_id, ctx()),
+      { destructiveHint: true },
+    );
+    tool(
+      "schedule_status",
+      "Remesso schedules: with a schedule_quote_id (rs_…), how its creation stands (and finishes one that was interrupted); with a schedule number, that schedule on-chain; " +
+        "without an id, every schedule this wallet has on Remesso, with payments made and the next one due.",
+      { id: z.string().max(40).optional().describe("A schedule_quote_id (rs_…) or a Remesso schedule number") },
+      (a) => s.scheduleStatus(a.id),
+      { readOnlyHint: true },
+    );
+    tool(
+      "cancel_schedule",
+      "Cancel one of this wallet's Remesso schedules for good: no further payments go out. The human approves it with their passkey; it costs a small Celo network fee.",
+      { schedule_id: z.string().max(12).describe("The Remesso schedule number, from schedule_status") },
+      (a) => s.cancelSchedule(a.schedule_id, ctx()),
+      { destructiveHint: true },
     );
   }
 
