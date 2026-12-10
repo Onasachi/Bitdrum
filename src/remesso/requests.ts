@@ -32,6 +32,8 @@ export interface RemessoRequest {
   from?: string;
   note?: string;
   answered: boolean;
+  /** Remesso's account of the payment: its schedule and transactions, still to be checked on-chain. */
+  payment?: { state: string; scheduleId: string | null; txs: string[] };
 }
 
 /** A requester's free text, cut short and stripped of control characters. */
@@ -63,6 +65,15 @@ function parseRequest(raw: Record<string, any>): RemessoRequest {
     ...(text(raw.from, 40) ? { from: text(raw.from, 40) } : {}),
     ...(text(raw.note, 120) ? { note: text(raw.note, 120) } : {}),
     answered: Boolean(raw.payment),
+    ...(raw.payment && typeof raw.payment === "object"
+      ? {
+          payment: {
+            state: String(raw.payment.state),
+            scheduleId: raw.payment.schedule && /^\d{1,12}$/.test(String(raw.payment.schedule.id)) && getAddress(String(raw.payment.schedule.contract)) === REMESSO_EXECUTOR ? String(raw.payment.schedule.id) : null,
+            txs: Array.isArray(raw.payment.txs) ? raw.payment.txs.map((t: { txHash?: unknown }) => String(t?.txHash)).filter((h: string) => /^0x[0-9a-fA-F]{64}$/.test(h)).slice(0, 50) : [],
+          },
+        }
+      : {}),
   };
 }
 

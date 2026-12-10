@@ -27,7 +27,9 @@ import type { SolanaSwapNotReady, SolanaSwapPlan, SolanaSwaps } from "./solana/s
 import { solanaBalanceView, solanaNotReadyView, solanaSendPlan, solanaSendPrompt, solanaSendReceipt, solanaSendRow, solanaSendView, solanaSwapPlan, solanaSwapPrompt, solanaSwapReceipt, solanaSwapRow, solanaSwapView } from "./solana/service.js";
 import { WSOL_MINT } from "./solana/tx.js";
 import type { RemessoScheduleRow } from "./db/index.js";
-import { REMESSO_EXECUTOR, SCHEDULE_TOKEN, approveData, cancelScheduleData, createScheduleData, executorRules, getSchedule, scheduleExpiry, scheduleIdFromLogs, scheduleTerms, schedulesOf, usdtText, type ScheduleInput, type ScheduleTerms } from "./remesso/schedules.js";
+import { getAddress, hexlify } from "ethers";
+import { CADENCES, INVOICE_DOMAIN } from "remesso-sdk";
+import { REMESSO_EXECUTOR, SCHEDULE_TOKEN, cadenceOf as cadenceText, runPaidTo, usdtUnitsOf, approveData, cancelScheduleData, createScheduleData, executorRules, getSchedule, scheduleExpiry, scheduleIdFromLogs, scheduleTerms, schedulesOf, usdtText, type ScheduleInput, type ScheduleTerms } from "./remesso/schedules.js";
 import { cancelPrompt, onChainView, requestView, schedulePrompt, scheduleReceipt, scheduleView } from "./remesso/views.js";
 import { RemessoRequests, checkInvoice, invoiceTerms, requestTerms, type FetchLike, type RequestTerms } from "./remesso/requests.js";
 
@@ -2657,6 +2659,108 @@ export class PaymentService {
       } else throw new UserError("Give request_id (from payment_requests) or invoice.");
       const out = await this.quoteScheduleRow(r, { to: terms.to, receive: Number(terms.receiveUnits) / 1e6, intervalSecs: terms.intervalSecs, runs: terms.runs }, terms);
       return { ...out, next: "Read the recipient address, the amount and who asked back to the human, then call create_schedule with this schedule_quote_id to pay it. They approve with their passkey." };
+    });
+  }
+
+  /**
+   * Asks a Celo wallet to pay this one through Remesso, once or on a
+   * schedule, and gives the link that opens their payment form. Free; moves
+   * nothing. With `invoice`, also signs the exact terms so the payer can
+   * check them; a signature authorizes terms, never a transfer.
+   */
+  async requestPayment(input: { payer: string; amount: number; every?: keyof typeof CADENCES; runs?: number; from?: string; note?: string; invoice?: boolean; expiresInHours?: number }) {
+    return this.operation(async () => {
+      const r = await this.remessoWallet();
+      let payer: string;
+      try {
+        payer = getAddress(input.payer.trim());
+      } catch {
+        throw new UserError("The payer must be a Celo (EVM) address starting 0x.");
+      }
+      if (payer === r.evm.address) throw new UserError("That's this wallet's own address.");
+      const units = usdtUnitsOf(input.amount);
+      if (units < 1_000_000n || units > 1_000_000_000n) throw new UserError("Remesso payments are 1 to 1,000 USDT each.");
+      const recurring = input.every !== undefined || (input.runs ?? 1) > 1;
+      if (input.invoice && recurring) throw new UserError("An invoice is for one exact payment; ask for a recurring one without invoice.");
+      if (recurring && (!input.every || !input.runs || input.runs < 2)) throw new UserError("A recurring request needs both every and payments (2 or more).");
+      const clean = (v: string | undefined, max: number) => v?.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) || undefined;
+      const amount = usdtText(units);
+      const api = this.remessoApi();
+      const out = await api.create({
+        payer, to: r.evm.address, amount,
+        ...(recurring ? { every: input.every!, runs: input.runs! } : { runs: 1 }),
+        ...(clean(input.from, 40) ? { from: clean(input.from, 40)! } : {}),
+        ...(clean(input.note, 120) ? { note: clean(input.note, 120)! } : {}),
+      });
+      let invoice: unknown;
+      if (input.invoice) {
+        const at = now();
+        const hours = input.expiresInHours ?? 72;
+        if (!Number.isFinite(hours) || hours < 1 || hours > 24 * 30) throw new UserError("An invoice expires in 1 hour to 30 days.");
+        invoice = await r.evm.signRemessoInvoice({
+          version: 1,
+          domain: { ...INVOICE_DOMAIN },
+          message: {
+            issuer: r.evm.address as `0x${string}`, payer: payer as `0x${string}`, recipient: r.evm.address as `0x${string}`, token: getAddress(SCHEDULE_TOKEN.address) as `0x${string}`,
+            amount: units.toString(), orderId: `bitdrum-${out.id.slice(0, 8)}`, nonce: hexlify(crypto.randomBytes(32)) as `0x${string}`,
+            issuedAt: at, expiresAt: at + Math.round(hours * 3600), requestId: out.id,
+          },
+        });
+      }
+      this.deps.store.insertRemessoAsk({
+        id: out.id, kind: invoice ? "invoice" : "request", payer, amount_units: units.toString(),
+        interval_secs: recurring ? CADENCES[input.every!] : null, runs: recurring ? input.runs! : 1, link: out.link,
+        invoice: invoice ? JSON.stringify(invoice) : null, created_at: now(),
+      });
+      return {
+        request_id: out.id,
+        status: out.status,
+        payer,
+        pay_to: r.evm.address,
+        amount: `${amount} USDT${recurring ? ` ${cadenceText(CADENCES[input.every!])}, ${input.runs} payments` : ""}`,
+        link: out.link,
+        ...(invoice ? { invoice } : {}),
+        bitdrum_fee: "none",
+        note: `Give the payer ${invoice ? "the link or the invoice JSON" : "the link"}: it shows in their Remesso app and opens their payment form. The payer adds Remesso's 0.25% fee on top, so this wallet receives ${amount} USDT${recurring ? " each time" : ""}. Check it with check_request.`,
+      };
+    });
+  }
+
+  /**
+   * Whether a request this wallet sent has been paid. Remesso's account of it
+   * is checked against Celo: each payment counts only if its transaction's
+   * own RunExecuted log paid this wallet from the schedule that answered it.
+   */
+  async checkRequest(id?: string) {
+    return this.operation(async () => {
+      const r = await this.remessoWallet();
+      const { store } = this.deps;
+      if (!id) {
+        return { requests: store.listRemessoAsks(20).map((a) => ({ request_id: a.id, kind: a.kind, payer: a.payer, amount: `${usdtText(a.amount_units)} USDT`, link: a.link, created_at: new Date(a.created_at * 1000).toISOString() })) };
+      }
+      const req = await this.remessoApi().status(id);
+      if (req.to !== r.evm.address) throw new UserError("That request doesn't pay this wallet.");
+      const paid: Array<{ amount: string; transaction: string; schedule_id: string }> = [];
+      const unconfirmed: string[] = [];
+      let total = 0n;
+      for (const tx of new Set(req.payment?.txs ?? [])) {
+        const run = await runPaidTo(r.rpc, tx, req.payment?.scheduleId ?? null, r.evm.address);
+        if (run && run.from === req.payer) {
+          total += run.amountOut;
+          paid.push({ amount: `${usdtText(run.amountOut)} USDT`, transaction: `https://celoscan.io/tx/${tx}`, schedule_id: run.scheduleId });
+        } else unconfirmed.push(tx);
+      }
+      return {
+        request_id: req.id,
+        status: req.status,
+        payer: req.payer,
+        asked: req.receiveUnits !== undefined ? `${usdtText(req.receiveUnits)} USDT` : "no amount named",
+        ...(req.payment?.scheduleId ? { answered_by_schedule: req.payment.scheduleId } : {}),
+        paid_on_chain: paid,
+        received_in_all: `${usdtText(total)} USDT`,
+        ...(unconfirmed.length ? { not_confirmed: `${unconfirmed.length} payment(s) Remesso reports couldn't be confirmed on Celo yet, so they aren't counted.` } : {}),
+        note: paid.length ? "Each payment above was read from its own transaction on Celo." : req.payment ? "Answered, but no payment has reached this wallet yet." : "Not answered yet.",
+      };
     });
   }
 

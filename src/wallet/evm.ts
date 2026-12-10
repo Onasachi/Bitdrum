@@ -6,6 +6,7 @@ import { UserError, errorMessage } from "../errors.js";
 import { CIP64_TYPE, cip64Unsigned, parseCip64, signCip64, type Cip64Tx } from "./celo-tx.js";
 import { EVM_CHAINS, OP_GAS_PRICE_ORACLE, withVariants, type EvmChain } from "./evm-chains.js";
 import type { EvmUsdtChainBalance, FeeChoice, WalletSeed } from "./types.js";
+import { INVOICE_DOMAIN, INVOICE_TYPES, invoiceTypedData, type SignedInvoice, type UnsignedInvoice } from "remesso-sdk";
 
 /**
  * A USDT balance on EVM chains through Tether's WDK (`@tetherto/wdk-wallet-evm`).
@@ -816,6 +817,23 @@ export class EvmUsdt {
       message: { taker: this.address, chainId, nonce, issuedAt },
     });
     return { nonce, issuedAt, signature };
+  }
+
+  /**
+   * Signs a Remesso invoice: terms the payer can check, which move nothing.
+   * Only in Remesso's invoice domain, and only one that pays this wallet.
+   */
+  async signRemessoInvoice(invoice: UnsignedInvoice): Promise<SignedInvoice> {
+    const typed = invoiceTypedData(invoice);
+    const m = invoice.message;
+    if (getAddress(m.issuer) !== this.address || getAddress(m.recipient) !== this.address) throw new Error("A Remesso invoice signed here must pay this wallet.");
+    if (typed.domain.name !== INVOICE_DOMAIN.name || getAddress(typed.domain.verifyingContract) !== getAddress(INVOICE_DOMAIN.verifyingContract)) throw new Error("Not Remesso's invoice domain.");
+    const signature = await this.signer.signTypedData({
+      domain: { ...typed.domain },
+      types: { Invoice: INVOICE_TYPES.Invoice.map((f) => ({ ...f })) },
+      message: typed.message as unknown as Record<string, unknown>,
+    });
+    return { ...invoice, signature: signature as `0x${string}` };
   }
 
   /** The calldata of a journaled transaction. */

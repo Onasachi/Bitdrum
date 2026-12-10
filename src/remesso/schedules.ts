@@ -197,3 +197,28 @@ export const cadenceOf = (secs: number): string => {
   const named = CADENCE_NAMES.find((c) => CADENCES[c] === secs);
   return named ? `every ${named}` : `every ${Math.round(secs / 86_400)} days`;
 };
+
+/**
+ * What a Remesso run paid this wallet, read from the transaction's own
+ * RunExecuted log on Celo: nothing Remesso's API says is taken on trust.
+ */
+export async function runPaidTo(rpc: EvmRpc, txHash: string, scheduleId: string | null, to: string): Promise<{ amountOut: bigint; scheduleId: string; from: string } | undefined> {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) return undefined;
+  const receipt = await rpc.receipt(txHash);
+  if (!receipt || receipt.status !== 1) return undefined;
+  for (const log of receipt.logs ?? []) {
+    if (getAddress(log.address) !== REMESSO_EXECUTOR) continue;
+    let parsed;
+    try {
+      parsed = EXECUTOR_IFACE.parseLog(log);
+    } catch {
+      continue;
+    }
+    if (parsed?.name !== "RunExecuted") continue;
+    const id = BigInt(parsed.args.id as bigint).toString();
+    if (getAddress(parsed.args.destination as string) !== getAddress(to)) continue;
+    if (scheduleId !== null && id !== scheduleId) continue;
+    return { amountOut: BigInt(parsed.args.amountOut as bigint), scheduleId: id, from: getAddress(parsed.args.sender as string) };
+  }
+  return undefined;
+}

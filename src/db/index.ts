@@ -164,6 +164,22 @@ export interface RemessoScheduleRow {
   finished_at: number | null;
 }
 
+/** A Remesso payment request (or invoice) this wallet sent, asking to be paid. */
+export interface RemessoAskRow {
+  /** Remesso's request id. */
+  id: string;
+  kind: "request" | "invoice";
+  payer: string;
+  /** What this wallet should receive per payment, in USDT units. */
+  amount_units: string;
+  interval_secs: number | null;
+  runs: number | null;
+  link: string;
+  /** The signed invoice, JSON, to give the payer. */
+  invoice: string | null;
+  created_at: number;
+}
+
 /** A payout from USDT is `moving` it to BNB Smart Chain, then `swapping` it to cNGN, before it books. */
 export type NairaPayoutStatus = "quoted" | "awaiting_approval" | "moving" | "swapping" | "booking" | "sending" | "processing" | "refund_pending" | "completed" | "refunded" | "cancelled" | "failed" | "expired";
 
@@ -669,6 +685,17 @@ CREATE TABLE IF NOT EXISTS remesso_schedules (
   finished_at     INTEGER
 );
 CREATE INDEX IF NOT EXISTS remesso_schedules_status ON remesso_schedules(status);
+CREATE TABLE IF NOT EXISTS remesso_asks (
+  id            TEXT PRIMARY KEY,
+  kind          TEXT NOT NULL,
+  payer         TEXT NOT NULL,
+  amount_units  TEXT NOT NULL,
+  interval_secs INTEGER,
+  runs          INTEGER,
+  link          TEXT NOT NULL,
+  invoice       TEXT,
+  created_at    INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS bridges (
   id                   TEXT PRIMARY KEY,
   from_chain           TEXT NOT NULL,
@@ -1062,6 +1089,19 @@ export class Store {
 
   listSolanaSwaps(limit: number): SolanaSwapRow[] {
     return this.db.prepare("SELECT * FROM solana_swaps WHERE status != 'quoted' ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as SolanaSwapRow[];
+  }
+
+  insertRemessoAsk(r: RemessoAskRow): void {
+    const keys = Object.keys(r);
+    this.db.prepare(`INSERT INTO remesso_asks (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(r);
+  }
+
+  getRemessoAsk(id: string): RemessoAskRow | undefined {
+    return this.db.prepare("SELECT * FROM remesso_asks WHERE id = ?").get(id) as RemessoAskRow | undefined;
+  }
+
+  listRemessoAsks(limit: number): RemessoAskRow[] {
+    return this.db.prepare("SELECT * FROM remesso_asks ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit) as RemessoAskRow[];
   }
 
   insertRemessoSchedule(r: RemessoScheduleRow): void {
