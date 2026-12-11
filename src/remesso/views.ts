@@ -1,8 +1,8 @@
-/** What the agent and the human see of Remesso schedules: views, the approval screen and the receipt. */
+/** What the agent and the human see of Remesso payments: views, the approval screen and the receipt. */
 import type { RemessoScheduleRow, X402Row } from "../db/index.js";
 import type { Prompt } from "../passkey/bridge.js";
 import { gasText } from "../wallet/evm.js";
-import type { RemessoRequest } from "./requests.js";
+import { isOneOff, type RemessoRequest } from "./requests.js";
 import { cadenceOf, usdtText, type OnChainSchedule } from "./schedules.js";
 
 const iso = (ts: number) => new Date(ts * 1000).toISOString();
@@ -10,12 +10,8 @@ const celoscan = (tx: string) => `https://celoscan.io/tx/${tx}`;
 const usdt = (units: bigint | string) => `${usdtText(units)} USDT`;
 const pct = (bps: number) => `${bps / 100}%`;
 
-function firstText(r: Pick<RemessoScheduleRow, "first_run_at">): string {
-  return r.first_run_at ? iso(r.first_run_at) : "as soon as the schedule is created (within minutes)";
-}
-
-const oneOff = (r: Pick<RemessoScheduleRow, "runs" | "request_id">) => r.runs === 1 && r.request_id !== null;
-const howOften = (r: RemessoScheduleRow) => (oneOff(r) ? "once" : cadenceOf(r.interval_secs));
+/** From before Remesso stopped sending payments itself: its executor ran these schedules. */
+const legacy = (r: RemessoScheduleRow) => r.run_max_fee === null;
 
 /** Who asked and why, in their own words, marked as theirs. */
 function askedRows(r: RemessoScheduleRow): Array<{ label: string; value: string }> {
@@ -26,61 +22,61 @@ function askedRows(r: RemessoScheduleRow): Array<{ label: string; value: string 
   ];
 }
 
-const feeText = (r: RemessoScheduleRow) => `at most ${gasText(BigInt(r.approve_max_fee) + BigInt(r.create_max_fee))} ${r.fee_asset} for the two transactions, paid from this wallet`;
+const maxFee = (r: RemessoScheduleRow) => BigInt(r.approve_max_fee) + BigInt(r.create_max_fee) + BigInt(r.run_max_fee ?? 0);
+const feeText = (r: RemessoScheduleRow) => `at most ${gasText(maxFee(r))} ${r.fee_asset} for the ${legacy(r) ? "two" : "three"} transactions, paid from this wallet`;
+
+const STATUS_TEXT: Partial<Record<RemessoScheduleRow["status"], string>> = {
+  creating: "setting up the payment on Remesso's contract",
+  linking: "linking the payment to its request on Remesso",
+  allowing: "approving the amount for Remesso's contract",
+  running: "sending the payment",
+  cancelling: "cancelling a payment that couldn't be sent, so nothing is paid later",
+};
 
 export function scheduleView(r: RemessoScheduleRow) {
   return {
-    schedule_quote_id: r.id,
+    payment_id: r.id,
     status: r.status,
+    ...(STATUS_TEXT[r.status] ? { step: STATUS_TEXT[r.status] } : {}),
     chain: "celo",
     to: r.recipient,
-    each_payment: usdt(r.amount_units),
-    recipient_gets_each: usdt(r.receive_units),
-    remesso_fee: `${pct(r.fee_bps)} of each payment, taken by Remesso's contract`,
+    you_pay: usdt(r.amount_units),
+    recipient_gets: usdt(r.receive_units),
+    remesso_fee: `${pct(r.fee_bps)}, taken by Remesso's contract`,
     bitdrum_fee: "none",
-    cadence: howOften(r),
-    payments: r.runs,
+    ...(legacy(r) && r.runs > 1 ? { cadence: cadenceOf(r.interval_secs), payments: r.runs } : {}),
     ...(r.request_id ? { request_id: r.request_id } : {}),
     ...(r.invoice_id ? { invoice_id: r.invoice_id } : {}),
     ...(r.requester ? { asked_by: r.requester } : {}),
     ...(r.request_note ? { their_note: r.request_note } : {}),
-    ...(r.request_answer ? { request: `answered on Remesso (${r.request_answer})` } : r.request_id && r.status === "active" ? { request: "not yet linked on Remesso: schedule_status retries" } : {}),
-    total_at_most: usdt(r.total_units),
-    first_payment: firstText(r),
+    ...(r.request_answer ? { request: `linked on Remesso (${r.request_answer})` } : {}),
     network_fee: feeText(r),
     ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
     ...(r.schedule_id ? { schedule_id: r.schedule_id } : {}),
-    ...(r.approve_tx ? { approve_transaction: celoscan(r.approve_tx) } : {}),
-    ...(r.create_tx ? { create_transaction: celoscan(r.create_tx) } : {}),
+    ...(r.create_tx ? { schedule_transaction: celoscan(r.create_tx) } : {}),
+    ...(r.approve_tx ? { allowance_transaction: celoscan(r.approve_tx) } : {}),
+    ...(r.run_tx ? { payment_transaction: celoscan(r.run_tx) } : {}),
+    ...(r.cancel_tx ? { cancel_transaction: celoscan(r.cancel_tx) } : {}),
     ...(r.error ? { error: r.error } : {}),
   };
 }
 
 /** The approval screen, from Bitdrum's own record. */
 export function schedulePrompt(r: RemessoScheduleRow): Prompt {
-  const once = oneOff(r);
   return {
-    title: r.invoice_id ? "Pay this Remesso invoice?" : r.request_id ? "Pay this Remesso request?" : "Set up a scheduled payment with Remesso?",
+    title: r.invoice_id ? "Pay this Remesso invoice?" : r.request_id ? "Pay this Remesso request?" : "Pay with Remesso?",
     rows: [
       ...askedRows(r),
-      { label: once ? "You pay" : "Each payment", value: `${usdt(r.amount_units)} (the recipient gets ${usdt(r.receive_units)})` },
-      ...(once
-        ? [{ label: "When", value: "once, within minutes, sent by Remesso's agent" }]
-        : [
-            { label: "How often", value: cadenceOf(r.interval_secs) },
-            { label: "Payments", value: `${r.runs}, ${usdt(r.total_units)} in all` },
-            { label: "First payment", value: firstText(r) },
-          ]),
+      { label: "You pay", value: `${usdt(r.amount_units)} (the recipient gets ${usdt(r.receive_units)})` },
+      { label: "When", value: "now, once" },
       { label: "To", value: r.recipient },
       { label: "Network", value: "Celo" },
-      { label: "Fees", value: `Remesso ${pct(r.fee_bps)} of each payment; Bitdrum none` },
+      { label: "Fees", value: `Remesso ${pct(r.fee_bps)}; Bitdrum none` },
       { label: "Network fee", value: feeText(r) },
     ],
     detail: [
-      once
-        ? `You sign two transactions now: an allowance of ${usdt(r.total_units)} to Remesso's contract, and a one-payment schedule that Remesso's agent sends within minutes.`
-        : `You sign two transactions now: an allowance of ${usdt(r.total_units)} to Remesso's contract, and the schedule. Remesso's agent then sends each payment when it's due, without asking again.`,
-      "The contract fixes the recipient, the amount and how often: nobody, Remesso included, can change them. You can cancel at any time with cancel_schedule.",
+      `You sign three Celo transactions now: the payment's terms on Remesso's contract, an allowance of ${usdt(r.amount_units)} to it, and the payment itself, sent from this wallet at once.`,
+      "If the payment can't be sent, Bitdrum cancels it, so nothing is paid later.",
       "Remesso's contracts are live on Celo and have not been audited by a person. Check the address with the recipient: payments can't be reversed.",
     ],
     action: "Approve with passkey",
@@ -129,38 +125,37 @@ function receiptText(title: string, rows: ReadonlyArray<ReceiptRow | false | nul
 
 export function scheduleReceipt(r: RemessoScheduleRow) {
   const text = receiptText(
-    "Bitdrum scheduled payment receipt (Remesso)",
+    "Bitdrum Remesso payment receipt",
     [
       ["Quote ID", r.id],
       r.schedule_id && ["Remesso schedule", `#${r.schedule_id}`],
       ["Network", "Celo"],
-      ["Each payment", `${usdt(r.amount_units)}, recipient gets ${usdt(r.receive_units)}`],
-      ["How often", howOften(r)],
+      ["You paid", usdt(r.amount_units)],
+      ["Recipient got", usdt(r.receive_units)],
       r.request_id && ["Remesso request", r.request_id],
       r.invoice_id && ["Invoice", r.invoice_id],
-      ["Payments", `${r.runs}, ${usdt(r.total_units)} in all`],
-      ["First payment", firstText(r)],
       ["To", r.recipient],
-      ["Fees", `Remesso ${pct(r.fee_bps)} of each payment; Bitdrum none`],
-      r.approve_tx && ["Allowance tx", celoscan(r.approve_tx)],
+      ["Fees", `Remesso ${pct(r.fee_bps)}; Bitdrum none`],
       r.create_tx && ["Schedule tx", celoscan(r.create_tx)],
-      ["Created at", iso(r.finished_at ?? r.updated_at)],
+      r.approve_tx && ["Allowance tx", celoscan(r.approve_tx)],
+      r.run_tx && ["Payment tx", celoscan(r.run_tx)],
+      ["Paid at", iso(r.finished_at ?? r.updated_at)],
       ["Approved by", r.approval ? `human (${r.approval})` : "human"],
     ],
-    ["Remesso's agent sends each payment when it's due. Cancel with cancel_schedule."],
+    [legacy(r) ? "Remesso's agent sent this payment." : "Sent from this wallet, once: nothing more will be paid on this schedule."],
   );
   return { schedule_id: r.schedule_id, text };
 }
 
 export function requestView(r: RemessoRequest) {
-  const oneOff = r.intervalSecs === null && (r.runs === null || r.runs === 1);
+  const oneOff = isOneOff(r);
   return {
     request_id: r.id,
     status: r.status,
     pay_to: r.to,
     amount: r.receiveUnits !== undefined ? `${usdt(r.receiveUnits)}${oneOff ? "" : " each payment"}` : "not named: the human chooses",
     ...(r.token ? { token: r.token } : {}),
-    ...(oneOff ? { cadence: "once" } : { cadence: r.intervalSecs ? cadenceOf(r.intervalSecs) : "unspecified", payments: r.runs ?? "unspecified" }),
+    ...(oneOff ? { cadence: "once" } : { cadence: r.intervalSecs ? cadenceOf(r.intervalSecs) : "unspecified", payments: r.runs ?? "unspecified", bitdrum: "recurring: Bitdrum can't pay it" }),
     ...(r.from ? { asked_by: r.from } : {}),
     ...(r.note ? { their_note: r.note } : {}),
   };

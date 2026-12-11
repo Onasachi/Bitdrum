@@ -1,20 +1,18 @@
 /**
  * Remesso's payment requests ("please pay me") and the signed invoices built
- * on them. A request is answered by a schedule from the wallet it was sent
- * to: for a one-off request, one payment that is due at once, which Remesso's
- * agent sends within minutes. Everything Remesso's API returns was written
- * by whoever asked, so it is checked here and shown to the human as theirs.
+ * on them. A request is answered by a one-payment schedule from the wallet it
+ * was sent to, linked to the request before that wallet runs it. Bitdrum pays
+ * and asks for one-off payments only: Remesso no longer sends recurring ones
+ * by itself. Everything Remesso's API returns was written by whoever asked,
+ * so it is checked here and shown to the human as theirs.
  */
 import { TypedDataEncoder, getAddress, verifyTypedData } from "ethers";
-import { CADENCES, deployment, findToken, invoiceTypedData, type SignedInvoice } from "remesso-sdk";
+import { deployment, findToken, invoiceTypedData, type SignedInvoice } from "remesso-sdk";
 import { UserError, errorMessage } from "../errors.js";
 import { REMESSO_EXECUTOR, SCHEDULE_TOKEN, usdtUnitsOf } from "./schedules.js";
 
 const REQUEST_URL = deployment.functions["request-payment"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-/** A one-off payment still needs an interval on-chain; it runs once. */
-export const ONE_OFF_INTERVAL = CADENCES.week;
-
 export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
 
 export interface RemessoRequest {
@@ -123,6 +121,29 @@ export class RemessoRequests {
   }
 
   /**
+   * Tells Remesso about a schedule just created, so it's seen in seconds.
+   * Safe to repeat; retries while Remesso's node hasn't seen it yet.
+   */
+  async notify(scheduleId: string, waitMs = 30_000, sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))): Promise<void> {
+    const until = Date.now() + waitMs;
+    for (let wait = 2_000; ; wait = Math.min(wait * 2, 8_000)) {
+      try {
+        await this.post({ action: "notify", schedule: scheduleId });
+        return;
+      } catch (err) {
+        const status = (err as { status?: number }).status ?? 0;
+        if (!(status === 404 || status >= 500) || Date.now() + wait > until) throw err;
+        await sleep(wait);
+      }
+    }
+  }
+
+  /** Records a signed invoice with Remesso, so the payment that settles it names it. Idempotent. */
+  async registerInvoice(invoice: unknown): Promise<void> {
+    await this.post({ action: "invoice", invoice });
+  }
+
+  /**
    * Tells Remesso which schedule answers a request. Its indexer may not have
    * seen a schedule seconds old, so this retries for up to `waitMs`.
    */
@@ -141,25 +162,22 @@ export class RemessoRequests {
     }
   }
 
-  /** Ask `payer` to pay `to`. Free; returns the request and the link that opens the payer's form. */
-  async create(input: { payer: string; to: string; amount: string; every?: string; runs?: number; from?: string; note?: string }): Promise<{ id: string; link: string; status: string }> {
+  /** Ask `payer` to pay `to` once. Free; returns the request and the link that opens the payer's form. */
+  async create(input: { payer: string; to: string; amount: string; from?: string; note?: string }): Promise<{ id: string; link: string; status: string }> {
     const out = await this.post<{ id: string; link: string; status: string }>({
-      payer: getAddress(input.payer), to: getAddress(input.to), amount: input.amount, token: "USDT",
-      ...(input.every ? { every: input.every } : {}), ...(input.runs ? { runs: input.runs } : {}),
+      payer: getAddress(input.payer), to: getAddress(input.to), amount: input.amount, token: "USDT", runs: 1,
       ...(input.from ? { from: input.from } : {}), ...(input.note ? { note: input.note } : {}),
     });
     return { id: requestId(out.id), link: String(out.link), status: String(out.status) };
   }
 }
 
-/** What a request asks this wallet to pay, as schedule terms Bitdrum can quote. */
+/** What a request asks this wallet to pay, as one payment Bitdrum can quote. */
 export interface RequestTerms {
   requestId: string;
   to: string;
   receiveUnits: bigint;
-  intervalSecs: number;
-  runs: number;
-  /** The schedule must expire before this (an invoice's own expiry). */
+  /** The payment must land before this (an invoice's own expiry). */
   expiresBy?: number;
   invoiceId?: string;
   orderId?: string;
@@ -167,7 +185,10 @@ export interface RequestTerms {
   note?: string;
 }
 
-/** Checks a request is this wallet's to pay now, in USDT. */
+/** A request for one payment, not a schedule. */
+export const isOneOff = (r: Pick<RemessoRequest, "intervalSecs" | "runs">): boolean => r.intervalSecs === null && (r.runs === null || r.runs === 1);
+
+/** Checks a request is this wallet's to pay now, once, in USDT. */
 export function requestTerms(r: RemessoRequest, owner: string, amountIfNone?: number): RequestTerms {
   if (getAddress(r.payer) !== getAddress(owner)) throw new UserError("This request was sent to another wallet, not this one.");
   if (r.answered || r.status !== "pending") throw new UserError(`This request is ${r.status === "pending" ? "already answered" : r.status}, so there's nothing to pay.`);
@@ -181,12 +202,10 @@ export function requestTerms(r: RemessoRequest, owner: string, amountIfNone?: nu
   } else if (amountIfNone !== undefined && usdtUnitsOf(amountIfNone) !== receiveUnits) {
     throw new UserError("This request names its own amount; it can't be paid with a different one.");
   }
-  const oneOff = r.intervalSecs === null && (r.runs === null || r.runs === 1);
-  const intervalSecs = oneOff ? ONE_OFF_INTERVAL : (r.intervalSecs ?? ONE_OFF_INTERVAL);
-  if (!Number.isSafeInteger(intervalSecs) || intervalSecs < 3_600) throw new UserError("This request's cadence is shorter than Remesso allows.");
-  const runs = oneOff ? 1 : (r.runs ?? 0);
-  if (!Number.isSafeInteger(runs) || runs < 1 || runs > 520) throw new UserError("This request doesn't say how many payments: Remesso needs a number from 1 to 520.");
-  return { requestId: r.id, to: r.to, receiveUnits, intervalSecs, runs, ...(r.from ? { from: r.from } : {}), ...(r.note ? { note: r.note } : {}) };
+  if (!isOneOff(r)) {
+    throw new UserError("This request asks for recurring payments. Bitdrum pays Remesso requests one payment at a time only, so ask the requester for a one-off request.");
+  }
+  return { requestId: r.id, to: r.to, receiveUnits, ...(r.from ? { from: r.from } : {}), ...(r.note ? { note: r.note } : {}) };
 }
 
 /**
@@ -232,7 +251,7 @@ export function invoiceTerms(inv: SignedInvoice, id: string, r: RemessoRequest, 
   const m = inv.message;
   if (r.id !== m.requestId) throw new UserError("Remesso returned a different request from the one this invoice names.");
   const t = requestTerms(r, owner);
-  if (t.to !== getAddress(m.recipient) || t.receiveUnits !== BigInt(m.amount) || t.runs !== 1 || r.intervalSecs !== null) {
+  if (t.to !== getAddress(m.recipient) || t.receiveUnits !== BigInt(m.amount)) {
     throw new UserError("This invoice's request asks for something other than the invoice: different recipient, amount or terms. Nothing was paid.");
   }
   return { ...t, expiresBy: m.expiresAt, invoiceId: id, orderId: text(m.orderId, 128)! };

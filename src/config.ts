@@ -71,7 +71,7 @@ export interface AppConfig {
   solana?: { wallets: "all" | string[]; rpc?: string; coingeckoKey?: string; jupiterKey?: string };
   /**
    * Remesso on Celo (BITDRUM_REMESSO: on, or a comma list of EVM addresses):
-   * scheduled payments, payment requests and invoices, and x402. Mainnet,
+   * one-off payments, payment requests and invoices, and x402. Mainnet,
    * with Celo among the EVM chains. Bitdrum takes no fee on any of it.
    */
   remesso?: { wallets: "all" | string[] };

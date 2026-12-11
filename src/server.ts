@@ -38,7 +38,7 @@ const COSTLY = new Set(["quote_payment", "pay", "fund_wallet", "set_limits", "ad
   "find_naira_bank", "naira_sender_details", "naira_verify_identity", "paycrest_verify_identity", "find_usdt_naira_bank", "compare_naira_routes", "quote_usdt_naira_payout", "quote_naira_payout", "naira_payout", "naira_payout_status",
   "quote_bridge", "bridge", "bridge_status", "bill_options", "quote_bill", "pay_bill", "bill_status",
   "check_solana_token", "quote_solana_swap", "solana_swap", "solana_swap_status", "quote_solana_send", "solana_send", "solana_send_status",
-  "quote_schedule", "create_schedule", "schedule_status", "cancel_schedule", "payment_requests", "quote_request_payment", "request_payment", "check_request", "quote_x402", "pay_x402"]);
+  "quote_remesso_payment", "send_remesso_payment", "remesso_payment_status", "cancel_remesso_payment", "payment_requests", "quote_request_payment", "request_payment", "check_request", "quote_x402", "pay_x402"]);
 const CALLS_PER_MINUTE = 120;
 const COSTLY_PER_MINUTE = 30;
 
@@ -77,7 +77,7 @@ export function createServer(rt: Runtime): McpServer {
           ? "For Stellar USDC, the wallet has its own Stellar address (fund_wallet method stellar), which takes USDC from any Stellar wallet or exchange with no memo; quote_bridge from stellar moves it as USDT for a Naira payout: to bsc for the Busha route (no passport needed; Bitdrum sends the BNB for fees and charges it in the move), or to celo for the Paycrest route (its ID check with Self needs a passport). "
           : "") +
         (remesso
-          ? "For a payment that repeats (rent, school fees, an allowance), quote_schedule then create_schedule set up a Remesso schedule from the wallet's USDT on Celo: the human approves once, and Remesso's agent pays each one when due. schedule_status lists them; cancel_schedule stops one. payment_requests shows Remesso requests sent to this wallet; quote_request_payment prices paying one, or a signed Remesso invoice, then create_schedule pays it. request_payment asks another Celo wallet to pay this one (with an optional signed invoice), and check_request confirms payment on-chain. quote_x402 then pay_x402 pay an x402 price in USDT on Celo, with the human's approval each time. Bitdrum takes no fee on Remesso or x402. "
+          ? "quote_remesso_payment then send_remesso_payment pay a Celo address once through Remesso from the wallet's USDT on Celo, sent at once with the human's approval; Remesso no longer sends recurring payments by itself, so Bitdrum has none. remesso_payment_status follows one. payment_requests shows Remesso requests sent to this wallet; quote_request_payment prices paying a one-off one, or a signed Remesso invoice, then send_remesso_payment pays it. request_payment asks another Celo wallet to pay this one once (with an optional signed invoice), and check_request confirms payment on-chain. quote_x402 then pay_x402 pay an x402 price in USDT on Celo, with the human's approval each time. Bitdrum takes no fee on Remesso or x402. "
           : "") +
         "get_receipt gives any finished transaction's receipt again. " +
         "If the user is new, asks for help, a menu, a tutorial, or what Bitdrum can do, call get_started and present its menu. " +
@@ -526,44 +526,33 @@ export function createServer(rt: Runtime): McpServer {
 
   if (s.hasRemesso()) {
     tool(
-      "quote_schedule",
-      "Price a scheduled payment through Remesso, paid from this wallet's USDT on Celo: a fixed amount to one Celo address, every week, fortnight, month or quarter, for a set number of payments (rent, school fees, an allowance). " +
-        "Remesso's contract takes 0.25% of each payment; Bitdrum takes nothing. Each payment is 1 to 1,000 USDT. Checks the contract would accept it. Signs nothing and moves nothing. " +
-        "Returns a schedule_quote_id for create_schedule.",
+      "quote_remesso_payment",
+      "Price one payment through Remesso from this wallet's USDT on Celo to a Celo address, sent at once. " +
+        "Remesso's contract takes 0.25%; Bitdrum takes nothing. A payment is 1 to 1,000 USDT. Remesso no longer sends recurring payments by itself, so there is no schedule: for each later payment, quote again. " +
+        "Checks the contract would accept it. Signs nothing and moves nothing. Returns a payment_id for send_remesso_payment.",
       {
         to: z.string().min(42).max(42).describe("The recipient's Celo address (0x…)"),
-        amount: z.number().positive().optional().describe("USDT that leaves this wallet each payment. Give this or receive"),
-        receive: z.number().positive().optional().describe("USDT the recipient gets each payment, after Remesso's fee. Give this or amount"),
-        every: z.enum(["week", "fortnight", "month", "quarter"]).describe("How often: a month is 30 days, a quarter 90"),
-        payments: z.number().int().min(1).max(520).describe("How many payments in all"),
-        first_payment_at: z.string().datetime().optional().describe("When the first payment is due, ISO 8601. Default: within minutes of creating it"),
+        amount: z.number().positive().optional().describe("USDT that leaves this wallet. Give this or receive"),
+        receive: z.number().positive().optional().describe("USDT the recipient gets, after Remesso's fee. Give this or amount"),
       },
-      (a) =>
-        s.quoteSchedule({
-          to: a.to,
-          ...(a.amount !== undefined ? { amount: a.amount } : {}),
-          ...(a.receive !== undefined ? { receive: a.receive } : {}),
-          every: a.every,
-          runs: a.payments,
-          ...(a.first_payment_at ? { firstRunAt: Math.floor(Date.parse(a.first_payment_at) / 1000) } : {}),
-        }),
+      (a) => s.quoteRemessoPayment({ to: a.to, ...(a.amount !== undefined ? { amount: a.amount } : {}), ...(a.receive !== undefined ? { receive: a.receive } : {}) }),
       { readOnlyHint: true },
     );
     tool(
-      "create_schedule",
-      "Create a quoted Remesso schedule. The human always approves it, seeing the recipient, the amount, how often and how many payments. " +
-        "It signs two Celo transactions: an allowance of the total to Remesso's contract, then the schedule. After that Remesso's agent sends each payment when due, without asking again; the contract fixes the recipient, amount and cadence. " +
-        `Its result includes \`receipt\` once the schedule exists: show it to the human. ${SAFETY}`,
-      { schedule_quote_id: z.string().describe("From quote_schedule") },
-      (a) => s.createSchedule(a.schedule_quote_id, ctx()),
+      "send_remesso_payment",
+      "Send a quoted Remesso payment, from quote_remesso_payment or quote_request_payment. The human always approves it, seeing the recipient and the amount. " +
+        "It signs three Celo transactions: the payment's terms on Remesso's contract (linked to its request, if any), an allowance of the amount, and the payment itself, sent at once from this wallet. One that can't be sent is cancelled, so nothing is paid later. " +
+        `Its result includes \`receipt\` once paid: show it to the human. ${SAFETY}`,
+      { payment_id: z.string().describe("From quote_remesso_payment or quote_request_payment") },
+      (a) => s.sendRemessoPayment(a.payment_id, ctx()),
       { destructiveHint: true },
     );
     tool(
-      "schedule_status",
-      "Remesso schedules: with a schedule_quote_id (rs_…), how its creation stands (and finishes one that was interrupted); with a schedule number, that schedule on-chain; " +
-        "without an id, every schedule this wallet has on Remesso, with payments made and the next one due.",
-      { id: z.string().max(40).optional().describe("A schedule_quote_id (rs_…) or a Remesso schedule number") },
-      (a) => s.scheduleStatus(a.id),
+      "remesso_payment_status",
+      "Remesso payments: with a payment_id (rs_…), how it stands (and finishes or cancels one that was interrupted); with a schedule number, that schedule on-chain; " +
+        "without an id, this wallet's schedules on Remesso and any payment not finished.",
+      { id: z.string().max(40).optional().describe("A payment_id (rs_…) or a Remesso schedule number") },
+      (a) => s.remessoPaymentStatus(a.id),
       { readOnlyHint: true },
     );
     tool(
@@ -577,8 +566,8 @@ export function createServer(rt: Runtime): McpServer {
     tool(
       "quote_request_payment",
       "Price paying a Remesso request (request_id from payment_requests) or a signed Remesso invoice the human was given, from this wallet's USDT on Celo. " +
-        "An invoice's signature, payer, amount and its request's terms are all checked first. A one-off request is paid once, within minutes; a recurring one becomes a schedule on its own terms. " +
-        "Remesso's contract takes 0.25%; Bitdrum takes nothing. Signs nothing and moves nothing. Returns a schedule_quote_id: pay it with create_schedule.",
+        "An invoice's signature, payer, amount and its request's terms are all checked first. It's paid once, at once. " +
+        "Bitdrum pays one-off requests and invoices only. Remesso's contract takes 0.25%; Bitdrum takes nothing. Signs nothing and moves nothing. Returns a payment_id: pay it with send_remesso_payment.",
       {
         request_id: z.string().max(40).optional().describe("A Remesso request id (UUID), from payment_requests"),
         invoice: z.union([z.string().max(20_000), z.record(z.string(), z.unknown())]).optional().describe("A signed Remesso invoice, as the JSON the human was given"),
@@ -589,22 +578,19 @@ export function createServer(rt: Runtime): McpServer {
     );
     tool(
       "request_payment",
-      "Ask a Celo wallet to pay this wallet in USDT through Remesso, once or on a schedule. Remesso shows the request in the payer's app and gives a link that opens their payment form; the payer adds Remesso's 0.25% on top, and Bitdrum takes nothing. " +
-        "With invoice true (one-off only), this wallet also signs the exact terms as a Remesso invoice the payer can check. Free; moves nothing. Track it with check_request.",
+      "Ask a Celo wallet to pay this wallet once in USDT through Remesso. Remesso shows the request in the payer's app and gives a link that opens their payment form; the payer adds Remesso's 0.25% on top, and Bitdrum takes nothing. " +
+        "With invoice true, this wallet also signs the exact terms as a Remesso invoice the payer can check, and registers it with Remesso. Free; moves nothing. Track it with check_request.",
       {
         payer: z.string().min(42).max(42).describe("The Celo address (0x…) of the wallet that should pay"),
-        amount: z.number().positive().describe("USDT this wallet should receive per payment, 1 to 1,000"),
-        every: z.enum(["week", "fortnight", "month", "quarter"]).optional().describe("For a recurring request: how often"),
-        payments: z.number().int().min(2).max(520).optional().describe("For a recurring request: how many payments"),
+        amount: z.number().positive().describe("USDT this wallet should receive, 1 to 1,000"),
         from: z.string().max(40).optional().describe("Who is asking, as the payer will see it"),
         note: z.string().max(120).optional().describe("What it's for, as the payer will see it"),
-        invoice: z.boolean().optional().describe("Also sign the terms as a Remesso invoice (one-off only)"),
+        invoice: z.boolean().optional().describe("Also sign the terms as a Remesso invoice"),
         expires_in_hours: z.number().min(1).max(720).optional().describe("Invoice only: how long it can be paid, default 72"),
       },
       (a) =>
         s.requestPayment({
           payer: a.payer, amount: a.amount,
-          ...(a.every ? { every: a.every } : {}), ...(a.payments ? { runs: a.payments } : {}),
           ...(a.from ? { from: a.from } : {}), ...(a.note ? { note: a.note } : {}),
           ...(a.invoice ? { invoice: true } : {}), ...(a.expires_in_hours ? { expiresInHours: a.expires_in_hours } : {}),
         }),
@@ -638,10 +624,10 @@ export function createServer(rt: Runtime): McpServer {
       { destructiveHint: true },
     );
     tool(
-      "cancel_schedule",
-      "Cancel one of this wallet's Remesso schedules for good: no further payments go out. The human approves it with their passkey; it costs a small Celo network fee.",
-      { schedule_id: z.string().max(12).describe("The Remesso schedule number, from schedule_status") },
-      (a) => s.cancelSchedule(a.schedule_id, ctx()),
+      "cancel_remesso_payment",
+      "Cancel one of this wallet's Remesso schedules that hasn't paid out, for good. Rarely needed: a payment Bitdrum can't send is cancelled by itself. The human approves it with their passkey; it costs a small Celo network fee.",
+      { schedule_id: z.string().max(12).describe("The Remesso schedule number, from remesso_payment_status") },
+      (a) => s.cancelRemessoPayment(a.schedule_id, ctx()),
       { destructiveHint: true },
     );
   }

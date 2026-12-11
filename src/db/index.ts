@@ -117,8 +117,15 @@ export interface SolanaSendRow {
   finished_at: number | null;
 }
 
-/** A Remesso schedule: quoted, then the owner's approve and createSchedule transactions, then `active` on-chain. */
-export type RemessoScheduleStatus = "quoted" | "awaiting_approval" | "approving" | "creating" | "active" | "failed" | "expired";
+/**
+ * A Remesso payment: quoted, approved, then this wallet's createSchedule
+ * (`creating`), the request's answer (`linking`), the allowance (`allowing`)
+ * and runNow (`running`), then `paid`. One that can't be finished is
+ * cancelled (`cancelling`) and ends `failed`. `active` and `approving` are
+ * from before Remesso stopped sending payments itself: their schedules ran
+ * on Remesso's executor.
+ */
+export type RemessoScheduleStatus = "quoted" | "awaiting_approval" | "approving" | "creating" | "linking" | "allowing" | "running" | "cancelling" | "paid" | "active" | "failed" | "expired";
 
 export interface RemessoScheduleRow {
   id: string;
@@ -139,11 +146,16 @@ export interface RemessoScheduleRow {
   fee_asset: string;
   approve_max_fee: string;
   create_max_fee: string;
+  run_max_fee: string | null;
   amount_usd: number;
+  /** What it counts against the wallet's limits; null on rows from before it was kept. */
+  amount_sats: number | null;
   status: RemessoScheduleStatus;
   approval: string | null;
   approve_tx: string | null;
   create_tx: string | null;
+  run_tx: string | null;
+  cancel_tx: string | null;
   /** The on-chain schedule id, once created. */
   schedule_id: string | null;
   /** The Remesso payment request this schedule answers, and how Remesso took the answer. */
@@ -696,11 +708,15 @@ CREATE TABLE IF NOT EXISTS remesso_schedules (
   fee_asset       TEXT NOT NULL,
   approve_max_fee TEXT NOT NULL,
   create_max_fee  TEXT NOT NULL,
+  run_max_fee     TEXT,
   amount_usd      REAL NOT NULL,
+  amount_sats     INTEGER,
   status          TEXT NOT NULL,
   approval        TEXT,
   approve_tx      TEXT,
   create_tx       TEXT,
+  run_tx          TEXT,
+  cancel_tx       TEXT,
   schedule_id     TEXT,
   request_id      TEXT,
   request_answer  TEXT,
@@ -914,6 +930,10 @@ export class Store {
       ["gas_payback_tx", "TEXT"],
     ] as const) {
       if (!nairaColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE naira_payouts ADD COLUMN ${name} ${type}`);
+    }
+    const remessoColumns = this.db.prepare("PRAGMA table_info(remesso_schedules)").all() as Array<{ name: string }>;
+    for (const [name, type] of [["run_max_fee", "TEXT"], ["amount_sats", "INTEGER"], ["run_tx", "TEXT"], ["cancel_tx", "TEXT"]] as const) {
+      if (!remessoColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE remesso_schedules ADD COLUMN ${name} ${type}`);
     }
     const payeeColumns = this.db.prepare("PRAGMA table_info(payees)").all() as Array<{ name: string }>;
     if (!payeeColumns.some((c) => c.name === "approved_at")) this.db.exec("ALTER TABLE payees ADD COLUMN approved_at INTEGER");
@@ -1202,7 +1222,7 @@ export class Store {
   updateRemessoSchedule(id: string, fields: Partial<Omit<RemessoScheduleRow, "id" | "created_at">>): void {
     const keys = Object.keys(fields);
     if (keys.length === 0) return;
-    const done = fields.status === "active" || fields.status === "failed" ? ["finished_at = COALESCE(finished_at, @updated_at)"] : [];
+    const done = fields.status === "paid" || fields.status === "active" || fields.status === "failed" ? ["finished_at = COALESCE(finished_at, @updated_at)"] : [];
     const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at", ...done].join(", ");
     this.db.prepare(`UPDATE remesso_schedules SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
   }
@@ -1502,7 +1522,14 @@ export class Store {
     const x402 = this.db
       .prepare(`SELECT COALESCE(SUM(amount_sats), 0) AS total FROM x402_payments WHERE status IN ('paying', 'paid') AND created_at >= ? AND id != ?`)
       .get(since, excludePaymentId) as { total: number };
-    return row.total + payouts.total + bills.total + x402.total;
+    // And Remesso payments from the moment their schedule may exist, unless it ended unpaid.
+    const remesso = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(amount_sats), 0) AS total FROM remesso_schedules
+         WHERE status IN ('creating', 'linking', 'allowing', 'running', 'cancelling', 'paid') AND created_at >= ? AND id != ?`,
+      )
+      .get(since, excludePaymentId) as { total: number };
+    return row.total + payouts.total + bills.total + x402.total + remesso.total;
   }
 
   // limits
