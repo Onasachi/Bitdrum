@@ -614,8 +614,23 @@
         ? el("input", { type: "password", className: "secret", autocomplete: "current-password", placeholder: "Wallet passphrase", ariaLabel: "Wallet passphrase" })
         : null;
       if (field) field.addEventListener("keydown", (e) => { if (e.key === "Enter") button.click(); });
+      // A newer quote for the same thing can replace this prompt: then show that and fetch the next one.
+      let answering = false;
+      const watch = setInterval(async () => {
+        if (answering) return;
+        try {
+          const res = await fetch("/api/alive", { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ id: job.id, claim: job.claim }) });
+          const out = res.ok ? await res.json() : null;
+          if (answering || !out || out.alive !== false) return;
+          clearInterval(watch);
+          render({ title: "This prompt has ended", status: "A newer request replaced it, or it timed out, so nothing was approved here.", tone: "err" });
+          resolve();
+        } catch {}
+      }, 3000);
       button.onclick = async () => {
         if (field && !field.value) { field.focus(); return; }
+        answering = true;
+        clearInterval(watch);
         button.disabled = secondary.disabled = true;
         if (field) field.disabled = true;
         button.textContent = field ? "Checking…" : "Waiting for your passkey…";
@@ -636,6 +651,8 @@
         resolve();
       };
       secondary.onclick = async () => {
+        answering = true;
+        clearInterval(watch);
         await post(job, { ok: false, error: { name: "PasskeyUserCancelledError", message: "Declined by the user" } });
         render({ title: "Declined", status: "Nothing was approved.", tone: "err" });
         resolve();

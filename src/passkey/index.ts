@@ -5,7 +5,7 @@ import { PasskeyClient } from "@breeztech/breez-sdk-spark";
 import { entropyToMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
 import type { CreatePasskeyOutput, DeriveSeedOptions, DeriveSeedsResult, PrfProvider } from "breez-types";
-import { UserError, errorMessage } from "../errors.js";
+import { UserError, errorMessage, replacedError } from "../errors.js";
 import { SENDER_FORM_MS, checkNairaSender, senderChallenge, type NairaSender } from "../naira-sender.js";
 import type { WalletSeed } from "../wallet/types.js";
 import { PasskeyBridge, type PageReply, type Prompt } from "./bridge.js";
@@ -156,6 +156,8 @@ class BridgePrfProvider implements PrfProvider {
    * `group` keeps the ceremonies on the page that claims the group's first one.
    */
   withPrompt<T>(prompt: Prompt, fn: () => Promise<T>, group?: string): Promise<T> {
+    // A prompt it replaces may be the one holding the turn: end it now, or this one would wait behind it.
+    if (prompt.replaces) this.bridge.replace(prompt.replaces);
     const run = this.turn.then(async () => {
       this.prompt = prompt;
       this.group = group;
@@ -580,6 +582,8 @@ export class PasskeyKeys {
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
       if (name === "PasskeyUserCancelledError") throw new UserError("The human declined the payment in the passkey prompt.");
+      const replaced = replacedError(err);
+      if (replaced) throw replaced;
       if (err instanceof UserError) throw err;
       throw new UserError(`Passkey approval didn't complete: ${errorMessage(err)}`);
     }
@@ -612,6 +616,8 @@ export class PasskeyKeys {
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
       if (name === "PasskeyUserCancelledError") throw new UserError("The human declined the payment in the passkey prompt.");
+      const replaced = replacedError(err);
+      if (replaced) throw replaced;
       if (err instanceof UserError) throw err;
       throw new UserError(`Passkey approval didn't complete: ${errorMessage(err)}`);
     }

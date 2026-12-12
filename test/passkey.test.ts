@@ -121,6 +121,38 @@ describe("passkey bridge against a client that holds the link", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("lets a newer prompt for the same thing replace one still waiting, and tells its page", async () => {
+    const page = client(wallet.bridge, "human");
+    const url = new URL(wallet.bridge.url);
+    const alive = async (job: Job) =>
+      ((await (await fetch(`${url.origin}/api/alive`, { method: "POST", headers: { "x-bitdrum-token": url.searchParams.get("t")!, "Content-Type": "application/json" }, body: JSON.stringify({ id: job.id, claim: job.claim }) })).json()) as { alive: boolean }).alive;
+
+    const old = wallet.approve({ title: "Pay 372.75 USDT", action: "Approve", replaces: "payout-to-8813" });
+    const shown = await page.next();
+    expect(await alive(shown)).toBe(true);
+
+    const newer = wallet.approve({ title: "Pay 2 USDT", action: "Approve", replaces: "payout-to-8813" });
+    await expect(old).rejects.toThrow(/newer quote for the same thing replaced this one/);
+    expect(await alive(shown)).toBe(false);
+    // An answer to the old prompt approves nothing.
+    expect(await page.post({ id: shown.id, claim: shown.claim, ok: true, value: assertion(wallet.bridge, "human", unb64(shown.args[0]), shown.args[2] as string) })).toBe(404);
+
+    await answer(wallet.bridge, "human", (job) => expect((job as Job & { prompt: { title: string } }).prompt.title).toBe("Pay 2 USDT"));
+    await expect(newer).resolves.toBeUndefined();
+  });
+
+  it("leaves a prompt for something else waiting its turn", async () => {
+    const first = wallet.approve({ title: "Pay 372.75 USDT", action: "Approve", replaces: "payout-to-8813" });
+    const second = wallet.approve({ title: "Swap 5 USDT", action: "Approve", replaces: "swap-usdt-cngn" });
+    const third = wallet.approve({ title: "Unreplaceable", action: "Approve" });
+    await answer(wallet.bridge, "human", (job) => expect((job as Job & { prompt: { title: string } }).prompt.title).toBe("Pay 372.75 USDT"));
+    await expect(first).resolves.toBeUndefined();
+    await answer(wallet.bridge, "human", (job) => expect((job as Job & { prompt: { title: string } }).prompt.title).toBe("Swap 5 USDT"));
+    await expect(second).resolves.toBeUndefined();
+    await answer(wallet.bridge, "human");
+    await expect(third).resolves.toBeUndefined();
+  });
+
   it("unlocks the registered wallet and nothing else", async () => {
     const honest = wallet.unlock();
     await answer(wallet.bridge, "human");

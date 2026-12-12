@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { UserError, errorMessage } from "../errors.js";
+import { UserError, errorMessage, replacedError } from "../errors.js";
 import { SENDER_FORM_MS, checkNairaSender, type NairaSender } from "../naira-sender.js";
 import { PasskeyBridge, type PageReply, type Prompt } from "../passkey/bridge.js";
 import { loadSeed } from "./seed.js";
@@ -48,6 +48,8 @@ export class PassphraseKeys {
       passphrase = await this.ask({ ...prompt, detail: [...(prompt.detail ?? []), "Type your wallet passphrase to approve."] });
     } catch (err) {
       if (err instanceof Error && err.name === "PasskeyUserCancelledError") throw new UserError("The human declined in the approval prompt.");
+      const replaced = replacedError(err);
+      if (replaced) throw replaced;
       if (err instanceof UserError) throw err;
       throw new UserError(`Approval didn't complete: ${errorMessage(err)}`);
     }

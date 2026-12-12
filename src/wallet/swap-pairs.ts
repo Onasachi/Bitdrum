@@ -58,6 +58,12 @@ export interface SwapVenue {
   pairs: ReadonlyArray<readonly [string, string]>;
   /** Uniswap prices a Textile pair when Textile has no usable price. */
   uniswapFallback?: true;
+  /**
+   * Makers that are contracts, reviewed and allowed: address -> keccak256 of
+   * their code. Any other contract maker is refused, and so is one of these if
+   * its code changes. Plain-wallet makers need no entry.
+   */
+  contractMakers?: Readonly<Record<string, string>>;
   /** Swaps only Uniswap prices here, as [sell, buy], one way each: Textile has no corridor for them and is never asked. */
   uniswapOnly?: ReadonlyArray<readonly [string, string]>;
 }
@@ -95,6 +101,10 @@ export const SWAP_VENUES: Readonly<Record<string, SwapVenue>> = Object.freeze({
     reactor: "0xe03261c0436DB575F92F09EdDF3591E2566B7D97",
     validator: "0xBCA5E344077AaC751A1C548a45F28215bB7ec165",
     feeController: "0xeaf9cd187c51B2B7BFF3667D9A124c36A105F9F0",
+    // Reviewed 2026-12-12: a non-upgradeable contract wallet (ERC-1271), filling Textile's cNGN orders since at least 10 Dec.
+    // A maker can't take more than its signed order, which checkSwapTx holds to the approved amounts; the most a
+    // contract adds is making a swap that passed its gas estimate fail on chain, which costs at most the approved fee.
+    contractMakers: { "0x2540077afd0e6bd59eb1f956825370b057a74757": "0xec6f5ac7618358840254edc3e639c05b473e561256a74c491de94a98f44ffec4" },
     market: { defiLlama: "bsc", coinGecko: "binance-smart-chain" },
     explorer: "https://bscscan.com",
     tokens: [

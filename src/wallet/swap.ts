@@ -1,4 +1,4 @@
-import { AbiCoder, Interface, formatUnits, getAddress, id as topicOf, parseUnits, zeroPadValue } from "ethers";
+import { AbiCoder, Interface, formatUnits, getAddress, id as topicOf, keccak256, parseUnits, zeroPadValue } from "ethers";
 import { UserError, errorMessage } from "../errors.js";
 import { EVM_CHAINS, type EvmChain } from "./evm-chains.js";
 import { type EvmSendStatus, type EvmUsdt, gasText } from "./evm.js";
@@ -406,9 +406,14 @@ export class SwapEngine implements SwapApi {
         { chainId: chain.chainId, reactor: venue.reactor, validator: venue.validator, sell: sell.address, buy: buy.address, taker: me, maxSell: plan.sellUnits, minBuy: plan.minBuyUnits, feeBps: await this.feeBps(chain, venue), now: Math.floor(Date.now() / 1000) },
         firm,
       );
-      // A contract as maker could make the swap burn its gas allowance at execution.
+      // A contract as maker could make the swap burn its gas allowance at execution: only reviewed ones, with their reviewed code.
       for (const maker of makers) {
-        if ((await rpc.code(maker)) !== "0x") throw new UserError("Textile's quote failed Bitdrum's check (a maker isn't a plain wallet). Nothing was swapped.");
+        const code = await rpc.code(maker);
+        if (code !== "0x" && venue.contractMakers?.[maker.toLowerCase()] !== keccak256(code)) {
+          throw new UserError(
+            "Bitdrum's own safety check refused Textile's price: the market maker Textile picked is a smart contract Bitdrum hasn't reviewed. This isn't Textile's or Busha's error, and nothing is wrong with your wallet. Nothing was swapped. Quoting again usually gets a different maker.",
+          );
+        }
       }
 
       // Exactly this amount, even over a larger leftover allowance: it's the hard limit on what the swap can take.

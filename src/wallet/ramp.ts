@@ -508,9 +508,9 @@ const LOCAL_STATUS: Record<RampStatus, NonNullable<NairaPayoutProgress["status"]
   CANCELLED: "cancelled",
 };
 const STATUS_NOTE: Partial<Record<RampStatus, string>> = {
-  FAILED: "Busha couldn't deliver this payout. It should return the cNGN to this wallet.",
-  REFUNDED: "Busha couldn't deliver this payout and returned the cNGN to this wallet.",
-  CANCELLED: "Busha cancelled this payout. If the cNGN isn't back in this wallet, contact Textile with the transfer id.",
+  FAILED: "Busha couldn't deliver this payout. The cNGN went to Textile's deposit address for this transfer, so Textile holds it, not Busha and not this wallet. Textile should return it to this wallet; if it doesn't, contact Textile with the transfer id and the transaction hash.",
+  REFUNDED: "Busha couldn't deliver this payout and Textile returned the cNGN to this wallet.",
+  CANCELLED: "Busha cancelled this payout after the cNGN was sent. The cNGN went to Textile's deposit address for this transfer, so Textile holds it now, not Busha and not this wallet. Ask Textile (not Busha) to complete the payout or return the cNGN to this wallet, with the transfer id and the transaction hash. Don't start a new withdrawal for it: that would send the money again.",
 };
 
 /** Banks matching what someone typed, including the short names people use. */

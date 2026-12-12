@@ -4,7 +4,7 @@ import { accountKind, type BillHooks } from "./bills.js";
 import type { CashbackHooks } from "./cashback.js";
 import type { ApprovalMode } from "./config.js";
 import { LIMIT_CAPS, microUsdt, now, type BillRow, type BridgeRow, type Currency, type LimitsRow, type NairaPayoutRow, type NairaPayoutStatus, type PayeeRow, type PaymentRow, type PaymentStatus, type QuoteRow, type Store, type SwapRow } from "./db/index.js";
-import { UserError, errorMessage } from "./errors.js";
+import { REPLACED_MESSAGE, UserError, errorMessage } from "./errors.js";
 import type { NairaSender } from "./naira-sender.js";
 import type { PageReply, Prompt, PromptRow } from "./passkey/bridge.js";
 import type { SelfCheckHooks, SelfCheckState } from "./identity/checks.js";
@@ -39,6 +39,10 @@ import { RemessoRequests, checkInvoice, invoiceTerms, requestTerms, type FetchLi
 
 /** How long `pay` waits for a passkey approval before returning `awaiting_confirmation`. */
 const PASSKEY_INLINE_WAIT_MS = 45_000;
+/** Keys `Prompt.replaces` for bank accounts. Random per process: jobs are readable by anyone with the page link, so no account number goes into one, hashed or not. */
+const REPLACES_KEY = crypto.randomBytes(32);
+/** A prompt that a newer one for the same thing replaces while it still waits for the human. */
+const replacing = (prompt: Prompt, ...what: string[]): Prompt => ({ ...prompt, replaces: crypto.createHmac("sha256", REPLACES_KEY).update(what.join("\u0000")).digest("base64url").slice(0, 22) });
 /**
  * The most the network fee may reach between quote and send: a few sats or
  * 10%. The approval shows this ceiling, so the human approves the worst case.
@@ -899,7 +903,7 @@ export class PaymentService {
       const market = await swaps.marketCheck(plan);
       if (!store.transitionSwap(id, "quoted", "awaiting_approval")) return { ...this.swapView(store.getSwap(id)!), note: "This swap was already started." };
       try {
-        return await this.approveThen(ctx, swapPrompt(row, market), "call swap_status", (approvedBy) => this.runSwap(swaps, row, plan, approvedBy), this.custodyPlan(() => withBnbPayback(swapSignPlan(id, plan), this.bnbPayback(swapTopUp(row)))));
+        return await this.approveThen(ctx, replacing(swapPrompt(row, market), "swap", row.chain, row.sell_symbol, row.buy_symbol), "call swap_status", (approvedBy) => this.runSwap(swaps, row, plan, approvedBy), this.custodyPlan(() => withBnbPayback(swapSignPlan(id, plan), this.bnbPayback(swapTopUp(row)))));
       } catch (err) {
         if (store.transitionSwap(id, "awaiting_approval", "failed")) store.updateSwap(id, { error: "It wasn't approved, so your tokens didn't move." });
         throw err;
@@ -1313,7 +1317,7 @@ export class PaymentService {
       const plan = bridgePlan(row);
       if (!store.transitionBridge(id, "quoted", "awaiting_approval")) return { ...this.bridgeView(store.getBridge(id)!), note: "This move was already started." };
       try {
-        return await this.approveThen(ctx, bridgePrompt(row), "call bridge_status", (approvedBy) => this.runBridge(bridges, row, plan, approvedBy), this.custodyPlan(() => withBnbPayback(bridgeSignPlan(id, plan), this.bnbPayback(bridgeSrcTopUp(row)))));
+        return await this.approveThen(ctx, replacing(bridgePrompt(row), "bridge", row.from_chain, row.to_chain), "call bridge_status", (approvedBy) => this.runBridge(bridges, row, plan, approvedBy), this.custodyPlan(() => withBnbPayback(bridgeSignPlan(id, plan), this.bnbPayback(bridgeSrcTopUp(row)))));
       } catch (err) {
         if (store.transitionBridge(id, "awaiting_approval", "failed")) store.updateBridge(id, { error: "It wasn't approved, so your USDT didn't move." });
         throw err;
@@ -2073,7 +2077,7 @@ export class PaymentService {
       try {
         return await this.approveThen(
           ctx,
-          terms ? routePrompt(row, terms, saved.to) : nairaPrompt(row, saved.to, saved.estimateKobo),
+          replacing(terms ? routePrompt(row, terms, saved.to) : nairaPrompt(row, saved.to, saved.estimateKobo), "naira", saved.to.bankCode, saved.to.accountNumber),
           "call naira_payout_status",
           (approvedBy) => (terms ? this.beginRoute(wallet, row, terms, saved.to, approvedBy) : this.runNairaPayout(payouts, row, plan, saved.to, approvedBy)),
           this.custodyPlan(() =>
@@ -2092,7 +2096,9 @@ export class PaymentService {
         );
       } catch (err) {
         this.nairaRecipients.delete(id);
-        if (store.transitionNairaPayout(id, "awaiting_approval", "failed")) store.updateNairaPayout(id, { error: `It wasn't approved, so your ${row.source_chain ? "USDT" : row.asset} didn't move.` });
+        const held = row.source_chain ? "USDT" : row.asset;
+        const replaced = err instanceof UserError && err.message === REPLACED_MESSAGE;
+        if (store.transitionNairaPayout(id, "awaiting_approval", "failed")) store.updateNairaPayout(id, { error: replaced ? `A newer quote replaced this one before it was approved, so your ${held} didn't move.` : `It wasn't approved, so your ${held} didn't move.` });
         throw err;
       }
     });

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ApprovalCodes } from "../src/approvals.js";
 import { checkEnvNames, loadConfig } from "../src/config.js";
 import { Store } from "../src/db/index.js";
-import { UserError } from "../src/errors.js";
+import { REPLACED_MESSAGE, UserError } from "../src/errors.js";
 import type { PageReply, Prompt } from "../src/passkey/bridge.js";
 import { PaymentService } from "../src/payments.js";
 import { createRuntime } from "../src/runtime.js";
@@ -163,7 +163,7 @@ let signer: EvmSigner;
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
 
-async function setup(o: RampOptions & { held?: bigint; coin?: bigint; decline?: boolean; hold?: Promise<void>; mode?: "passkey" | "code"; now?: () => number; fills?: NairaSender[]; formHold?: Promise<void>; inlineWaitMs?: number; noIdentityPage?: boolean; fee?: NairaFeePolicy } = {}) {
+async function setup(o: RampOptions & { held?: bigint; coin?: bigint; decline?: boolean; replaced?: boolean; hold?: Promise<void>; mode?: "passkey" | "code"; now?: () => number; fills?: NairaSender[]; formHold?: Promise<void>; inlineWaitMs?: number; noIdentityPage?: boolean; fee?: NairaFeePolicy } = {}) {
   signer ??= await wdkSigner({ type: "mnemonic", mnemonic: MNEMONIC });
   const chain = new PayoutChain();
   chain.held.set(getAddress(ME), o.held ?? CNGN(100_000n));
@@ -186,7 +186,12 @@ async function setup(o: RampOptions & { held?: bigint; coin?: bigint; decline?: 
     store, wallet: async () => wallet, approvalMode: o.mode ?? ("passkey" as const), quoteTtlSecs: 300, codes: new ApprovalCodes(600), channels: [], autoApprove: true,
     ...(o.inlineWaitMs === undefined ? {} : { passkeyInlineWaitMs: o.inlineWaitMs }),
     passkey: {
-      approve: async (p: Prompt) => { prompts.push(p); await o.hold; if (o.decline) throw new UserError("The human declined."); },
+      approve: async (p: Prompt) => {
+        prompts.push(p);
+        await o.hold;
+        if (o.decline) throw new UserError("The human declined.");
+        if (o.replaced) throw new UserError(REPLACED_MESSAGE);
+      },
       collectSender: async (p: Prompt, accept: (d: NairaSender) => Promise<string | undefined>) => {
         forms.push(p);
         await o.formHold;
@@ -302,6 +307,24 @@ describe("a Naira payout", () => {
     expect(s.chain.sent).toHaveLength(0);
     expect(((await s.svc.nairaPayoutStatus(q.payout_id)) as unknown as View).status).toBe("failed");
     await expect(s.svc.nairaPayout(q.payout_id)).resolves.toMatchObject({ note: expect.stringMatching(/already started/) });
+  });
+
+  it("lets a newer quote to the same account replace one still waiting, keying it without the account number", async () => {
+    const s = await setup({ replaced: true });
+    const first = await s.svc.quoteNairaPayout(REQ);
+    await expect(s.svc.nairaPayout(first.payout_id)).rejects.toThrow(/newer quote for the same thing replaced this one/);
+    expect(s.chain.sent).toHaveLength(0);
+    expect(s.ramp.books()).toHaveLength(0);
+    const view = (await s.svc.nairaPayoutStatus(first.payout_id)) as unknown as View;
+    expect(view.status).toBe("failed");
+    expect(view.error).toMatch(/A newer quote replaced this one before it was approved/);
+
+    const second = await s.svc.quoteNairaPayout({ ...REQ, amount: 2_000 });
+    await expect(s.svc.nairaPayout(second.payout_id)).rejects.toThrow(/replaced/);
+    const [a, b] = s.prompts.map((p) => p.replaces);
+    expect(a).toMatch(/^[\w-]{22}$/);
+    expect(b).toBe(a);
+    expect(a).not.toContain(ACCOUNT);
   });
 
   it("runs a quote once, however many times it's called", async () => {
@@ -1233,12 +1256,21 @@ describe("following a payout after its cNGN leaves", () => {
   it("tracks a failure through to its refund", async () => {
     const { s, out, view } = await follow("FAILED");
     expect(view.status).toBe("refund_pending");
-    expect(view.error).toMatch(/should return the cNGN/);
+    expect(view.error).toMatch(/Textile holds it, not Busha and not this wallet/);
+    expect(view.error).toMatch(/Textile should return it to this wallet/);
     s.ramp.byId.get(out.textile_transfer_id!)!.status = "REFUNDED";
     const after = (await s.svc.nairaPayoutStatus(out.payout_id)) as unknown as View;
     expect(after.status).toBe("refunded");
     expect(after.error).toMatch(/returned the cNGN/);
     expect(after.bank_gets).toBeUndefined();
+  });
+
+  it("says Textile holds the cNGN when Busha cancels after it was sent, and not to send it again", async () => {
+    const { view } = await follow("CANCELLED");
+    expect(view.status).toBe("cancelled");
+    expect(view.error).toMatch(/Textile holds it now, not Busha and not this wallet/);
+    expect(view.error).toMatch(/Ask Textile \(not Busha\)/);
+    expect(view.error).toMatch(/Don't start a new withdrawal/);
   });
 
   it("keeps watching a transfer Textile calls expired, because the money can still land", async () => {

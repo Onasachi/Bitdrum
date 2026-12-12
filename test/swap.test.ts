@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { AbiCoder, Interface, Transaction, getAddress, toBeHex, zeroPadValue } from "ethers";
+import { AbiCoder, Interface, Transaction, getAddress, keccak256, toBeHex, zeroPadValue } from "ethers";
 import { afterEach, describe, expect, it } from "vitest";
 import { ApprovalCodes } from "../src/approvals.js";
 import { loadConfig } from "../src/config.js";
@@ -566,11 +566,36 @@ describe("swapping through the engine", () => {
     expect((await s.engine.marketCheck(plain(q))).sources).toEqual(["CoinGecko", "DefiLlama"]);
   });
 
+  it("pins BNB Smart Chain's reviewed contract maker to its code", () => {
+    expect(SWAP_VENUES.bsc!.contractMakers).toEqual({ "0x2540077afd0e6bd59eb1f956825370b057a74757": "0xec6f5ac7618358840254edc3e639c05b473e561256a74c491de94a98f44ffec4" });
+    expect(SWAP_VENUES.celo!.contractMakers).toBeUndefined();
+  });
+
+  it("swaps with a reviewed contract maker, and refuses it once its code changes", async () => {
+    const s = await setup();
+    const venue = s.venue as { contractMakers?: Record<string, string> };
+    const saved = venue.contractMakers;
+    venue.contractMakers = { [MAKER.toLowerCase()]: keccak256("0x60006000") };
+    try {
+      s.chain.codes.set(MAKER, "0x60016000");
+      const changed = await s.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
+      await expect(s.engine.execute("sw_changed", plain(changed), () => {})).rejects.toThrow(/hasn't reviewed/);
+      expect(s.chain.sent.filter((t) => t.to === getAddress(s.venue.reactor))).toHaveLength(0);
+
+      s.chain.codes.set(MAKER, "0x60006000");
+      const q = await s.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
+      expect((await s.engine.execute("sw_known", plain(q), () => {})).status).toBe("completed");
+      expect(s.chain.bal(s.cngn.address, ME)).toBe(q.buyUnits);
+    } finally {
+      venue.contractMakers = saved;
+    }
+  });
+
   it("refuses a maker that's a contract, and a fee contract that changed", async () => {
     const coded = await setup();
     coded.chain.codes.set(MAKER, "0x60006000");
     const q = await coded.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
-    await expect(coded.engine.execute("sw_code", plain(q), () => {})).rejects.toThrow(/isn't a plain wallet/);
+    await expect(coded.engine.execute("sw_code", plain(q), () => {})).rejects.toThrow(/Bitdrum's own safety check refused Textile's price: the market maker Textile picked is a smart contract Bitdrum hasn't reviewed/);
     expect(coded.chain.sent.filter((t) => t.to === getAddress(coded.venue.reactor))).toHaveLength(0);
 
     const moved = await setup();

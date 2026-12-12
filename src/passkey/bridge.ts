@@ -46,6 +46,12 @@ export interface Prompt {
   copy?: string;
   /** A wallet is ready for this browser: it remembers that, so its next "connect" leads with signing in. */
   walletReady?: boolean;
+  /**
+   * What this prompt approves, e.g. a Naira payout to one bank account. A new
+   * prompt with the same key ends an older one still waiting, so a fresh quote
+   * never sits behind a stale one. Not part of what the passkey signs.
+   */
+  replaces?: string;
   /** A clearer name for the passkey that just signed in, where the browser can update it. */
   passkeyName?: string;
   /**
@@ -268,6 +274,7 @@ export class PasskeyBridge {
   async call<T>(method: BridgeMethod, args: unknown[], prompt: Prompt, opts: { group?: string; timeoutMs?: number; review?: AnswerCheck } = {}): Promise<T> {
     await this.start();
     if (this.stopped) throw new Error("passkey bridge stopped");
+    if (prompt.replaces) this.replace(prompt.replaces);
     const timeoutMs = this.opts.jobTimeoutMs ?? opts.timeoutMs ?? 5 * 60_000;
     const result = new Promise<T>((resolve, reject) => {
       const expire = () => {
@@ -300,6 +307,34 @@ export class PasskeyBridge {
       openInBrowser(this.url);
     }
     return result;
+  }
+
+  /**
+   * Ends every ceremony still waiting for the human whose prompt has
+   * `replaces === key`: queued, or on a page but not yet answered. Its caller
+   * gets a PasskeyReplacedError, and its page learns through /api/alive.
+   * Ending a prompt can only stop an approval, never make one.
+   */
+  replace(key: string): number {
+    let ended = 0;
+    const end = (job: Job) => {
+      clearTimeout(job.timer);
+      const err = new Error("A newer request replaced this prompt.");
+      err.name = "PasskeyReplacedError";
+      job.reject(err);
+      ended++;
+    };
+    this.queue = this.queue.filter((job) => {
+      if (job.prompt.replaces !== key) return true;
+      end(job);
+      return false;
+    });
+    for (const [id, job] of [...this.active]) {
+      if (job.prompt.replaces !== key || job.reviewing) continue;
+      this.active.delete(id);
+      end(job);
+    }
+    return ended;
   }
 
   /**
@@ -458,6 +493,20 @@ export class PasskeyBridge {
       this.lastSeen = Date.now();
       if (res.destroyed) return true;
       sendJson(res, job ? { id: job.id, claim: job.claim, method: job.method, args: job.args, prompt: job.prompt, now: Date.now() } : { id: null });
+      return true;
+    }
+
+    // Lets a page showing a prompt notice that it ended (replaced or timed out) without claiming another job.
+    if (url.pathname === "/api/alive" && req.method === "POST") {
+      let body: { id?: unknown; claim?: unknown };
+      try {
+        body = JSON.parse(await readBody(req));
+      } catch {
+        sendJson(res, { ok: false, error: "body must be JSON" }, 400);
+        return true;
+      }
+      const job = typeof body?.id === "string" ? this.active.get(body.id) : undefined;
+      sendJson(res, { ok: true, alive: !!job && typeof body.claim === "string" && safeEqual(body.claim, job.claim ?? "") });
       return true;
     }
 
