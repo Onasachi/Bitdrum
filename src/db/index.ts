@@ -215,6 +215,8 @@ export interface X402Row {
   nonce: string | null;
   valid_before: number | null;
   response_status: number | null;
+  /** The service's answer, cut down as responseText does, so it can be read again later. */
+  response_text: string | null;
   settlement_tx: string | null;
   error: string | null;
   created_at: number;
@@ -761,6 +763,7 @@ CREATE TABLE IF NOT EXISTS x402_payments (
   nonce           TEXT,
   valid_before    INTEGER,
   response_status INTEGER,
+  response_text   TEXT,
   settlement_tx   TEXT,
   error           TEXT,
   created_at      INTEGER NOT NULL,
@@ -931,6 +934,8 @@ export class Store {
     ] as const) {
       if (!nairaColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE naira_payouts ADD COLUMN ${name} ${type}`);
     }
+    const x402Columns = this.db.prepare("PRAGMA table_info(x402_payments)").all() as Array<{ name: string }>;
+    if (!x402Columns.some((c) => c.name === "response_text")) this.db.exec("ALTER TABLE x402_payments ADD COLUMN response_text TEXT");
     const remessoColumns = this.db.prepare("PRAGMA table_info(remesso_schedules)").all() as Array<{ name: string }>;
     for (const [name, type] of [["run_max_fee", "TEXT"], ["amount_sats", "INTEGER"], ["run_tx", "TEXT"], ["cancel_tx", "TEXT"]] as const) {
       if (!remessoColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE remesso_schedules ADD COLUMN ${name} ${type}`);
