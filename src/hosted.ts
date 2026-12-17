@@ -36,7 +36,8 @@ interface UserRow {
 }
 
 const hashToken = (token: string) => crypto.createHash("sha256").update(token).digest("hex");
-const newToken = () => crypto.randomBytes(24).toString("base64url");
+/** Hex, so a connector link pasted from a chat never loses a trailing "_" or "-". */
+const newToken = () => crypto.randomBytes(24).toString("hex");
 const newUserId = () => `u_${crypto.randomBytes(9).toString("base64url")}`;
 
 /**

@@ -154,7 +154,8 @@ export class PasskeyBridge {
   private stopping?: Promise<void>;
   private stopped = false;
   private port = 0;
-  private readonly token = crypto.randomBytes(24).toString("base64url");
+  // Hex, not base64url: chat apps drop a trailing "_" or "-" from a link, which left people with "This link has expired".
+  private readonly token = crypto.randomBytes(24).toString("hex");
   private queue: Job[] = [];
   private active = new Map<string, Job>();
   private waiters: Array<{ page: string; alive: () => boolean; give: (job: Job | null) => void }> = [];
