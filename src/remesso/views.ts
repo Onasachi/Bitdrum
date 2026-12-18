@@ -1,5 +1,5 @@
 /** What the agent and the human see of Remesso payments: views, the approval screen and the receipt. */
-import type { RemessoScheduleRow, X402Row } from "../db/index.js";
+import type { AgentIdRow, RemessoScheduleRow, X402Row } from "../db/index.js";
 import type { Prompt } from "../passkey/bridge.js";
 import { gasText } from "../wallet/evm.js";
 import { isOneOff, type RemessoRequest } from "./requests.js";
@@ -16,6 +16,8 @@ const legacy = (r: RemessoScheduleRow) => r.run_max_fee === null;
 /** Who asked and why, in their own words, marked as theirs. */
 function askedRows(r: RemessoScheduleRow): Array<{ label: string; value: string }> {
   return [
+    ...(r.to_agent_id ? [{ label: "To agent ID", value: `${r.to_agent_id} (wallet from Celo's agent registry)` }] : []),
+    ...(r.to_agent_id ? [{ label: "From", value: r.from_agent_id ? `your agent ID ${r.from_agent_id}` : "this wallet (no agent ID)" }] : []),
     ...(r.requester ? [{ label: "Asked by (their words)", value: r.requester }] : []),
     ...(r.request_note ? [{ label: "Their note", value: r.request_note }] : []),
     ...(r.order_id ? [{ label: "Invoice order (their words)", value: r.order_id }] : []),
@@ -40,6 +42,7 @@ export function scheduleView(r: RemessoScheduleRow) {
     ...(STATUS_TEXT[r.status] ? { step: STATUS_TEXT[r.status] } : {}),
     chain: "celo",
     to: r.recipient,
+    ...(r.to_agent_id ? { to_agent_id: r.to_agent_id, from_agent_id: r.from_agent_id ?? "none" } : {}),
     you_pay: usdt(r.amount_units),
     recipient_gets: usdt(r.receive_units),
     remesso_fee: `${pct(r.fee_bps)}, taken by Remesso's contract`,
@@ -64,7 +67,7 @@ export function scheduleView(r: RemessoScheduleRow) {
 /** The approval screen, from Bitdrum's own record. */
 export function schedulePrompt(r: RemessoScheduleRow): Prompt {
   return {
-    title: r.invoice_id ? "Pay this Remesso invoice?" : r.request_id ? "Pay this Remesso request?" : "Pay with Remesso?",
+    title: r.to_agent_id ? `Pay agent ${r.to_agent_id}?` : r.invoice_id ? "Pay this Remesso invoice?" : r.request_id ? "Pay this Remesso request?" : "Pay with Remesso?",
     rows: [
       ...askedRows(r),
       { label: "You pay", value: `${usdt(r.amount_units)} (the recipient gets ${usdt(r.receive_units)})` },
@@ -132,6 +135,8 @@ export function scheduleReceipt(r: RemessoScheduleRow) {
       ["Network", "Celo"],
       ["You paid", usdt(r.amount_units)],
       ["Recipient got", usdt(r.receive_units)],
+      r.to_agent_id && ["To agent ID", r.to_agent_id],
+      r.to_agent_id && ["From agent ID", r.from_agent_id ?? "none"],
       r.request_id && ["Remesso request", r.request_id],
       r.invoice_id && ["Invoice", r.invoice_id],
       ["To", r.recipient],
@@ -201,4 +206,70 @@ export function x402Prompt(r: X402Row): Prompt {
     action: "Approve with passkey",
     tone: "pay",
   };
+}
+
+// ---- Agent IDs ----
+
+const ID_STATUS: Partial<Record<AgentIdRow["status"], string>> = {
+  awaiting_approval: "waiting for the human's approval",
+  registering: "registering in Celo's agent registry",
+};
+
+const acceptsOf = (r: AgentIdRow) => (JSON.parse(r.accepts) as string[]).join(", ");
+const idFee = (r: AgentIdRow) => `at most ${gasText(BigInt(r.max_fee))} ${r.fee_asset}, paid from this wallet (about 640,000 gas, roughly a cent)`;
+
+export function agentIdView(r: AgentIdRow, wallet?: string) {
+  return {
+    quote_id: r.id,
+    status: r.status,
+    ...(ID_STATUS[r.status] ? { step: ID_STATUS[r.status] } : {}),
+    ...(r.agent_id ? { agent_id: r.agent_id } : {}),
+    name: r.name,
+    ...(r.description ? { description: r.description } : {}),
+    accepts: acceptsOf(r),
+    paid_at: wallet ?? r.wallet,
+    registry: "Celo's ERC-8004 identity registry (0x8004A169FB4a3325136EB29fA0ceB6D2e539a432)",
+    network_fee: idFee(r),
+    bitdrum_fee: "none",
+    ...(r.status === "quoted" ? { expires_at: iso(r.expires_at) } : {}),
+    ...(r.tx_hash ? { transaction: celoscan(r.tx_hash) } : {}),
+    ...(r.error ? { error: r.error } : {}),
+  };
+}
+
+export function agentIdPrompt(r: AgentIdRow, wallet: string): Prompt {
+  return {
+    title: "Get an agent ID?",
+    rows: [
+      { label: "Name", value: r.name },
+      ...(r.description ? [{ label: "Description", value: r.description }] : []),
+      { label: "Accepts", value: acceptsOf(r) },
+      { label: "Paid at", value: wallet },
+      { label: "Network", value: "Celo" },
+      { label: "Network fee", value: idFee(r) },
+    ],
+    detail: [
+      "You sign one Celo transaction to Celo's public ERC-8004 agent registry. It gives this wallet a new agent ID, paid at this wallet's address.",
+      "Anyone can read the name and tokens it accepts. Bitdrum gets one ID per wallet. Remesso doesn't issue or control agent IDs, and Bitdrum takes no fee.",
+    ],
+    action: "Approve with passkey",
+    tone: "pay",
+  };
+}
+
+export function agentIdReceipt(r: AgentIdRow, wallet: string) {
+  return receiptText(
+    "Bitdrum agent ID receipt",
+    [
+      ["Agent ID", r.agent_id ?? "pending"],
+      ["Name", r.name],
+      ["Accepts", acceptsOf(r)],
+      ["Paid at", wallet],
+      ["Registry", "Celo ERC-8004 identity registry"],
+      r.tx_hash && ["Registration tx", celoscan(r.tx_hash)],
+      ["Registered at", iso(r.updated_at)],
+      ["Approved by", r.approval ? `human (${r.approval})` : "human"],
+    ],
+    ["One agent ID per wallet: Bitdrum won't register another for this wallet."],
+  );
 }

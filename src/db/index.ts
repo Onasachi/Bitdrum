@@ -174,6 +174,52 @@ export interface RemessoScheduleRow {
   expires_at: number;
   updated_at: number;
   finished_at: number | null;
+  /** Paid to an agent ID: that ID, the wallet the registry named for it when approved, and the payer's own ID. */
+  to_agent_id?: string | null;
+  agent_wallet?: string | null;
+  from_agent_id?: string | null;
+}
+
+export type AgentIdStatus = "quoted" | "awaiting_approval" | "registering" | "registered" | "failed" | "expired";
+
+/**
+ * This wallet's ERC-8004 agent ID, from quote to registration. At most one
+ * row per wallet may be registering or registered (a unique index), so an ID
+ * is never minted twice for the same wallet.
+ */
+export interface AgentIdRow {
+  id: string;
+  /** The wallet's Celo address, lower case: the key the agent ID is kept under. */
+  wallet: string;
+  name: string;
+  description: string | null;
+  /** Token symbols it accepts, as JSON. */
+  accepts: string;
+  agent_uri: string;
+  fee_in: string;
+  fee_asset: string;
+  max_fee: string;
+  status: AgentIdStatus;
+  approval: string | null;
+  tx_hash: string | null;
+  agent_id: string | null;
+  error: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+}
+
+/** A payment proved to have come from one agent ID to another, kept so the same proof can't count twice. */
+export interface AgentProofRow {
+  event_id: string;
+  tx_hash: string;
+  from_agent_id: string | null;
+  to_agent_id: string;
+  amount_units: string;
+  token: string;
+  finality: string;
+  block_number: number;
+  created_at: number;
 }
 
 /** A Remesso payment request (or invoice) this wallet sent, asking to be paid. */
@@ -745,6 +791,37 @@ CREATE TABLE IF NOT EXISTS remesso_asks (
   invoice       TEXT,
   created_at    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_ids (
+  id          TEXT PRIMARY KEY,
+  wallet      TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  description TEXT,
+  accepts     TEXT NOT NULL,
+  agent_uri   TEXT NOT NULL,
+  fee_in      TEXT NOT NULL,
+  fee_asset   TEXT NOT NULL,
+  max_fee     TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  approval    TEXT,
+  tx_hash     TEXT,
+  agent_id    TEXT,
+  error       TEXT,
+  created_at  INTEGER NOT NULL,
+  expires_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_ids_one_per_wallet ON agent_ids(wallet) WHERE status IN ('registering', 'registered');
+CREATE TABLE IF NOT EXISTS agent_proofs (
+  event_id      TEXT PRIMARY KEY,
+  tx_hash       TEXT NOT NULL,
+  from_agent_id TEXT,
+  to_agent_id   TEXT NOT NULL,
+  amount_units  TEXT NOT NULL,
+  token         TEXT NOT NULL,
+  finality      TEXT NOT NULL,
+  block_number  INTEGER NOT NULL,
+  created_at    INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS x402_payments (
   id              TEXT PRIMARY KEY,
   url             TEXT NOT NULL,
@@ -937,7 +1014,7 @@ export class Store {
     const x402Columns = this.db.prepare("PRAGMA table_info(x402_payments)").all() as Array<{ name: string }>;
     if (!x402Columns.some((c) => c.name === "response_text")) this.db.exec("ALTER TABLE x402_payments ADD COLUMN response_text TEXT");
     const remessoColumns = this.db.prepare("PRAGMA table_info(remesso_schedules)").all() as Array<{ name: string }>;
-    for (const [name, type] of [["run_max_fee", "TEXT"], ["amount_sats", "INTEGER"], ["run_tx", "TEXT"], ["cancel_tx", "TEXT"]] as const) {
+    for (const [name, type] of [["run_max_fee", "TEXT"], ["amount_sats", "INTEGER"], ["run_tx", "TEXT"], ["cancel_tx", "TEXT"], ["to_agent_id", "TEXT"], ["agent_wallet", "TEXT"], ["from_agent_id", "TEXT"]] as const) {
       if (!remessoColumns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE remesso_schedules ADD COLUMN ${name} ${type}`);
     }
     const payeeColumns = this.db.prepare("PRAGMA table_info(payees)").all() as Array<{ name: string }>;
@@ -1230,6 +1307,51 @@ export class Store {
     const done = fields.status === "paid" || fields.status === "active" || fields.status === "failed" ? ["finished_at = COALESCE(finished_at, @updated_at)"] : [];
     const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at", ...done].join(", ");
     this.db.prepare(`UPDATE remesso_schedules SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  insertAgentId(r: AgentIdRow): void {
+    const keys = Object.keys(r);
+    this.db.prepare(`INSERT INTO agent_ids (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(r);
+  }
+
+  getAgentIdRow(id: string): AgentIdRow | undefined {
+    return this.db.prepare("SELECT * FROM agent_ids WHERE id = ?").get(id) as AgentIdRow | undefined;
+  }
+
+  /** The wallet's agent ID registration, registered or still registering, if any. */
+  agentIdOf(wallet: string): AgentIdRow | undefined {
+    return this.db.prepare("SELECT * FROM agent_ids WHERE wallet = ? AND status IN ('registering', 'registered') LIMIT 1").get(wallet.toLowerCase()) as AgentIdRow | undefined;
+  }
+
+  /**
+   * Atomically moves an agent ID row between statuses. False if it wasn't in
+   * `from`, or if another row for the same wallet is already registering or
+   * registered (the unique index refuses a second one).
+   */
+  transitionAgentId(id: string, from: AgentIdStatus, to: AgentIdStatus): boolean {
+    try {
+      return this.db.prepare("UPDATE agent_ids SET status = ?, updated_at = ? WHERE id = ? AND status = ?").run(to, now(), id, from).changes === 1;
+    } catch (err) {
+      if (/UNIQUE constraint failed/.test(String((err as Error).message))) return false;
+      throw err;
+    }
+  }
+
+  updateAgentId(id: string, fields: Partial<Omit<AgentIdRow, "id" | "wallet" | "created_at">>): void {
+    const keys = Object.keys(fields);
+    if (keys.length === 0) return;
+    const set = [...keys.filter((k) => k !== "updated_at").map((k) => `${k} = @${k}`), "updated_at = @updated_at"].join(", ");
+    this.db.prepare(`UPDATE agent_ids SET ${set} WHERE id = @id`).run({ ...fields, updated_at: now(), id });
+  }
+
+  /** Keeps a proof's event id; false if it was kept before, so the same payment can't be counted twice. */
+  insertAgentProof(r: AgentProofRow): boolean {
+    const keys = Object.keys(r);
+    return this.db.prepare(`INSERT OR IGNORE INTO agent_proofs (${keys.join(", ")}) VALUES (${keys.map((k) => `@${k}`).join(", ")})`).run(r).changes === 1;
+  }
+
+  getAgentProof(eventId: string): AgentProofRow | undefined {
+    return this.db.prepare("SELECT * FROM agent_proofs WHERE event_id = ?").get(eventId) as AgentProofRow | undefined;
   }
 
   listRemessoSchedules(limit: number): RemessoScheduleRow[] {

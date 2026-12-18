@@ -26,11 +26,12 @@ import { isSolanaAddress } from "./solana/keys.js";
 import type { SolanaSwapNotReady, SolanaSwapPlan, SolanaSwaps } from "./solana/swap.js";
 import { solanaBalanceView, solanaNotReadyView, solanaSendPlan, solanaSendPrompt, solanaSendReceipt, solanaSendRow, solanaSendView, solanaSwapPlan, solanaSwapPrompt, solanaSwapReceipt, solanaSwapRow, solanaSwapView } from "./solana/service.js";
 import { WSOL_MINT } from "./solana/tx.js";
-import type { RemessoScheduleRow } from "./db/index.js";
+import type { AgentIdRow, RemessoScheduleRow } from "./db/index.js";
 import { Interface, getAddress, hexlify } from "ethers";
 import { INVOICE_DOMAIN } from "remesso-sdk";
 import { PAYMENT_START_MARGIN, REMESSO_EXECUTOR, RUN_GAS, SCHEDULE_TOKEN, runFromLogs, runNowData, runPaidTo, usdtUnitsOf, approveData, cancelScheduleData, createScheduleData, executorRules, getSchedule, paymentTerms, paymentTimes, scheduleIdFromLogs, schedulesOf, usdtText, type PaymentInput, type PaymentTerms } from "./remesso/schedules.js";
-import { cancelPrompt, onChainView, requestView, x402Prompt, x402View, schedulePrompt, scheduleReceipt, scheduleView } from "./remesso/views.js";
+import { agentIdPrompt, agentIdReceipt, agentIdView, cancelPrompt, onChainView, requestView, x402Prompt, x402View, schedulePrompt, scheduleReceipt, scheduleView } from "./remesso/views.js";
+import { AGENT_REGISTRY, acceptsUsdt, agentError, agentIdFromLogs, agentIdText, registerData, registration, sdkAgents, tokenName, type AgentDirectory } from "./remesso/agents.js";
 import { X402_MAX_UNITS, paymentHeader, pickRequirement, responseText, settlementTx, type X402Requirement } from "./remesso/x402.js";
 import type { X402Row } from "./db/index.js";
 import { isIP } from "node:net";
@@ -172,6 +173,8 @@ export interface ServiceDeps {
   remessoFetch?: FetchLike;
   /** How long a request's answer is retried while Remesso's indexer catches up. */
   remessoAnswerWaitMs?: number;
+  /** Celo's agent ID registry, read through remesso-sdk by default; a fake in tests. */
+  agentDirectory?: (rpcUrl: string, address: string) => AgentDirectory;
   /** Between tries of runNow while a node catches up with the allowance. */
   remessoRetryMs?: number;
   log?: (msg: string) => void;
@@ -2574,7 +2577,7 @@ export class PaymentService {
     return this.operation(async () => this.quotePaymentRow(await this.remessoWallet(), input));
   }
 
-  private async quotePaymentRow(r: Awaited<ReturnType<PaymentService["remessoWallet"]>>, input: PaymentInput, req?: RequestTerms) {
+  private async quotePaymentRow(r: Awaited<ReturnType<PaymentService["remessoWallet"]>>, input: PaymentInput, req?: RequestTerms, agent?: { to_agent_id: string; agent_wallet: string; from_agent_id: string | null }) {
     const rules = await executorRules(r.rpc);
     if (!rules.allowed) throw new UserError("Remesso's contract isn't taking USDT payments right now.");
     const at = now();
@@ -2635,6 +2638,7 @@ export class PaymentService {
       expires_at: at + this.deps.quoteTtlSecs,
       updated_at: at,
       finished_at: null,
+      ...(agent ?? {}),
     };
     this.deps.store.insertRemessoSchedule(row);
     return {
@@ -2642,6 +2646,268 @@ export class PaymentService {
       needs_human_approval: true,
       next: "Read the whole recipient address and the amount back to the human, then call send_remesso_payment with this payment_id. They approve with their passkey.",
     };
+  }
+
+  // ---- Agent IDs (ERC-8004 on Celo, through remesso-sdk) ----
+
+  private agentDirectory(r: Awaited<ReturnType<PaymentService["remessoWallet"]>>): AgentDirectory {
+    return (this.deps.agentDirectory ?? sdkAgents)(r.chain.rpc, r.evm.address);
+  }
+
+  /** This wallet's saved agent ID, if it has one. Reads only. */
+  myAgentId(address: string): string | undefined {
+    const row = this.deps.store.agentIdOf(address);
+    return row?.status === "registered" ? row.agent_id ?? undefined : undefined;
+  }
+
+  /**
+   * Prices getting an ERC-8004 agent ID for this wallet's Celo address. If the
+   * wallet already has one (or is getting one), says so and quotes nothing:
+   * every registration mints a new ID. Signs nothing and moves nothing.
+   */
+  async quoteAgentId(input: { name: string; description?: string; accepts?: string[] }) {
+    return this.operation(async () => {
+      const r = await this.remessoWallet();
+      const { store } = this.deps;
+      const existing = store.agentIdOf(r.evm.address);
+      if (existing) {
+        return {
+          ...agentIdView(existing),
+          note: existing.status === "registered"
+            ? `This wallet already has agent ID ${existing.agent_id}. Bitdrum doesn't register a second one: every registration would mint a new ID.`
+            : "This wallet's agent ID is still being registered. Call register_agent_id with this quote_id to finish it.",
+        };
+      }
+      const accepts = input.accepts?.length ? input.accepts : ["USDT"];
+      const reg = registration({ name: input.name, ...(input.description ? { description: input.description } : {}), accepts, referenceRequired: false });
+      const gas = await this.remessoGas(r.rpc, r.chain.feeCurrency, r.evm.address, AGENT_REGISTRY, reg.data);
+      const fee = await this.remessoFeeChoice(r, gas);
+      if (fee.feeIn === "usdt") {
+        const need = fee.maxFee / 10n ** 12n + 1n;
+        const held = await r.rpc.tokenBalance(SCHEDULE_TOKEN.address, r.evm.address);
+        if (held < need) throw new UserError(`This wallet has no CELO and not enough USDT on Celo for the network fee (about ${usdtText(need)} USDT). Add a little CELO or USDT, then quote again.`);
+      }
+      const at = now();
+      const row: AgentIdRow = {
+        id: `ai_${shortId()}`,
+        wallet: r.evm.address.toLowerCase(),
+        name: input.name.trim(),
+        description: input.description?.trim() || null,
+        accepts: JSON.stringify(reg.accepts),
+        agent_uri: reg.uri,
+        fee_in: fee.feeIn,
+        fee_asset: fee.feeAsset,
+        max_fee: fee.maxFee.toString(),
+        status: "quoted",
+        approval: null,
+        tx_hash: null,
+        agent_id: null,
+        error: null,
+        created_at: at,
+        expires_at: at + this.deps.quoteTtlSecs,
+        updated_at: at,
+      };
+      store.insertAgentId(row);
+      return {
+        ...agentIdView(row, r.evm.address),
+        needs_human_approval: true,
+        next: "Show the human the name, the tokens it accepts, the wallet it will be paid at and the network fee, then call register_agent_id with this quote_id. They approve with their passkey.",
+      };
+    });
+  }
+
+  /** Registers a quoted agent ID once the human approves. Never mints a second ID for the same wallet. */
+  async registerAgentId(id: string, ctx: RequestContext = {}) {
+    return this.operation(async () => {
+      const { store } = this.deps;
+      const row = store.getAgentIdRow(id);
+      if (!row) throw new UserError(`No agent ID quote ${id}. Call quote_agent_id first.`);
+      const r = await this.remessoWallet();
+      if (row.wallet !== r.evm.address.toLowerCase()) throw new UserError("That quote is for another wallet.");
+      if (row.status === "registered") return { ...agentIdView(row, r.evm.address), note: `This wallet's agent ID is ${row.agent_id}.` };
+      if (row.status === "registering") return this.finishAgentId(r, id);
+      if (row.status !== "quoted") return { ...agentIdView(row, r.evm.address), note: "This quote was already used or has ended. Call quote_agent_id again." };
+      const other = store.agentIdOf(r.evm.address);
+      if (other) return { ...agentIdView(other, r.evm.address), note: "This wallet already has an agent ID, or is getting one. Nothing new was registered." };
+      if (row.expires_at <= now()) {
+        store.transitionAgentId(id, "quoted", "expired");
+        throw new UserError("This quote expired. Call quote_agent_id again.");
+      }
+      if (!store.transitionAgentId(id, "quoted", "awaiting_approval")) return { ...agentIdView(store.getAgentIdRow(id)!, r.evm.address), note: "This registration was already started." };
+      try {
+        return await this.approveThen(ctx, agentIdPrompt(row, r.evm.address), "call register_agent_id again with the same quote_id to finish it (it never registers twice)", async (approvedBy) => {
+          if (now() > row.expires_at + APPROVAL_WINDOW_SECS) {
+            store.transitionAgentId(id, "awaiting_approval", "expired");
+            throw new UserError("This approval came too late for the quote. Nothing was registered. Quote again.");
+          }
+          // The unique index lets only one registration per wallet past this point.
+          if (!store.transitionAgentId(id, "awaiting_approval", "registering")) {
+            store.transitionAgentId(id, "awaiting_approval", "failed");
+            store.updateAgentId(id, { error: "This wallet already has an agent ID, or is getting one." });
+            throw new UserError("This wallet already has an agent ID, or is getting one. Nothing new was registered.");
+          }
+          store.updateAgentId(id, { approval: approvedBy });
+          try {
+            const q = await r.evm.quoteCall("celo", AGENT_REGISTRY, registerData(row.agent_uri), row.fee_in === "usdt" ? "usdt" : "native", BigInt(row.max_fee));
+            const sent = await r.evm.sendOrKeep(this.agentIdKey(id), q);
+            if (sent?.txHash) store.updateAgentId(id, { tx_hash: sent.txHash });
+          } catch (err) {
+            if (!r.evm.has(this.agentIdKey(id))) {
+              store.updateAgentId(id, { status: "failed", error: `${err instanceof UserError ? err.message : "The registration stopped before it went out."} Nothing was registered.` });
+              return agentIdView(store.getAgentIdRow(id)!, r.evm.address);
+            }
+            // It may have gone out: look the transaction up rather than send another.
+          }
+          return this.finishAgentId(r, id);
+        });
+      } catch (err) {
+        if (store.transitionAgentId(id, "awaiting_approval", "failed")) store.updateAgentId(id, { error: "It wasn't approved, so nothing was registered." });
+        throw err;
+      }
+    });
+  }
+
+  private agentIdKey(id: string): string {
+    return `${id}-register`;
+  }
+
+  /** Follows a sent registration to its ID, read from the registry's own log. Never sends again. */
+  private async finishAgentId(r: Awaited<ReturnType<PaymentService["remessoWallet"]>>, id: string) {
+    const { store } = this.deps;
+    const view = () => agentIdView(store.getAgentIdRow(id)!, r.evm.address);
+    if (!r.evm.has(this.agentIdKey(id))) {
+      store.updateAgentId(id, { status: "failed", error: "The registration never went out. Nothing was registered." });
+      return view();
+    }
+    const done = await r.evm.settled(this.agentIdKey(id), REMESSO_TX_WAIT_MS);
+    if (done.txHash) store.updateAgentId(id, { tx_hash: done.txHash });
+    if (done.status === "pending") return { ...view(), note: "The registration is still confirming on Celo. Call register_agent_id again with the same quote_id to finish it (it never registers twice)." };
+    if (done.status === "failed") {
+      store.updateAgentId(id, { status: "failed", error: "The registration failed on Celo, so no agent ID was made." });
+      return view();
+    }
+    const agentId = agentIdFromLogs((done.txHash ? await r.rpc.receipt(done.txHash) : null)?.logs, r.evm.address);
+    if (agentId === undefined) return { ...view(), note: "The registration went through, but its agent ID couldn't be read from Celo yet. Call register_agent_id again with the same quote_id; it won't register twice." };
+    store.updateAgentId(id, { status: "registered", agent_id: agentId.toString(), error: null });
+    const out = view();
+    return {
+      ...out,
+      receipt: agentIdReceipt(store.getAgentIdRow(id)!, r.evm.address),
+      note: `This wallet is agent ${agentId} in Celo's agent registry. Other agents pay it by that number, at ${r.evm.address}.`,
+    };
+  }
+
+  /** Why an approved agent payment no longer matches the registry, or undefined if it still does. */
+  private async agentStillMatches(r: Awaited<ReturnType<PaymentService["remessoWallet"]>>, row: RemessoScheduleRow): Promise<string | undefined> {
+    const dir = this.agentDirectory(r);
+    try {
+      if (row.from_agent_id) await dir.assertSender({ from: row.from_agent_id, funding: "wallet" });
+      const found = await dir.find(row.to_agent_id!);
+      if (!found.wallet) return `Agent ${row.to_agent_id} no longer has a wallet in the registry.`;
+      if (getAddress(found.wallet) !== getAddress(row.agent_wallet ?? row.recipient)) return `Agent ${row.to_agent_id}'s registered wallet changed since you approved (now ${getAddress(found.wallet)}).`;
+      if (!acceptsUsdt(found)) return `Agent ${row.to_agent_id} no longer accepts USDT.`;
+      return undefined;
+    } catch (err) {
+      try {
+        agentError(err);
+      } catch (e) {
+        return (e as Error).message.replace(/ Nothing was sent\.$/, "");
+      }
+    }
+  }
+
+  /**
+   * Prices paying another agent by its agent ID, from this wallet's USDT on
+   * Celo, labelled as from this wallet's own agent ID when it has one. Where
+   * to pay comes only from the registry. Signs nothing and moves nothing.
+   */
+  async quoteAgentPayment(input: { to: string; amount?: number; requestId?: string; from?: string }) {
+    return this.operation(async () => {
+      const r = await this.remessoWallet();
+      const dir = this.agentDirectory(r);
+      const to = agentIdText(input.to, "receiving agent ID");
+      const from = input.from !== undefined ? agentIdText(input.from, "your agent ID") : this.myAgentId(r.evm.address);
+      const sender = from === undefined ? undefined : await dir.assertSender({ from, funding: "wallet" }).catch(agentError);
+      const found = await dir.find(to).catch(agentError);
+      if (!found.wallet) throw new UserError(`Agent ${to} can't be paid: ${found.note ?? "it has no wallet in the registry"}. Nothing was sent.`);
+      if (sender && sender.agentId === found.agentId) throw new UserError("That's this wallet's own agent ID: an agent can't pay itself.");
+      if (!found.profile) throw new UserError(`Agent ${to} has no payment profile Bitdrum can read (${found.note ?? "no remesso entry"}), so it can't be paid by ID. Nothing was sent.`);
+      const accepts = found.profile.assets.filter((a) => a.network === "eip155:42220").map((a) => tokenName(a.asset));
+      if (!acceptsUsdt(found)) throw new UserError(`Agent ${to} doesn't accept USDT on Celo (it lists ${accepts.join(", ") || "no Celo tokens"}). Bitdrum pays in USDT only, so nothing was sent.`);
+      const wallet = getAddress(found.wallet);
+      if (wallet === getAddress(r.evm.address)) throw new UserError(`Agent ${to} is paid at this wallet's own address, so there's nothing to send.`);
+      let req: RequestTerms | undefined;
+      if (input.requestId) {
+        if (input.amount !== undefined) throw new UserError("Give the request on its own: its amount comes from it.");
+        req = requestTerms(await this.remessoApi().status(input.requestId), r.evm.address);
+        if (getAddress(req.to) !== wallet) throw new UserError(`That request pays ${req.to}, which isn't agent ${to}'s registered wallet (${wallet}). Nothing was sent.`);
+      } else if (found.profile.reference?.required) {
+        throw new UserError(`Agent ${to} takes payments only against one of its payment requests. Ask it for one, then quote again with its request_id (payment_requests lists the requests sent to this wallet).`);
+      } else if (input.amount === undefined) {
+        throw new UserError(`Give amount: the USDT agent ${to} should receive.`);
+      }
+      const pay = req ? { to: wallet, receive: Number(req.receiveUnits) / 1e6 } : { to: wallet, receive: input.amount };
+      const out = await this.quotePaymentRow(r, pay, req, { to_agent_id: to, agent_wallet: wallet, from_agent_id: sender ? sender.agentId.toString() : null });
+      return {
+        ...out,
+        to_agent: { agent_id: to, registered_wallet: wallet, accepts, ...(found.profile.reference?.required ? { needs_request: true } : {}) },
+        from_agent: sender ? { agent_id: sender.agentId.toString(), wallet: getAddress(sender.wallet) } : "none: this payment won't be labelled as from an agent ID (get one with quote_agent_id)",
+        next: `Read the receiving agent ID, its registered wallet (${wallet}), the tokens it accepts and the amount back to the human, then call send_agent_payment with this payment_id. They approve with their passkey.`,
+      };
+    });
+  }
+
+  /** Sends a quoted agent payment once the human approves; the registry is checked again before anything is signed. */
+  async sendAgentPayment(id: string, ctx: RequestContext = {}) {
+    const row = this.deps.store.getRemessoSchedule(id);
+    if (!row) throw new UserError(`No agent payment quote ${id}. Call quote_agent_payment first.`);
+    if (!row.to_agent_id) throw new UserError("That quote isn't a payment to an agent ID. Use send_remesso_payment for it.");
+    return this.sendRemessoPayment(id, ctx);
+  }
+
+  /**
+   * Proves a payment to this wallet's agent ID (or `to`) came from the agent ID
+   * `from`, with the exact amount of USDT, against the registry at the
+   * payment's block. Each payment proves once. Reads only.
+   */
+  async verifyAgentPayment(input: { txHash: string; from: string; amount: number; to?: string; finality?: "finalized" | "included" }) {
+    return this.operation(async () => {
+      const r = await this.remessoWallet();
+      if (!/^0x[0-9a-fA-F]{64}$/.test(input.txHash)) throw new UserError("Give the payment's Celo transaction hash: 0x and 64 hex characters.");
+      const from = agentIdText(input.from, "paying agent ID");
+      const to = input.to !== undefined ? agentIdText(input.to, "receiving agent ID") : this.myAgentId(r.evm.address);
+      if (!to) throw new UserError("This wallet has no agent ID yet, so name the receiving agent ID with to (or get one with quote_agent_id).");
+      const units = usdtUnitsOf(input.amount);
+      const finality = input.finality ?? "finalized";
+      const proof = await this.agentDirectory(r).verifyPayment({ txHash: input.txHash as `0x${string}`, from, to, token: "USDT", amount: usdtText(units), finality }).catch(agentError);
+      const kept = this.deps.store.insertAgentProof({
+        event_id: proof.eventId,
+        tx_hash: proof.txHash,
+        from_agent_id: from,
+        to_agent_id: to,
+        amount_units: proof.amount.toString(),
+        token: getAddress(proof.token),
+        finality: proof.finality,
+        block_number: Number(proof.blockNumber),
+        created_at: now(),
+      });
+      if (!kept) {
+        const earlier = this.deps.store.getAgentProof(proof.eventId)!;
+        throw new UserError(`This payment was already confirmed on ${new Date(earlier.created_at * 1000).toISOString()}. The same payment can't be counted twice.`);
+      }
+      return {
+        verified: true,
+        from_agent: { agent_id: from, wallet: proof.fromAgent ? getAddress(proof.fromAgent.wallet) : getAddress(proof.from) },
+        to_agent: { agent_id: to, wallet: getAddress(proof.toAgent.wallet) },
+        amount: `${usdtText(proof.amount)} USDT`,
+        finality: proof.finality,
+        block: Number(proof.blockNumber),
+        transaction: `https://celoscan.io/tx/${proof.txHash}`,
+        event_id: proof.eventId,
+        ...(proof.finality === "included" ? { warning: "Included, not finalized: it could still be reorganized. Check again with finality finalized before giving anything of value." } : {}),
+        note: "Both agent IDs' wallets were read from the registry at the payment's block. This payment is now recorded, so it can't be counted again.",
+      };
+    });
   }
 
   /** The Remesso payment requests waiting for this wallet: pending and under 30 days old. Reads only. */
@@ -2972,6 +3238,14 @@ export class PaymentService {
     }
     if (!store.transitionRemessoSchedule(row.id, "awaiting_approval", "creating")) throw new UserError("This payment was already started.");
     store.updateRemessoSchedule(row.id, { approval: approvedBy });
+    if (row.to_agent_id) {
+      // The registry again, after the human approved: pay only the wallet they saw.
+      const changed = await this.agentStillMatches(r, row);
+      if (changed) {
+        store.updateRemessoSchedule(row.id, { status: "failed", error: `${changed} Nothing was sent.` });
+        return this.paymentResult(store.getRemessoSchedule(row.id)!);
+      }
+    }
     // Limits again at send time: other payments may have gone out while this one waited.
     try {
       await this.nairaAmountSats(r.wallet, row.amount_usd, row.id);

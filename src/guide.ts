@@ -85,6 +85,24 @@ const MENU: Record<string, MenuOption> = {
     what_happens:
       "Sends SOL, USDT or another Solana token from your Solana address to someone else's Solana wallet. You approve the amount and the whole address with Face ID; Bitdrum checks the transfer first, so exactly that amount arrives. If they've never held the token, opening their account for it costs about 0.0015 SOL. Network fees are paid in SOL.",
   },
+  agent_id: {
+    option: "Get an agent ID",
+    say: "Get my wallet an agent ID called Amaka's shop agent",
+    what_happens:
+      "Registers your wallet's Celo address in Celo's public ERC-8004 agent registry, so other agents can find it by number and pay it in USDT. One transaction, about a cent of network fee, approved with Face ID. Bitdrum gets one agent ID per wallet and takes no fee.",
+  },
+  agent_pay: {
+    option: "Pay an agent by its agent ID",
+    say: "Pay agent 1234 2 USDT",
+    what_happens:
+      "Looks the agent ID up in Celo's registry: where it's paid comes only from the registry, never from a message or a web page. You see its registered wallet and the tokens it accepts, then approve with Face ID. Sent from your USDT on Celo through Remesso (0.25% Remesso fee, no Bitdrum fee), labelled as from your own agent ID if you have one.",
+  },
+  agent_verify: {
+    option: "Check a payment came from an agent",
+    say: "Did agent 1234 pay me 2 USDT in 0x…?",
+    what_happens:
+      "Checks on Celo that the payment went to your agent ID's wallet from that agent ID's wallet, with the exact amount, both read from the registry at the payment's block. Each payment counts once.",
+  },
   backup: {
     option: "Back up my wallet",
     say: "How do I back up my wallet?",
@@ -96,7 +114,7 @@ const MENU: Record<string, MenuOption> = {
  * A personalized getting-started menu: the user's wallet state, the most
  * useful next step, and things they can ask, with exact phrases to say.
  */
-export async function buildGuide(service: PaymentService, recoveryUrl?: string, swaps = false, naira = false, bills = false, solana = false) {
+export async function buildGuide(service: PaymentService, recoveryUrl?: string, swaps = false, naira = false, bills = false, solana = false, agents = false) {
   let state: Record<string, unknown> | null = null;
   let next: MenuOption;
   let notice: string | undefined;
@@ -120,7 +138,7 @@ export async function buildGuide(service: PaymentService, recoveryUrl?: string, 
     next = MENU.balance!;
   }
 
-  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", ...(swaps ? ["swap"] : []), ...(solana ? ["solana", "solana_send"] : []), ...(naira ? ["naira"] : []), ...(bills ? ["bills"] : []), "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
+  const order = ["balance", "topup", "pay", "payee", "address", "usd", "stablecoin", ...(swaps ? ["swap"] : []), ...(solana ? ["solana", "solana_send"] : []), ...(naira ? ["naira"] : []), ...(bills ? ["bills"] : []), ...(agents ? ["agent_id", "agent_pay", "agent_verify"] : []), "history", "limits", ...(recoveryUrl ? ["backup"] : [])];
   return {
     welcome:
       "Bitdrum is your Bitcoin wallet inside Claude. Pay people in sats or Bitcoin USD over Lightning, following your approved limits and trusted-payee settings.",

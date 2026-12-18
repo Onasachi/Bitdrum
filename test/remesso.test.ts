@@ -11,6 +11,7 @@ import { UserError } from "../src/errors.js";
 import type { Prompt } from "../src/passkey/bridge.js";
 import { PaymentService } from "../src/payments.js";
 import { EXECUTOR_IFACE, REMESSO_EXECUTOR, createScheduleData, paymentTerms, paymentTimes, scheduleIdFromLogs, usdtUnitsOf } from "../src/remesso/schedules.js";
+import type { AgentDirectory } from "../src/remesso/agents.js";
 import { parseCip64 } from "../src/wallet/celo-tx.js";
 import { EVM_CHAINS } from "../src/wallet/evm-chains.js";
 import { EvmUsdt, RpcError, wdkSigner, type EvmReceipt, type EvmRpc, type EvmSigner } from "../src/wallet/evm.js";
@@ -200,7 +201,7 @@ function fakeApi(events?: () => string[]) {
   return { fetchImpl, requests, answers, notified, invoices, add, setUnseen: (n: number) => void (unseen = n), setRefuse: (status: number) => void (refuse = status) };
 }
 
-async function setup(o: { celo?: bigint; usdt?: string; decline?: boolean; allowed?: boolean; selfCustodial?: boolean; api?: ReturnType<typeof fakeApi>; x402?: typeof fetch; answerWaitMs?: number } = {}) {
+async function setup(o: { celo?: bigint; usdt?: string; decline?: boolean; allowed?: boolean; selfCustodial?: boolean; api?: ReturnType<typeof fakeApi>; x402?: typeof fetch; answerWaitMs?: number; agents?: AgentDirectory } = {}) {
   signer ??= await wdkSigner({ type: "mnemonic", mnemonic: MNEMONIC });
   const chain = new Chain();
   chain.usdt.set(ME, parseUnits(o.usdt ?? "100", 6));
@@ -217,6 +218,7 @@ async function setup(o: { celo?: bigint; usdt?: string; decline?: boolean; allow
     remesso: () => o.allowed ?? true,
     remessoFetch: (o.api ?? fakeApi()).fetchImpl as never, remessoAnswerWaitMs: o.answerWaitMs ?? 30_000, remessoRetryMs: 1,
     ...(o.x402 ? { x402Fetch: o.x402 } : {}),
+    ...(o.agents ? { agentDirectory: () => o.agents! } : {}),
   });
   return { chain, store, svc, prompts };
 }
@@ -704,5 +706,109 @@ describe("x402 from Celo USDT", () => {
     expect(out.status).toBe("failed");
     expect(out.error).toMatch(/didn't take the payment/);
     expect(s.store.spentSince(0)).toBe(0);
+  });
+});
+
+/** Celo's agent registry, faked: IDs to wallets and payee profiles, which a test can change mid-payment. */
+function fakeRegistry() {
+  const usdtAsset = { network: "eip155:42220", asset: USDT.toLowerCase() };
+  const ids = new Map<string, { wallet: string | null; assets: Array<{ network: string; asset: string }>; required?: boolean; profile?: boolean }>();
+  const dir: AgentDirectory = {
+    async find(id) {
+      const a = ids.get(String(id));
+      if (!a) return { agentId: BigInt(id), wallet: null, profile: null, note: "it has no agentWallet set, so don't pay it" };
+      return { agentId: BigInt(id), wallet: a.wallet as `0x${string}` | null, profile: a.profile === false ? null : ({ assets: a.assets, reference: { required: a.required === true } } as never), ...(a.wallet ? {} : { note: "it has no agentWallet set, so don't pay it" }) };
+    },
+    async assertSender({ from }) {
+      const a = ids.get(String(from));
+      if (!a?.wallet || getAddress(a.wallet) !== ME) throw Object.assign(new Error(`agent ${from}'s registered wallet is ${a?.wallet}; this payment would come from ${ME}`), { code: "refused" });
+      return { agentId: BigInt(from), wallet: ME };
+    },
+    async verifyPayment() {
+      throw new Error("not in these tests");
+    },
+  };
+  return { dir, ids, usdtAsset };
+}
+
+describe("paying agents by agent ID", () => {
+  it("pays the wallet the registry names, labelled with this wallet's own ID", async () => {
+    const reg = fakeRegistry();
+    reg.ids.set("7", { wallet: ME, assets: [reg.usdtAsset] });
+    reg.ids.set("12", { wallet: FRIEND, assets: [reg.usdtAsset] });
+    const s = await setup({ agents: reg.dir });
+    const q = (await s.svc.quoteAgentPayment({ to: "12", amount: 2, from: "7" })) as View;
+    expect(q.to_agent).toMatchObject({ agent_id: "12", registered_wallet: FRIEND, accepts: ["USDT"] });
+    expect(q.recipient_gets).toBe("2 USDT");
+    const out = (await s.svc.sendAgentPayment(q.payment_id)) as View;
+    expect(out.status).toBe("paid");
+    expect(s.chain.usdt.get(FRIEND)).toBeGreaterThanOrEqual(2_000_000n);
+    expect(out.receipt).toContain("From agent ID");
+    expect(rowsOf(s.prompts[0]!)["To agent ID"]).toContain("12");
+  });
+
+  it("sends nothing when the registry's wallet changes after the human approved", async () => {
+    const reg = fakeRegistry();
+    reg.ids.set("12", { wallet: FRIEND, assets: [reg.usdtAsset] });
+    const s = await setup({ agents: reg.dir });
+    const q = (await s.svc.quoteAgentPayment({ to: "12", amount: 2 })) as View;
+    expect(q.from_agent).toMatch(/none/);
+    reg.ids.set("12", { wallet: "0x000000000000000000000000000000000000dEaD", assets: [reg.usdtAsset] });
+    const out = (await s.svc.sendAgentPayment(q.payment_id)) as View;
+    expect(out.status).toBe("failed");
+    expect(out.error).toMatch(/registered wallet changed.*Nothing was sent/);
+    expect(s.chain.receipts.size).toBe(0);
+  });
+
+  it("refuses an ID with no wallet or no profile, and one that requires a request", async () => {
+    const reg = fakeRegistry();
+    reg.ids.set("1", { wallet: null, assets: [reg.usdtAsset] });
+    reg.ids.set("2", { wallet: FRIEND, assets: [reg.usdtAsset], profile: false });
+    reg.ids.set("3", { wallet: FRIEND, assets: [reg.usdtAsset], required: true });
+    const s = await setup({ agents: reg.dir });
+    await expect(s.svc.quoteAgentPayment({ to: "1", amount: 2 })).rejects.toThrow(/can't be paid: it has no agentWallet/);
+    await expect(s.svc.quoteAgentPayment({ to: "2", amount: 2 })).rejects.toThrow(/no payment profile/);
+    await expect(s.svc.quoteAgentPayment({ to: "3", amount: 2 })).rejects.toThrow(/only against one of its payment requests/);
+    await expect(s.svc.quoteAgentPayment({ to: "abc", amount: 2 })).rejects.toThrow(/whole number/);
+    expect(s.chain.receipts.size).toBe(0);
+  });
+
+  it("pays a request-only agent through its request, to its registered wallet only", async () => {
+    const api = fakeApi();
+    api.add("9b2e4c1a-0d3f-4a5b-8c6d-7e8f9a0b1c2d", { amount: "3" });
+    const reg = fakeRegistry();
+    reg.ids.set("3", { wallet: FRIEND, assets: [reg.usdtAsset], required: true });
+    reg.ids.set("4", { wallet: "0x000000000000000000000000000000000000dEaD", assets: [reg.usdtAsset], required: true });
+    const s = await setup({ agents: reg.dir, api });
+    await expect(s.svc.quoteAgentPayment({ to: "4", requestId: "9b2e4c1a-0d3f-4a5b-8c6d-7e8f9a0b1c2d" })).rejects.toThrow(/isn't agent 4's registered wallet/);
+    const q = (await s.svc.quoteAgentPayment({ to: "3", requestId: "9b2e4c1a-0d3f-4a5b-8c6d-7e8f9a0b1c2d" })) as View;
+    expect(q.request_id).toBe("9b2e4c1a-0d3f-4a5b-8c6d-7e8f9a0b1c2d");
+    expect(q.recipient_gets).toBe("3 USDT");
+  });
+
+  it("won't send a plain Remesso quote as an agent payment", async () => {
+    const s = await setup({ agents: fakeRegistry().dir });
+    const q = (await s.svc.quoteRemessoPayment({ to: FRIEND, amount: 5 })) as View;
+    await expect(s.svc.sendAgentPayment(q.payment_id)).rejects.toThrow(/isn't a payment to an agent ID/);
+  });
+});
+
+describe("agent ID records", () => {
+  it("lets only one registration per wallet past approval, so an ID is never minted twice", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentid-"));
+    dirs.push(dir);
+    const store = new Store(path.join(dir, "w.db"));
+    const row = (id: string) => ({ id, wallet: ME.toLowerCase(), name: "a", description: null, accepts: '["USDT"]', agent_uri: "data:,", fee_in: "native", fee_asset: "CELO", max_fee: "1", status: "quoted" as const, approval: null, tx_hash: null, agent_id: null, error: null, created_at: 1, expires_at: 2, updated_at: 1 });
+    store.insertAgentId(row("ai_1"));
+    store.insertAgentId(row("ai_2"));
+    expect(store.transitionAgentId("ai_1", "quoted", "registering")).toBe(true);
+    expect(store.transitionAgentId("ai_2", "quoted", "registering")).toBe(false);
+    store.updateAgentId("ai_1", { status: "registered", agent_id: "42" });
+    expect(store.agentIdOf(ME)!.agent_id).toBe("42");
+    expect(store.transitionAgentId("ai_2", "quoted", "registering")).toBe(false);
+    // A failed one frees the wallet for another try.
+    store.updateAgentId("ai_1", { status: "failed" });
+    expect(store.transitionAgentId("ai_2", "quoted", "registering")).toBe(true);
+    store.close();
   });
 });
