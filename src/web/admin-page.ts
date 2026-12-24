@@ -21,6 +21,11 @@ function fixed(units: bigint, decimals: number, places: number): string {
   return `${grouped(rounded / scale)}.${(rounded % scale).toString().padStart(places, "0")}`;
 }
 
+/** Six-decimal stablecoin units in cents, rounded. */
+const stableCents = (units: bigint) => (units + 5_000n) / 10_000n;
+/** Dollars sent: payments, Remesso payments and payouts. */
+const sentCents = (p: { paymentCents: bigint; payoutCents: bigint; remessoUnits: bigint }) => p.paymentCents + p.payoutCents + stableCents(p.remessoUnits);
+
 const naira = (kobo: bigint) => `₦${fixed(kobo, 2, 0)}`;
 const dollars = (cents: bigint) => `$${fixed(cents, 2, 2)}`;
 
@@ -107,10 +112,10 @@ function columnChart(o: { title: string; caption: string; prefix: string; series
 
 const sentDay = (d: DayTotals): ChartDay => ({
   day: d.day,
-  values: [Number(d.paymentCents) / 100, Number(d.payoutCents) / 100],
-  shown: [dollars(d.paymentCents), dollars(d.payoutCents)],
-  total: dollars(d.paymentCents + d.payoutCents),
-  activity: `${plural(d.payments, "payment")}, ${plural(d.payouts, "payout")}`,
+  values: [Number(d.paymentCents) / 100, Number(stableCents(d.remessoUnits)) / 100, Number(d.payoutCents) / 100],
+  shown: [dollars(d.paymentCents), dollars(stableCents(d.remessoUnits)), dollars(d.payoutCents)],
+  total: dollars(sentCents(d)),
+  activity: `${plural(d.payments, "payment")}, ${plural(d.remessoPayments, "Remesso payment")}, ${plural(d.payouts, "payout")}`,
 });
 
 const payoutDay = (d: DayTotals): ChartDay => ({
@@ -130,8 +135,9 @@ const swapDay = (d: DayTotals): ChartDay => ({
 });
 
 const PERIOD_ROWS: ReadonlyArray<readonly [string, (p: PeriodTotals) => string]> = [
-  ["Sent through Bitdrum", (p) => dollars(p.paymentCents + p.payoutCents)],
+  ["Sent through Bitdrum", (p) => dollars(sentCents(p))],
   ["Payments", (p) => count(p.payments)],
+  ["Remesso payments", (p) => count(p.remessoPayments)],
   ["Paid to banks", (p) => naira(p.paidKobo)],
   ["Payouts", (p) => count(p.payouts)],
   ["USDT swapped", (p) => token(p.swappedUsdt)],
@@ -271,7 +277,7 @@ function remessoSection(r: RemessoTotals): string {
       )}</div>
     </div>
     <ul class="notes">
-      <li>Every payment here was sent on Celo from a Bitdrum wallet, through Remesso's contract or, for x402, straight to the service. They aren't in "Sent through Bitdrum".</li>
+      <li>Every payment here was sent on Celo from a Bitdrum wallet, through Remesso's contract or, for x402, straight to the service. They're in "Sent through Bitdrum" at what their recipients got.</li>
       <li>Paid to recipients is what they got, in USDT as dollars. Remesso's 0.25% is on top, paid by the payer; x402 prices carry none. Bitdrum takes no fee on either.</li>
       <li>Tests between Bitdrum's own wallets are counted too.${r.inProgress ? ` ${plural(r.inProgress, "payment")} still on the way.` : ""}</li>
     </ul>
@@ -342,12 +348,12 @@ export function renderTotals(t: Totals, cashback?: CashbackTotals, bnbGas?: BnbG
     : "";
   const feeValue = all.feesUsdt === 0n && all.feesCngn > 0n ? tokenFigure(all.feesCngn, "cNGN") : tokenFigure(all.feesUsdt, "USDT");
   const feeSub = all.feesUsdt > 0n && all.feesCngn > 0n ? `and ${token(all.feesCngn)} cNGN` : "collected so far";
-  const sent = all.paymentCents + all.payoutCents;
-  const activeDays = t.days.filter((d) => d.payments || d.payouts || d.swaps).reverse();
+  const sent = sentCents(all);
+  const activeDays = t.days.filter((d) => d.payments || d.remessoPayments || d.payouts || d.swaps).reverse();
   const daily = activeDays.length
     ? table(
-        ["Day", "Sent", "Payments", "Payouts", "Busha", "Paycrest", "Swaps", "USDT swapped"],
-        activeDays.map((d) => [longDay(d.day), dollars(d.paymentCents + d.payoutCents), count(d.payments), count(d.payouts), naira(d.kobo.busha), naira(d.kobo.paycrest), count(d.swaps), token(d.swappedUsdt)]),
+        ["Day", "Sent", "Payments", "Remesso", "Payouts", "Busha", "Paycrest", "Swaps", "USDT swapped"],
+        activeDays.map((d) => [longDay(d.day), dollars(sentCents(d)), count(d.payments), count(d.remessoPayments), count(d.payouts), naira(d.kobo.busha), naira(d.kobo.paycrest), count(d.swaps), token(d.swappedUsdt)]),
       )
     : `<p class="empty">No payments, swaps or payouts in the last ${CHART_DAYS} days.</p>`;
   const estimates = [
@@ -379,7 +385,7 @@ export function renderTotals(t: Totals, cashback?: CashbackTotals, bnbGas?: BnbG
   <h1>Totals</h1>
   <p class="intro">Every wallet added together. This page lists no individual wallet.</p>
   ${warning}
-  <article class="card hero"><p class="label">Sent through Bitdrum</p><p class="value">$${headline(sent, 2, fixed(sent, 2, 2))}</p><p class="sub">${plural(all.payments, "payment")} and ${plural(all.payouts, "payout")} to banks, in dollars when each was made</p></article>
+  <article class="card hero"><p class="label">Sent through Bitdrum</p><p class="value">$${headline(sent, 2, fixed(sent, 2, 2))}</p><p class="sub">${plural(all.payments, "payment")}, ${plural(all.remessoPayments, "Remesso payment")} and ${plural(all.payouts, "payout")} to banks, in dollars when each was made</p></article>
   <div class="kpis">
     ${kpi("Paid to banks", `₦${headline(all.paidKobo, 2, fixed(all.paidKobo, 2, 0))}`, plural(all.payouts, "payout"))}
     ${kpi("Swapped", tokenFigure(all.swappedUsdt, "USDT"), plural(all.swaps, "swap"))}
@@ -396,7 +402,7 @@ export function renderTotals(t: Totals, cashback?: CashbackTotals, bnbGas?: BnbG
   <section aria-labelledby="by-day">
     <h2 id="by-day">By day</h2>
     <div class="charts">
-      ${columnChart({ title: "Sent through Bitdrum", caption: `Dollars per day, last ${CHART_DAYS} days`, prefix: "$", series: [{ name: "Payments", cls: "s7" }, { name: "Payouts to banks", cls: "s4" }], days: t.days.map(sentDay) })}
+      ${columnChart({ title: "Sent through Bitdrum", caption: `Dollars per day, last ${CHART_DAYS} days`, prefix: "$", series: [{ name: "Payments", cls: "s7" }, { name: "Remesso", cls: "s3" }, { name: "Payouts to banks", cls: "s4" }], days: t.days.map(sentDay) })}
       ${columnChart({ title: "Paid to banks", caption: `Naira per day, last ${CHART_DAYS} days`, prefix: "₦", series: [{ name: "Busha", cls: "s1" }, { name: "Paycrest", cls: "s2" }], days: t.days.map(payoutDay) })}
       ${columnChart({ title: "USDT swapped", caption: `USDT per day, last ${CHART_DAYS} days`, prefix: "", series: [{ name: "Swapped", cls: "s3" }], days: t.days.map(swapDay) })}
     </div>
@@ -427,7 +433,7 @@ export function renderTotals(t: Totals, cashback?: CashbackTotals, bnbGas?: BnbG
   <section aria-labelledby="reading">
     <h2 id="reading">How to read this</h2>
     <ul class="notes">
-      <li>Sent through Bitdrum adds up payments that reached their recipient and payouts that reached the bank, in dollars at the price Bitdrum quoted when each was made. Swaps convert money inside one wallet, so they aren't added.</li>
+      <li>Sent through Bitdrum adds up payments that reached their recipient, Remesso and x402 payments, and payouts that reached the bank, in dollars at the price Bitdrum quoted when each was made. Swaps convert money inside one wallet, so they aren't added.</li>
       <li>A payout counts once Bitdrum has seen that the bank was paid. Until then it's under "In progress".</li>
       ${estimates}
       <li>Busha payouts start with a swap, so don't add swaps and payouts together.</li>

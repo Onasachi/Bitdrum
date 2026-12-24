@@ -52,6 +52,9 @@ export type Route = "busha" | "paycrest";
 export interface PeriodTotals {
   payments: number;
   paymentCents: bigint;
+  /** Remesso and x402 payments, and what their recipients got in 6-decimal stablecoin units. */
+  remessoPayments: number;
+  remessoUnits: bigint;
   payouts: number;
   paidKobo: bigint;
   payoutCents: bigint;
@@ -82,6 +85,8 @@ export interface DayTotals {
   day: number;
   payments: number;
   paymentCents: bigint;
+  remessoPayments: number;
+  remessoUnits: bigint;
   payouts: number;
   payoutCents: bigint;
   kobo: Record<Route, bigint>;
@@ -113,7 +118,7 @@ export interface RemessoTotals {
 
 export interface Totals {
   at: number;
-  /** Remesso payments sent from Bitdrum wallets. Kept apart from "sent", which they're not part of. */
+  /** Remesso payments sent from Bitdrum wallets, in more detail than the periods give. */
   remesso: RemessoTotals;
   wallets: number;
   periods: Record<PeriodKey, PeriodTotals>;
@@ -340,7 +345,7 @@ function readRemesso(r: RemessoRecord): { at: number; kind: RemessoKind; receive
 const emptyRemessoPeriod = (): RemessoPeriod => ({ payments: 0, receivedUnits: 0n, feeUnits: 0n, wallets: 0, agentIds: 0 });
 
 const emptyPeriod = (): PeriodTotals => ({
-  payments: 0, paymentCents: 0n, payouts: 0, paidKobo: 0n, payoutCents: 0n, swaps: 0, swappedUsdt: 0n,
+  payments: 0, paymentCents: 0n, remessoPayments: 0, remessoUnits: 0n, payouts: 0, paidKobo: 0n, payoutCents: 0n, swaps: 0, swappedUsdt: 0n,
   feesUsdt: 0n, feesCngn: 0n, newWallets: 0, connectedWallets: 0, walletsMovingMoney: 0,
 });
 const emptyRoute = (): RouteTotals => ({ payouts: 0, paidKobo: 0n, feesUsdt: 0n, feesCngn: 0n });
@@ -363,6 +368,8 @@ function emptyTotals(at: number): Totals {
       day: today - (CHART_DAYS - 1 - i),
       payments: 0,
       paymentCents: 0n,
+      remessoPayments: 0,
+      remessoUnits: 0n,
       payouts: 0,
       payoutCents: 0n,
       kobo: { busha: 0n, paycrest: 0n },
@@ -483,24 +490,32 @@ function addRecords(t: Totals, records: ReturnType<typeof readWallet>): void {
       day.swappedUsdt += s.usdt;
     }
   }
-  addRemesso(t, records);
+  addRemesso(t, records, moved);
   for (const period of PERIODS) {
     const since = t.at - period.secs;
     if (moved.some((when) => when >= since)) t.periods[period.key].walletsMovingMoney++;
   }
 }
 
-function addRemesso(t: Totals, records: ReturnType<typeof readWallet>): void {
+function addRemesso(t: Totals, records: ReturnType<typeof readWallet>, moved: number[]): void {
   const rem = t.remesso;
   const paidAt: number[] = [];
   const add = (at: number, kind: RemessoKind, receivedUnits: bigint, feeUnits: bigint) => {
     paidAt.push(at);
+    moved.push(at);
     for (const p of PERIODS) {
       if (at < t.at - p.secs) continue;
       const sum = rem.periods[p.key];
       sum.payments++;
       sum.receivedUnits += receivedUnits;
       sum.feeUnits += feeUnits;
+      t.periods[p.key].remessoPayments++;
+      t.periods[p.key].remessoUnits += receivedUnits;
+    }
+    const day = dayOf(t, at);
+    if (day) {
+      day.remessoPayments++;
+      day.remessoUnits += receivedUnits;
     }
     rem.kinds[kind].payments++;
     rem.kinds[kind].receivedUnits += receivedUnits;

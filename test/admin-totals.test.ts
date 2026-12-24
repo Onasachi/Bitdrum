@@ -334,11 +334,14 @@ describe("Remesso totals", () => {
     expect(r.kinds.request.payments).toBe(0);
     expect(r.kinds.x402.payments).toBe(1);
     expect(r.inProgress).toBe(1);
-    // Kept apart from what the headline adds up.
+    // In what the headline adds up, as Remesso payments rather than Lightning ones.
     expect(t.periods.all.payments).toBe(0);
+    expect(t.periods.all).toMatchObject({ remessoPayments: 4, remessoUnits: 3_501_000n, walletsMovingMoney: 1 });
+    expect(t.periods.day.remessoPayments).toBe(2);
     const html = renderTotals(t);
     expect(html).toContain('<h2 id="remesso">Remesso</h2>');
     expect(html).toContain("$3.50");
+    expect(html).toContain("4 Remesso payments");
     expect(html).toContain("$0.0088");
     expect(html).not.toContain("0xrecipient");
     expect(html).not.toContain("service.test");
