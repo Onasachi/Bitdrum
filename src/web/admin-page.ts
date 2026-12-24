@@ -1,4 +1,4 @@
-import { CHART_DAYS, OLD_BUSHA_NAIRA_PER_USD, PERIODS, type DayTotals, type PeriodTotals, type Totals } from "../totals.js";
+import { CHART_DAYS, OLD_BUSHA_NAIRA_PER_USD, PERIODS, REMESSO_KINDS, type DayTotals, type PeriodTotals, type RemessoKind, type RemessoTotals, type Totals } from "../totals.js";
 import { EVM_CHAINS } from "../wallet/evm-chains.js";
 import type { BnbGasStatus } from "../wallet/gas-sponsor.js";
 
@@ -241,6 +241,43 @@ const STYLE = `
   }
 `;
 
+const REMESSO_KIND_NAMES: Record<RemessoKind, string> = {
+  direct: "To a Celo address",
+  request: "Payment requests",
+  invoice: "Signed invoices",
+  agent: "To an agent ID",
+  x402: "x402 prices",
+};
+
+/** Remesso payments sent from Bitdrum wallets: counts and sums only, like the rest of the page. */
+function remessoSection(r: RemessoTotals): string {
+  /** Six-decimal stablecoin units as dollars, to the cent, or more places for a sum under a cent. */
+  const usd = (units: bigint) => (units > 0n && units < 10_000n ? `$${fixed(units, 6, 4)}` : `$${fixed(units, 6, 2)}`);
+  const rows: Array<[string, (p: RemessoTotals["periods"]["all"]) => string]> = [
+    ["Payments", (p) => count(p.payments)],
+    ["Paid to recipients", (p) => usd(p.receivedUnits)],
+    ["Remesso fees paid", (p) => usd(p.feeUnits)],
+    ["Wallets paying", (p) => count(p.wallets)],
+    ["Agent IDs registered", (p) => count(p.agentIds)],
+  ];
+  return `
+  <section aria-labelledby="remesso">
+    <h2 id="remesso">Remesso</h2>
+    <div class="split">
+      <div class="card">${table(["Measure", ...PERIODS.map((p) => p.label)], rows.map(([name, read]) => [name, ...PERIODS.map((p) => read(r.periods[p.key]))]))}</div>
+      <div class="card"><h3>By kind, all time</h3>${table(
+        ["Kind", "Payments", "Paid to recipients"],
+        REMESSO_KINDS.map((k) => [REMESSO_KIND_NAMES[k], count(r.kinds[k].payments), usd(r.kinds[k].receivedUnits)]),
+      )}</div>
+    </div>
+    <ul class="notes">
+      <li>Every payment here was sent on Celo from a Bitdrum wallet, through Remesso's contract or, for x402, straight to the service. They aren't in "Sent through Bitdrum".</li>
+      <li>Paid to recipients is what they got, in USDT as dollars. Remesso's 0.25% is on top, paid by the payer; x402 prices carry none. Bitdrum takes no fee on either.</li>
+      <li>Tests between Bitdrum's own wallets are counted too.${r.inProgress ? ` ${plural(r.inProgress, "payment")} still on the way.` : ""}</li>
+    </ul>
+  </section>`;
+}
+
 /** What the cashback program reports for the page: counts and sums only. */
 export interface CashbackTotals {
   wallet: string;
@@ -383,6 +420,7 @@ export function renderTotals(t: Totals, cashback?: CashbackTotals, bnbGas?: BnbG
     </div>
   </section>
 
+  ${remessoSection(t.remesso)}
   ${cashback ? cashbackSection(cashback) : ""}
   ${bnbGas ? bnbGasSection(bnbGas) : ""}
 

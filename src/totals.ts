@@ -89,8 +89,32 @@ export interface DayTotals {
   swappedUsdt: bigint;
 }
 
+/** How a Remesso payment came about. An x402 price is paid in USDT straight to the service, with no Remesso fee. */
+export const REMESSO_KINDS = ["direct", "request", "invoice", "agent", "x402"] as const;
+export type RemessoKind = (typeof REMESSO_KINDS)[number];
+
+export interface RemessoPeriod {
+  payments: number;
+  /** What recipients got, in 6-decimal stablecoin units: dollars one to one. */
+  receivedUnits: bigint;
+  /** Remesso's 0.25%, paid by the payer on top, in the same units. */
+  feeUnits: bigint;
+  /** Wallets that paid at least one in the period. */
+  wallets: number;
+  /** Agent IDs registered on Celo in the period. */
+  agentIds: number;
+}
+
+export interface RemessoTotals {
+  periods: Record<PeriodKey, RemessoPeriod>;
+  kinds: Record<RemessoKind, { payments: number; receivedUnits: bigint }>;
+  inProgress: number;
+}
+
 export interface Totals {
   at: number;
+  /** Remesso payments sent from Bitdrum wallets. Kept apart from "sent", which they're not part of. */
+  remesso: RemessoTotals;
   wallets: number;
   periods: Record<PeriodKey, PeriodTotals>;
   routes: Record<Route, RouteTotals>;
@@ -150,6 +174,29 @@ interface SwapRecord {
   created_at: unknown;
 }
 
+interface RemessoRecord {
+  status: string;
+  amount_units: unknown;
+  receive_units: unknown;
+  request_id: unknown;
+  invoice_id: unknown;
+  to_agent_id: unknown;
+  at: unknown;
+}
+
+interface X402Record {
+  status: string;
+  amount_units: unknown;
+  at: unknown;
+}
+
+interface AgentIdRecord {
+  at: unknown;
+}
+
+/** Remesso payments still on their way: approved, and some step not yet settled on Celo. */
+const REMESSO_MOVING = ["approving", "creating", "linking", "allowing", "running", "cancelling"];
+
 /** Columns added after the payouts table first shipped, and what they mean on a wallet not opened since. */
 const LATER_PAYOUT_COLUMNS: Readonly<Record<string, string>> = {
   target_kobo: "NULL",
@@ -163,7 +210,7 @@ const LATER_PAYOUT_COLUMNS: Readonly<Record<string, string>> = {
 };
 
 /** Read-only, so SQLite may leave an empty -wal and a 32 KB -shm beside an idle wallet until it next opens. */
-function readWallet(file: string): { payments: PaymentRecord[]; payouts: PayoutRecord[]; swaps: SwapRecord[] } {
+function readWallet(file: string): { payments: PaymentRecord[]; payouts: PayoutRecord[]; swaps: SwapRecord[]; remesso: RemessoRecord[]; x402: X402Record[]; agentIds: AgentIdRecord[] } {
   const db = new Database(file, { readonly: true, fileMustExist: true, timeout: READ_WAIT_MS });
   try {
     const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name));
@@ -188,7 +235,23 @@ function readWallet(file: string): { payments: PaymentRecord[]; payouts: PayoutR
                     FROM swaps WHERE status IN ('completed', 'approving', 'swapping')`)
           .all() as SwapRecord[])
       : [];
-    return { payments, payouts, swaps };
+    let remesso: RemessoRecord[] = [];
+    if (tables.has("remesso_schedules")) {
+      const columns = new Set((db.pragma("table_info(remesso_schedules)") as Array<{ name: string }>).map((c) => c.name));
+      const agent = columns.has("to_agent_id") ? "to_agent_id" : "NULL AS to_agent_id";
+      // "active" is a recurring schedule from before Remesso stopped running them: it paid when it was made.
+      remesso = db
+        .prepare(`SELECT status, amount_units, receive_units, request_id, invoice_id, ${agent}, COALESCE(finished_at, updated_at) AS at FROM remesso_schedules
+                  WHERE status IN ('paid', 'active', ${REMESSO_MOVING.map((m) => `'${m}'`).join(", ")})`)
+        .all() as RemessoRecord[];
+    }
+    const x402 = tables.has("x402_payments")
+      ? (db.prepare("SELECT status, amount_units, COALESCE(finished_at, updated_at) AS at FROM x402_payments WHERE status IN ('paid', 'paying')").all() as X402Record[])
+      : [];
+    const agentIds = tables.has("agent_ids")
+      ? (db.prepare("SELECT updated_at AS at FROM agent_ids WHERE status = 'registered'").all() as AgentIdRecord[])
+      : [];
+    return { payments, payouts, swaps, remesso, x402, agentIds };
   } finally {
     db.close();
   }
@@ -265,6 +328,17 @@ function readSwap(r: SwapRecord) {
   return value === undefined ? undefined : { at, chain: r.chain, usdt: value };
 }
 
+function readRemesso(r: RemessoRecord): { at: number; kind: RemessoKind; receivedUnits: bigint; feeUnits: bigint } | undefined {
+  const at = timestamp(r.at);
+  const paid = wholeNumber(r.amount_units);
+  const received = wholeNumber(r.receive_units);
+  if (at === undefined || paid === undefined || received === undefined || received > paid) return undefined;
+  const kind: RemessoKind = r.to_agent_id ? "agent" : r.invoice_id ? "invoice" : r.request_id ? "request" : "direct";
+  return { at, kind, receivedUnits: received, feeUnits: paid - received };
+}
+
+const emptyRemessoPeriod = (): RemessoPeriod => ({ payments: 0, receivedUnits: 0n, feeUnits: 0n, wallets: 0, agentIds: 0 });
+
 const emptyPeriod = (): PeriodTotals => ({
   payments: 0, paymentCents: 0n, payouts: 0, paidKobo: 0n, payoutCents: 0n, swaps: 0, swappedUsdt: 0n,
   feesUsdt: 0n, feesCngn: 0n, newWallets: 0, connectedWallets: 0, walletsMovingMoney: 0,
@@ -276,6 +350,11 @@ function emptyTotals(at: number): Totals {
   const today = nigerianDay(at);
   return {
     at,
+    remesso: {
+      periods: { day: emptyRemessoPeriod(), week: emptyRemessoPeriod(), month: emptyRemessoPeriod(), all: emptyRemessoPeriod() },
+      kinds: Object.fromEntries(REMESSO_KINDS.map((k) => [k, { payments: 0, receivedUnits: 0n }])) as RemessoTotals["kinds"],
+      inProgress: 0,
+    },
     wallets: 0,
     periods: { day: emptyPeriod(), week: emptyPeriod(), month: emptyPeriod(), all: emptyPeriod() },
     routes: { busha: emptyRoute(), paycrest: emptyRoute() },
@@ -404,10 +483,62 @@ function addRecords(t: Totals, records: ReturnType<typeof readWallet>): void {
       day.swappedUsdt += s.usdt;
     }
   }
+  addRemesso(t, records);
   for (const period of PERIODS) {
     const since = t.at - period.secs;
     if (moved.some((when) => when >= since)) t.periods[period.key].walletsMovingMoney++;
   }
+}
+
+function addRemesso(t: Totals, records: ReturnType<typeof readWallet>): void {
+  const rem = t.remesso;
+  const paidAt: number[] = [];
+  const add = (at: number, kind: RemessoKind, receivedUnits: bigint, feeUnits: bigint) => {
+    paidAt.push(at);
+    for (const p of PERIODS) {
+      if (at < t.at - p.secs) continue;
+      const sum = rem.periods[p.key];
+      sum.payments++;
+      sum.receivedUnits += receivedUnits;
+      sum.feeUnits += feeUnits;
+    }
+    rem.kinds[kind].payments++;
+    rem.kinds[kind].receivedUnits += receivedUnits;
+  };
+  for (const r of records.remesso) {
+    if (r.status !== "paid" && r.status !== "active") {
+      rem.inProgress++;
+      continue;
+    }
+    const p = readRemesso(r);
+    if (!p) {
+      t.skippedRecords++;
+      continue;
+    }
+    add(p.at, p.kind, p.receivedUnits, p.feeUnits);
+  }
+  for (const r of records.x402) {
+    if (r.status !== "paid") {
+      rem.inProgress++;
+      continue;
+    }
+    const at = timestamp(r.at);
+    const units = wholeNumber(r.amount_units);
+    if (at === undefined || units === undefined) {
+      t.skippedRecords++;
+      continue;
+    }
+    add(at, "x402", units, 0n);
+  }
+  for (const r of records.agentIds) {
+    const at = timestamp(r.at);
+    if (at === undefined) {
+      t.skippedRecords++;
+      continue;
+    }
+    for (const p of PERIODS) if (at >= t.at - p.secs) rem.periods[p.key].agentIds++;
+  }
+  for (const p of PERIODS) if (paidAt.some((at) => at >= t.at - p.secs)) rem.periods[p.key].wallets++;
 }
 
 /** Adds up every wallet. A wallet that can't be read is counted as unread, and the rest still add up. */

@@ -14,6 +14,7 @@ import { Store, type NairaPayoutRow, type PaymentRow, type SwapRow } from "../sr
 import type { Hub } from "../src/hosted.js";
 import { serveHttp } from "../src/http.js";
 import { addUpWallets, nigerianDay, type WalletSource } from "../src/totals.js";
+import { renderTotals } from "../src/web/admin-page.js";
 
 const AT = 1_800_000_000;
 const HOUR = 3_600;
@@ -295,6 +296,52 @@ describe("adding up wallets", () => {
     live.db.prepare("DELETE FROM naira_payouts WHERE target_kobo = '6000'").run();
     expect(dump(live.db)).toBe(rows);
     live.close();
+  });
+});
+
+/** A Remesso payment as Bitdrum records it, with only the columns the totals read set to something meaningful. */
+function addRemesso(store: Store, f: { status: string; paid: bigint; got: bigint; at: number; request?: string; invoice?: string; agent?: string }): void {
+  store.db.prepare(`INSERT INTO remesso_schedules (id, recipient, token, amount_units, receive_units, fee_bps, interval_secs, runs, first_run_at, total_units,
+      fee_in, fee_asset, approve_max_fee, create_max_fee, amount_usd, status, request_id, invoice_id, to_agent_id, created_at, expires_at, updated_at, finished_at)
+    VALUES (?, '0xrecipient', 'USDT', ?, ?, 25, 3600, 1, 0, ?, 'usdt', 'USDT', '0', '0', 1, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(`rs_${crypto.randomUUID()}`, f.paid.toString(), f.got.toString(), f.paid.toString(), f.status, f.request ?? null, f.invoice ?? null, f.agent ?? null,
+      f.at - 60, f.at + 300, f.at, f.status === "paid" ? f.at : null);
+}
+
+describe("Remesso totals", () => {
+  it("counts paid Remesso and x402 payments by kind and period, and registered agent IDs", async () => {
+    const dir = tempDir();
+    const file = path.join(dir, "w.db");
+    const store = new Store(file);
+    addRemesso(store, { status: "paid", paid: 1_002_500n, got: 1_000_000n, at: AT - HOUR });
+    addRemesso(store, { status: "paid", paid: 2_005_000n, got: 2_000_000n, at: AT - 3 * DAY, agent: "42" });
+    addRemesso(store, { status: "paid", paid: 501_250n, got: 500_000n, at: AT - 40 * DAY, request: "rq_1", invoice: "inv_1" });
+    addRemesso(store, { status: "running", paid: 9_000_000n, got: 9_000_000n, at: AT - HOUR });
+    addRemesso(store, { status: "failed", paid: 9_000_000n, got: 9_000_000n, at: AT - HOUR });
+    store.db.prepare(`INSERT INTO x402_payments (id, url, method, version, requirement, pay_to, amount_units, timeout_secs, amount_sats, amount_usd, status, created_at, expires_at, updated_at, finished_at)
+      VALUES ('x_1', 'https://service.test', 'GET', 2, '{}', '0xservice', '1000', 60, 1, 0.001, 'paid', ?, ?, ?, ?)`).run(AT - HOUR, AT, AT - HOUR, AT - HOUR);
+    store.db.prepare(`INSERT INTO agent_ids (id, wallet, name, accepts, agent_uri, fee_in, fee_asset, max_fee, status, agent_id, created_at, expires_at, updated_at)
+      VALUES ('ai_1', '0xwallet', 'Test', '[]', 'data:', 'usdt', 'USDT', '0', 'registered', '7', ?, ?, ?)`).run(AT - 3 * DAY, AT, AT - 3 * DAY);
+    store.close();
+    const t = await addUpWallets([{ file, createdAt: AT - 60 * DAY, lastSeenAt: null }], AT);
+    const r = t.remesso;
+    expect(r.periods.day).toMatchObject({ payments: 2, receivedUnits: 1_001_000n, feeUnits: 2_500n, wallets: 1, agentIds: 0 });
+    expect(r.periods.week).toMatchObject({ payments: 3, receivedUnits: 3_001_000n, agentIds: 1 });
+    expect(r.periods.all).toMatchObject({ payments: 4, receivedUnits: 3_501_000n, feeUnits: 8_750n, wallets: 1, agentIds: 1 });
+    expect(r.kinds.direct.payments).toBe(1);
+    expect(r.kinds.agent).toEqual({ payments: 1, receivedUnits: 2_000_000n });
+    expect(r.kinds.invoice.payments).toBe(1);
+    expect(r.kinds.request.payments).toBe(0);
+    expect(r.kinds.x402.payments).toBe(1);
+    expect(r.inProgress).toBe(1);
+    // Kept apart from what the headline adds up.
+    expect(t.periods.all.payments).toBe(0);
+    const html = renderTotals(t);
+    expect(html).toContain('<h2 id="remesso">Remesso</h2>');
+    expect(html).toContain("$3.50");
+    expect(html).toContain("$0.0088");
+    expect(html).not.toContain("0xrecipient");
+    expect(html).not.toContain("service.test");
   });
 });
 
