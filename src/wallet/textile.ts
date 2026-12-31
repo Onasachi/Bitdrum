@@ -48,7 +48,9 @@ function refusal(status: number, body: { error?: { code?: unknown; details?: { r
   const code = body?.error?.code;
   const reason = body?.error?.details?.reason;
   if (status === 429 || code === "rate_limited") return new UserError("Textile is busy with other quotes. Nothing was swapped. Try again in a minute.");
-  if (reason === "insufficient_funds") return new UserError("Textile says this wallet doesn't hold enough of that token. Nothing was swapped.");
+  // Textile's docs don't say whose funds: on 31 Dec 2026 it came back for a wallet holding the full amount,
+  // when the maker's own price had been wrong, so it isn't blamed on the wallet.
+  if (reason === "insufficient_funds") return new UserError("Textile couldn't fill this swap at its price: it reported insufficient funds, usually the market maker's. Nothing was swapped. Quote again.");
   if (reason === "corridor_unavailable") return new NoQuote(false, "Textile isn't offering that pair right now. Nothing was swapped.");
   if (status === 401 || status === 403) return new UserError("Textile refused this server's API key. Nothing was swapped.");
   if (status === 400) return new UserError("Textile refused that amount. The minimum is about $1. Nothing was swapped.");

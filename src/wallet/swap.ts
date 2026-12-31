@@ -36,9 +36,19 @@ export { checkSwapTx, type SwapCheck } from "./swap-check.js";
  * approved floor may be that plus this.
  */
 const SLIPPAGE_BPS = 100n;
-/** Gas the fee cap is sized for. Real swaps used 173k to 348k on these chains in November 2026. */
+/**
+ * Gas the fee cap is sized for. Real swaps used 173k to 348k on these chains in November 2026, but on
+ * 31 Dec 2026 a Textile swap on BNB Smart Chain was estimated at about 515k, so its limit (estimate +30%)
+ * outgrew a 600k cap after the approval had gone through.
+ */
 const APPROVE_GAS = 120_000n;
-const SWAP_GAS = 600_000n;
+const SWAP_GAS = 800_000n;
+/**
+ * A price this far above the independent market rate is a mistake, not a bargain: on 31 Dec 2026 Textile
+ * previewed cNGN 50% above it for ten minutes, then couldn't fill it. Wide enough for a slow market feed
+ * (Textile ran about 3% above CoinGecko's cNGN that week).
+ */
+export const MAX_ABOVE_MARKET_BPS = 1_000n;
 /** What Celo's USDT fee adapter adds per transaction. */
 const FEE_CURRENCY_GAS = 85_000n;
 const APPROVE_WAIT_MS = 45_000;
@@ -242,6 +252,10 @@ export class SwapEngine implements SwapApi {
     marketRead.catch(() => {});
     const gap = BigInt(marketGapBps(sell, buy));
     const fair = async (units: bigint) => units * 10_000n >= (await marketRead).marketBuyUnits * (10_000n - gap);
+    const believable = async (units: bigint) => units * 10_000n <= (await marketRead).marketBuyUnits * (10_000n + MAX_ABOVE_MARKET_BPS);
+    const tooGood = (who: string) =>
+      new UserError(`${who} price is more than ${Number(MAX_ABOVE_MARKET_BPS) / 100}% better than the independent market rate, which means it's wrong rather than a bargain, so Bitdrum won't use it. Nothing was swapped. Try again in a few minutes.`);
+    let implausible: UserError | undefined;
 
     let preview: RfqPreview | undefined;
     let textileMiss: UserError | undefined;
@@ -256,6 +270,7 @@ export class SwapEngine implements SwapApi {
     let textileWorse = false;
     if (preview) {
       if (preview.takerPays > sellUnits || preview.buyAmount === 0n) textileMiss = new UserError("Textile's price didn't match that amount. Nothing was swapped.");
+      else if (!(await believable(preview.buyAmount))) implausible = tooGood("Textile's");
       else if (await fair(preview.buyAmount)) return { venue: "textile", buyUnits: preview.buyAmount, feeUnits: preview.feeAmount, marketBuyUnits: (await marketRead).marketBuyUnits };
       else textileWorse = true;
     }
@@ -276,9 +291,14 @@ export class SwapEngine implements SwapApi {
           route = undefined;
         }
       }
+      if (route && !(await believable(route.amountOut))) {
+        implausible ??= tooGood("Uniswap's");
+        route = undefined;
+      }
       if (route && (await fair(route.amountOut))) return { venue: "uniswap", buyUnits: route.amountOut, feeUnits: 0n, route, marketBuyUnits: (await marketRead).marketBuyUnits };
     }
 
+    if (implausible && !route) throw implausible;
     const worse = ` more than ${Number(gap) / 100}% worse than the independent market rate, so Bitdrum won't use`;
     if (only) {
       if (route) throw new UserError(`Uniswap's price is${worse} it. Nothing was swapped.`);

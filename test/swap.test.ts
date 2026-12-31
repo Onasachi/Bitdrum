@@ -554,6 +554,23 @@ describe("swapping through the engine", () => {
     expect(s.chain.sent).toHaveLength(0);
   });
 
+  it("refuses a Textile price far above the independent market rate, as on 31 Dec 2026", async () => {
+    // About ₦2,222 per USDT when the market was about ₦1,440: a wrong price that Textile then couldn't fill.
+    const s = await setup("bsc", { rate: 2_222n, marketRate: 1440 });
+    await expect(s.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 })).rejects.toThrow(
+      /^Textile's price is more than 10% better than the independent market rate, which means it's wrong rather than a bargain, so Bitdrum won't use it\. Nothing was swapped\./,
+    );
+    await expect(s.engine.plan({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 })).rejects.toThrow(/more than 10% better/);
+    expect(s.chain.sent).toHaveLength(0);
+  });
+
+  it("still takes a Textile price a little above a slow market feed", async () => {
+    // Textile ran about 3% above CoinGecko's cNGN in late December 2026.
+    const s = await setup("bsc", { rate: 1_484n, marketRate: 1443 });
+    const q = await s.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 });
+    expect(q.venue).toBe("textile");
+  });
+
   it("swaps nothing when no independent price is available", async () => {
     const s = await setup("bsc", { market: { rate: async () => { throw new UserError("Bitdrum couldn't get an independent market price"); } } });
     await expect(s.engine.quote({ chain: "bsc", sell: "USDT", buy: "cNGN", amount: 20 })).rejects.toThrow(/independent market price/);
@@ -1600,6 +1617,14 @@ describe("a reply too large to read", () => {
     const client = new TextileClient(API_KEY, (async () => new Response(stream)) as unknown as typeof fetch);
     await expect(client.preview({ chainId: 56, sellToken: OTHER, buyToken: MAKER, sellAmount: "1" })).rejects.toBeInstanceOf(UserError);
     expect(produced).toBeLessThan(1024 * 1024);
+  });
+
+  it("doesn't blame the wallet when Textile reports insufficient funds", async () => {
+    const body = JSON.stringify({ error: { code: "bad_request", details: { reason: "insufficient_funds" } } });
+    const client = new TextileClient(API_KEY, (async () => new Response(body, { status: 422 })) as unknown as typeof fetch);
+    await expect(client.request({ chainId: 56, sellToken: OTHER, buyToken: MAKER, sellAmount: "1" }, OTHER)).rejects.toThrow(
+      "Textile couldn't fill this swap at its price: it reported insufficient funds, usually the market maker's. Nothing was swapped. Quote again.",
+    );
   });
 });
 
