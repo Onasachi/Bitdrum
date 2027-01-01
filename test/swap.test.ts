@@ -1562,6 +1562,8 @@ describe("the independent market price", () => {
   const prices = (l: () => Response | Promise<Response>, g: () => Response | Promise<Response>) => {
     const urls: string[] = [];
     const doFetch = (async (url: string) => {
+      // These tests are about CoinGecko and DefiLlama: Paycrest, asked first for buying cNGN, is unavailable here.
+      if (url.includes("paycrest")) return json({ status: "error", message: "no provider available" }, 400);
       urls.push(url);
       if (url.includes("llama")) return l();
       // As the real public API does: one contract per request.
@@ -1593,37 +1595,49 @@ describe("the independent market price", () => {
     expect(urls.filter((u) => u.includes("llama"))).toHaveLength(2);
   });
 
-  it("falls back to Paycrest's Naira rate for cNGN when both sources are unusable, as in late December 2026", async () => {
-    const stale = NOW - 10 * 3600;
+  const paycrestRate = (rate: string | null, refuse20 = false) => (url: string) =>
+    rate === null || (refuse20 && url.includes("/USDT/20/")) ? json({ status: "error", message: "no provider available" }, 400) : json({ status: "success", data: rate });
+
+  it("holds buying cNGN to Paycrest's Naira rate first, whatever CoinGecko and DefiLlama say, as payouts needed in late December 2026", async () => {
     const asked: string[] = [];
     const doFetch = (async (url: string) => {
       asked.push(url);
-      if (url.includes("paycrest")) {
-        // It refused some sizes and priced others.
-        return url.includes("/USDT/20/") ? json({ status: "error", message: "no provider available" }, 400) : json({ status: "success", data: "1467.8" });
-      }
+      if (url.includes("paycrest")) return paycrestRate("1467.8", true)(url);
+      // Stale and 8% apart: either alone used to stop every Busha payout.
       if (url.includes("llama")) return json({ coins: { [`bsc:${usdt.address}`]: { price: 1, timestamp: NOW, confidence: 0.84 }, [`bsc:${cngn.address}`]: { price: 0.000718, timestamp: NOW, confidence: 0.84 } } });
-      return gecko(1, 0.00067, stale);
+      return gecko(1, 0.00066, NOW - 10 * 3600);
     }) as unknown as typeof fetch;
     const market = new MarketPrices(doFetch, () => NOW * 1000);
-    const buying = await market.rate(venue, usdt, cngn);
-    expect(buying).toEqual({ rate: 1467.8, sources: ["Paycrest's Naira rate"] });
-    expect(asked.filter((u) => u.includes("paycrest"))).toEqual([
-      "https://api.paycrest.io/v1/rates/USDT/20/NGN?network=bnb-smart-chain",
-      "https://api.paycrest.io/v1/rates/USDT/100/NGN?network=bnb-smart-chain",
-    ]);
-    expect((await market.rate(venue, cngn, usdt)).rate).toBeCloseTo(1 / 1467.8, 12);
+    expect(await market.rate(venue, usdt, cngn)).toEqual({ rate: 1467.8, sources: ["Paycrest's Naira rate"] });
+    expect(asked).toEqual(["https://api.paycrest.io/v1/rates/USDT/20/NGN?network=bnb-smart-chain", "https://api.paycrest.io/v1/rates/USDT/100/NGN?network=bnb-smart-chain"]);
+    await market.rate(venue, usdt, cngn);
+    expect(asked).toHaveLength(2); // cached for a minute
   });
 
-  it("asks Paycrest only for cNGN, and only when the usual sources fail", async () => {
+  it("uses Paycrest even when CoinGecko and DefiLlama are fresh, but sit above the real Naira rate", async () => {
+    const doFetch = (async (url: string) => (url.includes("paycrest") ? paycrestRate("1467.8")(url) : url.includes("llama") ? llama(1, 1 / 1508) : gecko(1, 1 / 1508))) as unknown as typeof fetch;
+    expect((await new MarketPrices(doFetch, () => NOW * 1000).rate(venue, usdt, cngn)).sources).toEqual(["Paycrest's Naira rate"]);
+  });
+
+  it("falls back to CoinGecko and DefiLlama for buying cNGN when Paycrest can't answer", async () => {
+    const doFetch = (async (url: string) => (url.includes("paycrest") ? paycrestRate(null)(url) : url.includes("llama") ? llama(1, 0.0007) : gecko(1, 0.000695))) as unknown as typeof fetch;
+    expect((await new MarketPrices(doFetch, () => NOW * 1000).rate(venue, usdt, cngn)).sources).toEqual(["CoinGecko", "DefiLlama"]);
+  });
+
+  it("selling cNGN keeps CoinGecko and DefiLlama first, with Paycrest only when both fail", async () => {
     const asked: string[] = [];
-    const doFetch = (async (url: string) => {
+    const fresh = (async (url: string) => {
       asked.push(url);
-      if (url.includes("llama")) return llama(1, 0.0007);
-      return gecko(1, 0.000695);
+      return url.includes("paycrest") ? paycrestRate("1467.8")(url) : url.includes("llama") ? llama(1, 0.0007) : gecko(1, 0.000695);
     }) as unknown as typeof fetch;
-    await new MarketPrices(doFetch, () => NOW * 1000).rate(venue, usdt, cngn);
+    expect((await new MarketPrices(fresh, () => NOW * 1000).rate(venue, cngn, usdt)).sources).toEqual(["CoinGecko", "DefiLlama"]);
     expect(asked.some((u) => u.includes("paycrest"))).toBe(false);
+    const down = (async (url: string) => (url.includes("paycrest") ? paycrestRate("1467.8")(url) : json({}, 500))) as unknown as typeof fetch;
+    expect((await new MarketPrices(down, () => NOW * 1000).rate(venue, cngn, usdt)).rate).toBeCloseTo(1 / 1467.8, 12);
+  });
+
+  it("never asks Paycrest for tokens other than cNGN", async () => {
+    const asked: string[] = [];
     const celo = SWAP_VENUES.celo!;
     const silent = (async (url: string) => {
       asked.push(url);

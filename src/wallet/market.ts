@@ -134,9 +134,21 @@ export class MarketPrices {
   }
 
   private async read(venue: SwapVenue, sell: SwapToken, buy: SwapToken, key: string): Promise<MarketRate> {
+    // Buying cNGN is what every Busha payout does, and Paycrest's rate is what Nigerians really get for USDT.
+    // CoinGecko's and DefiLlama's cNGN prices went stale, fell under their confidence bar, sat 2-3% above that
+    // real rate and disagreed with each other by 8% in late December 2026, each time stopping every payout.
+    // So that direction is held to Paycrest first, and to the other two only when Paycrest can't answer.
+    if (sell.symbol === "USDT" && buy.symbol === "cNGN") {
+      const naira = await this.paycrest(venue, sell, buy).catch(() => undefined);
+      if (naira !== undefined) {
+        const value = { rate: naira, sources: ["Paycrest's Naira rate"] };
+        this.cache.set(key, { at: this.now(), value });
+        return value;
+      }
+    }
     const [llama, gecko] = await Promise.all([this.defiLlama(venue, sell, buy).catch(() => undefined), this.coinGecko(venue, sell, buy).catch(() => undefined)]);
     const found = [...(gecko !== undefined ? [{ source: "CoinGecko", rate: gecko }] : []), ...(llama !== undefined ? [{ source: "DefiLlama", rate: llama }] : [])];
-    if (found.length === 0) {
+    if (found.length === 0 && !(sell.symbol === "USDT" && buy.symbol === "cNGN")) {
       const naira = await this.paycrest(venue, sell, buy).catch(() => undefined);
       if (naira !== undefined) found.push({ source: "Paycrest's Naira rate", rate: naira });
     }
