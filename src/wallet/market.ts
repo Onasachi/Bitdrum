@@ -13,6 +13,10 @@ const MAX_AGE_SECS = 2 * 3600;
 /** Two sources further apart than this mean at least one is wrong. */
 const MAX_SPLIT_BPS = 200;
 const MAX_BODY = 256 * 1024;
+/** Paycrest's names for the networks cNGN trades on. */
+const PAYCREST_NETWORKS: Readonly<Record<string, string>> = { bsc: "bnb-smart-chain", celo: "celo" };
+/** USDT amounts to ask Paycrest's rate for, in order: it has quoted some and refused others. */
+const PAYCREST_SIZES = [20, 100, 5] as const;
 
 export interface MarketRate {
   /** Whole `buy` tokens per whole `sell` token: the stricter of the sources. */
@@ -98,6 +102,25 @@ export class MarketPrices {
     return a !== undefined && b !== undefined ? a / b : undefined;
   }
 
+  /**
+   * Naira per USDT from Paycrest's public rate, for cNGN (one Naira each) when CoinGecko and DefiLlama
+   * can't price it. Both went unusable for cNGN for hours in late December 2026 (one stale, the other
+   * under its confidence bar), which stopped every Busha payout. It isn't Textile's price, so a quote
+   * still can't set its own floor. Paycrest prices some sizes and not others, so it asks a few.
+   */
+  private async paycrest(venue: SwapVenue, sell: SwapToken, buy: SwapToken): Promise<number | undefined> {
+    const network = PAYCREST_NETWORKS[venue.chain];
+    const pair = [sell.symbol, buy.symbol].sort().join("/");
+    if (!network || pair !== "USDT/cNGN") return undefined;
+    for (const size of PAYCREST_SIZES) {
+      const body = (await this.json(`https://api.paycrest.io/v1/rates/USDT/${size}/NGN?network=${network}`).catch(() => undefined)) as { status?: unknown; data?: unknown } | undefined;
+      const naira = body?.status === "success" && typeof body.data === "string" && /^\d{1,6}(\.\d{1,8})?$/.test(body.data) ? Number(body.data) : NaN;
+      // A Naira rate outside this band is a broken reply, not the market.
+      if (naira >= 200 && naira <= 20_000) return sell.symbol === "USDT" ? naira : 1 / naira;
+    }
+    return undefined;
+  }
+
   /** The market rate for selling `sell` into `buy`. Throws rather than guess. */
   async rate(venue: SwapVenue, sell: SwapToken, buy: SwapToken): Promise<MarketRate> {
     const key = `${venue.chain}:${sell.symbol}:${buy.symbol}`;
@@ -113,6 +136,10 @@ export class MarketPrices {
   private async read(venue: SwapVenue, sell: SwapToken, buy: SwapToken, key: string): Promise<MarketRate> {
     const [llama, gecko] = await Promise.all([this.defiLlama(venue, sell, buy).catch(() => undefined), this.coinGecko(venue, sell, buy).catch(() => undefined)]);
     const found = [...(gecko !== undefined ? [{ source: "CoinGecko", rate: gecko }] : []), ...(llama !== undefined ? [{ source: "DefiLlama", rate: llama }] : [])];
+    if (found.length === 0) {
+      const naira = await this.paycrest(venue, sell, buy).catch(() => undefined);
+      if (naira !== undefined) found.push({ source: "Paycrest's Naira rate", rate: naira });
+    }
     if (found.length === 0) throw new UserError("Bitdrum couldn't get an independent market price, so it won't swap right now. Nothing was swapped. Try again in a minute.");
     const high = Math.max(...found.map((f) => f.rate));
     const low = Math.min(...found.map((f) => f.rate));

@@ -1593,6 +1593,51 @@ describe("the independent market price", () => {
     expect(urls.filter((u) => u.includes("llama"))).toHaveLength(2);
   });
 
+  it("falls back to Paycrest's Naira rate for cNGN when both sources are unusable, as in late December 2026", async () => {
+    const stale = NOW - 10 * 3600;
+    const asked: string[] = [];
+    const doFetch = (async (url: string) => {
+      asked.push(url);
+      if (url.includes("paycrest")) {
+        // It refused some sizes and priced others.
+        return url.includes("/USDT/20/") ? json({ status: "error", message: "no provider available" }, 400) : json({ status: "success", data: "1467.8" });
+      }
+      if (url.includes("llama")) return json({ coins: { [`bsc:${usdt.address}`]: { price: 1, timestamp: NOW, confidence: 0.84 }, [`bsc:${cngn.address}`]: { price: 0.000718, timestamp: NOW, confidence: 0.84 } } });
+      return gecko(1, 0.00067, stale);
+    }) as unknown as typeof fetch;
+    const market = new MarketPrices(doFetch, () => NOW * 1000);
+    const buying = await market.rate(venue, usdt, cngn);
+    expect(buying).toEqual({ rate: 1467.8, sources: ["Paycrest's Naira rate"] });
+    expect(asked.filter((u) => u.includes("paycrest"))).toEqual([
+      "https://api.paycrest.io/v1/rates/USDT/20/NGN?network=bnb-smart-chain",
+      "https://api.paycrest.io/v1/rates/USDT/100/NGN?network=bnb-smart-chain",
+    ]);
+    expect((await market.rate(venue, cngn, usdt)).rate).toBeCloseTo(1 / 1467.8, 12);
+  });
+
+  it("asks Paycrest only for cNGN, and only when the usual sources fail", async () => {
+    const asked: string[] = [];
+    const doFetch = (async (url: string) => {
+      asked.push(url);
+      if (url.includes("llama")) return llama(1, 0.0007);
+      return gecko(1, 0.000695);
+    }) as unknown as typeof fetch;
+    await new MarketPrices(doFetch, () => NOW * 1000).rate(venue, usdt, cngn);
+    expect(asked.some((u) => u.includes("paycrest"))).toBe(false);
+    const celo = SWAP_VENUES.celo!;
+    const silent = (async (url: string) => {
+      asked.push(url);
+      return json({}, 500);
+    }) as unknown as typeof fetch;
+    await expect(new MarketPrices(silent, () => NOW * 1000).rate(celo, swapToken(celo, "USDT")!, swapToken(celo, "G$")!)).rejects.toThrow(/independent market price/);
+    expect(asked.some((u) => u.includes("paycrest"))).toBe(false);
+  });
+
+  it("refuses a Paycrest reply that isn't a believable Naira rate", async () => {
+    const doFetch = (async (url: string) => (url.includes("paycrest") ? json({ status: "success", data: "1.5" }) : json({}, 500))) as unknown as typeof fetch;
+    await expect(new MarketPrices(doFetch, () => NOW * 1000).rate(venue, usdt, cngn)).rejects.toThrow(/independent market price/);
+  });
+
   it("refuses rather than guess", async () => {
     const down = () => json({}, 500);
     await expect(prices(down, down).market.rate(venue, usdt, cngn)).rejects.toThrow(/independent market price/);
